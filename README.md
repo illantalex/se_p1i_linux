@@ -41,6 +41,7 @@ panel itself, so it relies on starting from Symbian.
 | `rootfs/` | `inittab` (shells on `ttyS0` and `tty1`), `rcS`, `root/regdump.sh` |
 | `initramfs.list` | Initramfs entries that need root to create (`/dev/console`) |
 | `gpiod-multi.c`, `memdump.c`, `evdump.c`, `p1ikbd.c`, `dsptool.c` | One static multi-call binary: libgpiod tools, a `/dev/mem` dumper, an input-event viewer, the keypad daemon, audio DSP experiments |
+| `bgwtool.c` | WLAN (Philips BGW200 on SPI1) experiments from user space: firmware boot, Init, scan, connect; built on its own, used by `rootfs/root/wlanboot.sh` |
 | `initramfs-init.sh` | `/init`: switches to a Linux root on the Memory Stick (partition 2) if there is one, else runs the BusyBox system |
 | `mkdebian.sh` | Builds a minimal Debian armel root (sysvinit) as a tarball, on the PC |
 | `capture.sh` | Runs a command on the phone's serial shell and saves the output on the PC |
