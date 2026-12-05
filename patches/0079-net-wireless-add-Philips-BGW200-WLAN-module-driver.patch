@@ -1,0 +1,1442 @@
+From 22d3e185f8396d87f8ae6de76e4793985c28b8fe Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sat, 5 Dec 2026 22:11:58 +0100
+Subject: [PATCH 79/79] net: wireless: add Philips BGW200 WLAN module driver
+
+The Sony Ericsson P1i's WLAN is a Philips BGW200 (SA2443) 802.11b module
+on SPI1 of the PNX4008. It runs its own MAC once its firmware is loaded
+and takes commands (Init, scan, connect, keys) and 802.3 frames with
+LLC/SNAP as messages, so this is a cfg80211 FullMAC driver; WPA2-PSK runs
+in wpa_supplicant, with EAPOL over the network device and the keys coming
+back through add_key.
+
+The protocol was reverse-engineered from Symbian's
+WifiPhilipsSa2443Spi.pdd and spiextension.dll and tried from user space
+first (bgwtool). SPI1 has no Linux driver and the module counts every
+clock edge without resynchronising on chip select, so the driver drives
+the SPI1 block itself with programmed I/O, at RATE 1 (HCLK / 4) as
+Symbian does.
+
+A kernel thread owns the bus: it polls the module's interrupt cause
+(WLAN_IRQ reads low throughout), and sends one message at a time from a
+single queue of commands and frames, so that e.g. message 4 of the
+handshake goes out before the pairwise key is set. The module is powered
+and its firmware loaded at interface up, and powered off at interface
+down (at least 500 ms, or it comes back one bit out of step).
+
+The firmware keeps the RSN element of a scanned BSS parsed into fixed
+slots; the driver rebuilds the element from them, as wpa_supplicant
+compares it byte for byte with the one in message 3.
+
+Supported: scan, open and WPA2-PSK (CCMP) networks, disconnect. Verified
+on the P1i against hostapd: connect in 3 s, about 450 KB/s each way,
+ping about 4 ms, reconnect after the access point restarts.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm/boot/dts/pnx4008-p1i.dts |   15 +
+ drivers/net/wireless/Kconfig      |   15 +
+ drivers/net/wireless/Makefile     |    2 +
+ drivers/net/wireless/bgw200.c     | 1325 +++++++++++++++++++++++++++++
+ 4 files changed, 1357 insertions(+)
+ create mode 100644 drivers/net/wireless/bgw200.c
+
+diff --git a/arch/arm/boot/dts/pnx4008-p1i.dts b/arch/arm/boot/dts/pnx4008-p1i.dts
+index 0f93d0191..305d40bcc 100755
+--- a/arch/arm/boot/dts/pnx4008-p1i.dts
++++ b/arch/arm/boot/dts/pnx4008-p1i.dts
+@@ -491,6 +491,21 @@ memstick@20080000 {
+ 			cd-gpios = <&gpio 4 0 GPIO_ACTIVE_LOW>;
+ 		};
+ 
++		/*
++		 * Philips BGW200 WLAN module (802.11b) on SPI1, schematic BCT1E2: WLAN_CS# =
++		 * GPO_02, WLAN_IRQ = GPI_04 (reads low throughout, so the driver polls and only
++		 * logs it), power WLAN_POW = STMPE801 line 3. Second register: SPI_CTRL in the clock block (SPI1 clock
++		 * and pins). The address is the one Symbian uses on this phone.
++		 */
++		wlan@20088000 {
++			compatible = "philips,bgw200";
++			reg = <0x20088000 0x1000>, <0x400040c4 0x4>;
++			power-gpios = <&stmpe_gpio 3 GPIO_ACTIVE_HIGH>;
++			cs-gpios = <&gpio 5 2 GPIO_ACTIVE_LOW>;
++			irq-gpios = <&gpio 4 4 GPIO_ACTIVE_HIGH>;
++			local-mac-address = [00 1d 28 c3 d0 d0];
++		};
++
+ 		/*
+ 		 * RTC, LPC32xx layout, kept running by Symbian (key register already holds the
+ 		 * driver's value, so it is not reset). Symbian counts seconds from 2000-01-01
+diff --git a/drivers/net/wireless/Kconfig b/drivers/net/wireless/Kconfig
+index cb1c15012..3ff46059c 100644
+--- a/drivers/net/wireless/Kconfig
++++ b/drivers/net/wireless/Kconfig
+@@ -106,6 +106,21 @@ config USB_NET_RNDIS_WLAN
+ 
+ 	  If you choose to build a module, it'll be called rndis_wlan.
+ 
++config BGW200
++	tristate "Philips BGW200 WLAN module (Sony Ericsson P1i)"
++	depends on CFG80211
++	depends on ARCH_MULTI_V5 || COMPILE_TEST
++	depends on OF && GPIOLIB
++	help
++	  Driver for the Philips BGW200 (SA2443) 802.11b WLAN module on the
++	  SPI1 port of the NXP PNX4008, as in the Sony Ericsson P1i. The
++	  module's firmware (PhgSA2443_boot.bin, PhgSA2443_firmware.bin from
++	  the phone's Symbian ROM) is loaded when the interface goes up.
++	  WPA2 needs wpa_supplicant.
++
++	  To compile this driver as a module, choose M here: the module will be
++	  called bgw200.
++
+ config VIRT_WIFI
+ 	tristate "Wifi wrapper for ethernet drivers"
+ 	depends on CFG80211
+diff --git a/drivers/net/wireless/Makefile b/drivers/net/wireless/Makefile
+index a61cf6c90..eb963cc99 100644
+--- a/drivers/net/wireless/Makefile
++++ b/drivers/net/wireless/Makefile
+@@ -29,6 +29,8 @@ obj-$(CONFIG_PCMCIA_WL3501)	+= wl3501_cs.o
+ 
+ obj-$(CONFIG_USB_NET_RNDIS_WLAN)	+= rndis_wlan.o
+ 
++obj-$(CONFIG_BGW200)	+= bgw200.o
++
+ obj-$(CONFIG_MAC80211_HWSIM)	+= mac80211_hwsim.o
+ 
+ obj-$(CONFIG_VIRT_WIFI)	+= virt_wifi.o
+diff --git a/drivers/net/wireless/bgw200.c b/drivers/net/wireless/bgw200.c
+new file mode 100644
+index 000000000..b2af433c3
+--- /dev/null
++++ b/drivers/net/wireless/bgw200.c
+@@ -0,0 +1,1325 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Philips BGW200 (SA2443) 802.11b WLAN module on SPI1 of the NXP PNX4008, as in the Sony
++ * Ericsson P1i.
++ *
++ * Reverse-engineered from the P1i's Symbian drivers (WifiPhilipsSa2443Spi.pdd for the
++ * protocol, spiextension.dll for SPI1) and tested with a user-space tool first (bgwtool.c in
++ * the P1i kernel project, which documents each message in more detail). The module runs its
++ * own MAC: after its firmware is loaded it takes commands (Init, scan, connect, keys, MIBs)
++ * and 802.3 frames as messages, so this is a cfg80211 "FullMAC" driver. WPA2-PSK runs in
++ * wpa_supplicant: EAPOL frames go through the network device, the keys come back as add_key.
++ *
++ * SPI1 has no Linux driver, and the module needs exact control of every clock edge (it
++ * counts edges also with chip select high and never resynchronises), so the driver drives
++ * the SPI1 block itself, with programmed I/O. Module registers: read = send [reg << 2, 0],
++ * receive 2 bytes (big-endian); write = send [0x80 | reg << 2, value]; register 3 takes a
++ * 16-bit length in 2 more bytes and the module then takes that many bytes as data (reading
++ * register 3 would shift the stream).
++ *
++ * Interrupt causes (register 1, bits 0-3): 0 = an event code in register 15, 1 = a message
++ * was taken (transmit done, register 16), 3 = the join/association state changed (register
++ * 18), 2 = a message is ready (register 4 = its length, then the bytes). Messages to the
++ * module have a 13-byte header ([0] class, [11] subcommand, [12] 5 or 0); answers start with
++ * their type (12 = received frame, 17 = MLME answer, 18 = MIB answer). Only one command is
++ * sent at a time: queued commands wedge the firmware.
++ *
++ * This version polls the cause register from a kernel thread (every millisecond while
++ * something happens, less often when idle): WLAN_IRQ (GPI_04) reads low throughout, also
++ * with a cause pending, so it is only logged (debug=1). The module
++ * is powered and its firmware (PhgSA2443_boot.bin, PhgSA2443_firmware.bin from Symbian's
++ * Z:\resource) loaded when the interface goes up, and powered off when it goes down.
++ */
++
++#include <linux/delay.h>
++#include <linux/etherdevice.h>
++#include <linux/firmware.h>
++#include <linux/gpio/consumer.h>
++#include <linux/ieee80211.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/kthread.h>
++#include <linux/module.h>
++#include <linux/netdevice.h>
++#include <linux/of.h>
++#include <linux/of_net.h>
++#include <linux/platform_device.h>
++#include <linux/skbuff.h>
++#include <linux/wait.h>
++#include <asm/unaligned.h>
++#include <net/cfg80211.h>
++
++#define BGW_FW_BOOT		"PhgSA2443_boot.bin"
++#define BGW_FW_MAIN		"PhgSA2443_firmware.bin"
++
++/* SPI1 */
++#define SPI_GLOBAL		0x00
++#define SPI_CON			0x04
++#define SPI_FRM			0x08
++#define SPI_IER			0x0c
++#define SPI_STAT		0x10
++#define SPI_DAT			0x14
++
++#define SPI_GLOBAL_ENABLE	BIT(0)
++#define SPI_GLOBAL_RESET	BIT(1)
++#define SPI_CON_UNIDIR		BIT(23)
++#define SPI_CON_MODE3		(3 << 16)
++#define SPI_CON_TX		BIT(15)
++#define SPI_CON_THR		BIT(14)
++#define SPI_CON_SHIFT_OFF	BIT(13)		/* receive: don't shift data out */
++#define SPI_CON_8BIT		(7 << 9)
++#define SPI_CON_MASTER		BIT(7)
++#define SPI_CON_RATE		0x7f
++#define SPI_STAT_BE		BIT(0)		/* FIFO empty */
++#define SPI_STAT_BF		BIT(2)		/* FIFO full */
++#define SPI_STAT_EOT		BIT(7)
++#define SPI_STAT_INTCLR		BIT(8)
++#define SPI_IER_EOT		BIT(1)		/* needed for STAT_EOT; the interrupt stays masked */
++
++/* SPI_CTRL in the clock block: bit 0 clock, bit 1 pins as SPI */
++#define SPI_CTRL_ON		(BIT(0) | BIT(1))
++
++/* module registers */
++#define BGW_REG_ID		0x00		/* 0x00f0 after power-up */
++#define BGW_REG_CAUSE		0x01
++#define BGW_REG_LEN		0x03		/* length of the next bulk transfer */
++#define BGW_REG_RXLEN		0x04
++#define BGW_REG_START		0x05
++#define BGW_REG_BOOT		0x0d
++#define BGW_REG_EVENT		0x0f
++#define BGW_REG_TXDONE		0x10
++#define BGW_REG_BOOTSTATE	0x11
++#define BGW_REG_STATE		0x12
++#define BGW_REG_BLOCKS		0x17
++
++#define BGW_CAUSE_EVENT		BIT(0)
++#define BGW_CAUSE_TXDONE	BIT(1)
++#define BGW_CAUSE_MSG		BIT(2)
++#define BGW_CAUSE_STATE		BIT(3)
++
++#define BGW_EVENT_READY		5
++
++/* register 18: join/association state */
++#define BGW_STATE_ASSOCIATED	0x01
++#define BGW_STATE_FAILED	0x07
++#define BGW_STATE_JOINED	0x26
++#define BGW_STATE_DISCONNECTED	0x94
++
++/* message classes and answer types */
++#define BGW_CLASS_INIT		0
++#define BGW_CLASS_MLME		20
++#define BGW_CLASS_MIB		23
++#define BGW_SUB_INIT		0
++#define BGW_SUB_CONNECT		1
++#define BGW_SUB_SCAN		1
++#define BGW_SUB_DEAUTH		4
++#define BGW_SUB_SETKEYS		15
++#define BGW_HDR_LEN		13
++#define BGW_MSG_DATA		12
++#define BGW_MSG_MLME		17
++#define BGW_MSG_MIB		18
++
++#define BGW_SCAN_RECORD		182
++#define BGW_KEY_SLOT		60
++#define BGW_SETKEYS_LEN		(BGW_HDR_LEN + 4 * BGW_KEY_SLOT)
++#define BGW_CONNECT_LEN		140
++#define BGW_CONNECT_IE_MAX	44
++
++/* frames: 8-byte transmit header, 14-byte receive header, 802.3 with LLC/SNAP */
++#define BGW_TX_HDR		8
++#define BGW_RX_HDR		14
++#define BGW_LLC_LEN		8		/* LLC/SNAP header including the type */
++#define BGW_TX_HEADROOM		(BGW_TX_HDR + BGW_LLC_LEN)
++
++#define BGW_RX_MAX		8192
++#define BGW_TXQ_STOP		16
++#define BGW_TXQ_WAKE		4
++#define BGW_TXDONE_TIMEOUT	msecs_to_jiffies(500)
++#define BGW_CMD_TIMEOUT		msecs_to_jiffies(2000)
++#define BGW_SCAN_TIMEOUT	msecs_to_jiffies(20000)
++#define BGW_CONNECT_TIMEOUT	msecs_to_jiffies(15000)
++#define BGW_BUSY_POLL_US	1000
++#define BGW_BUSY_TIME		msecs_to_jiffies(200)
++
++/* RATE 1 = HCLK / 4, about 26 MHz, as Symbian runs it; 0 does not work */
++static unsigned int rate = 1;
++module_param(rate, uint, 0644);
++MODULE_PARM_DESC(rate, "SPI1 clock divider (SPI_CON RATE 1-127, default 1), taken at interface up");
++
++static unsigned int idle_poll_ms = 20;
++module_param(idle_poll_ms, uint, 0644);
++MODULE_PARM_DESC(idle_poll_ms, "Interrupt cause polling interval while idle (ms)");
++
++static bool debug;
++module_param(debug, bool, 0644);
++MODULE_PARM_DESC(debug, "Log module events, states and messages");
++
++#define bgw_dbg(bgw, fmt, ...) \
++	do { if (debug) dev_info((bgw)->dev, fmt, ##__VA_ARGS__); } while (0)
++
++enum bgw_kind {
++	BGW_KIND_FRAME,
++	BGW_KIND_CMD,		/* no answer expected */
++	BGW_KIND_MLME,		/* answer type 17 */
++	BGW_KIND_SCAN,		/* answer type 17: the scan results */
++};
++
++struct bgw_cb {
++	u8 kind;
++	unsigned int frame_len;
++};
++
++#define BGW_CB(skb)	((struct bgw_cb *)(skb)->cb)
++
++enum bgw_conn {
++	BGW_IDLE,
++	BGW_CONNECTING,
++	BGW_CONNECTED,
++};
++
++struct bgw200 {
++	struct device *dev;
++	struct wiphy *wiphy;
++	struct wireless_dev wdev;
++	struct net_device *ndev;
++	void __iomem *spi;
++	void __iomem *spi_ctrl;
++	struct gpio_desc *power;
++	struct gpio_desc *cs;
++	struct gpio_desc *irq_gpio;		/* WLAN_IRQ, only logged */
++
++	struct task_struct *thread;
++	wait_queue_head_t wait;
++	bool kick;
++	bool dead;				/* SPI out of step: needs a power cycle */
++	unsigned long off_since;
++	struct sk_buff_head txq;		/* commands and frames, in order */
++	bool tx_busy;				/* sent, transmit done not seen yet */
++	unsigned long tx_since;
++	u8 cmd_kind;				/* answer awaited for this kind, or 0 */
++	unsigned long cmd_deadline;
++	u8 *rx;
++
++	/* connection state, shared by the cfg80211 operations and the thread */
++	struct mutex lock;
++	struct cfg80211_scan_request *scan_req;
++	enum bgw_conn conn;
++	struct cfg80211_bss *bss;		/* the BSS being joined (reference held) */
++	u8 bssid[ETH_ALEN];
++	u8 req_ie[BGW_CONNECT_IE_MAX];
++	unsigned int req_ie_len;
++	unsigned long connect_deadline;
++};
++
++/*
++ * SPI1. One transfer per chip select cycle, as spiextension.dll does it: status cleared,
++ * direction set (a receive with shifting out off), WLAN_CS# low, frame count, data (a receive
++ * is started by a dummy read), end of transfer, WLAN_CS# high, status cleared. Waiting is
++ * busy-waiting: a byte takes 20 us at the default rate.
++ */
++static int bgw_wait_stat(struct bgw200 *bgw, u32 mask, bool set)
++{
++	u32 v;
++	int ret;
++
++	ret = readl_poll_timeout_atomic(bgw->spi + SPI_STAT, v, !!(v & mask) == set, 0, 20000);
++	if (ret && !bgw->dead) {
++		dev_err(bgw->dev, "SPI1 timeout (STAT %08x CON %08x FRM %08x)\n", v,
++			readl(bgw->spi + SPI_CON), readl(bgw->spi + SPI_FRM));
++		bgw->dead = true;
++	}
++	return ret;
++}
++
++static void bgw_stat_clear(struct bgw200 *bgw)
++{
++	writew(readw(bgw->spi + SPI_STAT) | SPI_STAT_INTCLR, bgw->spi + SPI_STAT);
++}
++
++static int bgw_spi_tx(struct bgw200 *bgw, const u8 *b, unsigned int n)
++{
++	unsigned int i;
++	int ret = 0;
++
++	if (bgw->dead)
++		return -EIO;
++	bgw_stat_clear(bgw);
++	writel((readl(bgw->spi + SPI_CON) | SPI_CON_TX) & ~SPI_CON_SHIFT_OFF, bgw->spi + SPI_CON);
++	writel(SPI_IER_EOT, bgw->spi + SPI_IER);
++	gpiod_set_value(bgw->cs, 1);
++	writew(n, bgw->spi + SPI_FRM);
++	for (i = 0; i < n && !ret; i++) {
++		ret = bgw_wait_stat(bgw, SPI_STAT_BF, false);
++		writew(b[i], bgw->spi + SPI_DAT);
++	}
++	if (!ret)
++		ret = bgw_wait_stat(bgw, SPI_STAT_EOT, true);
++	gpiod_set_value(bgw->cs, 0);
++	bgw_stat_clear(bgw);
++	return ret;
++}
++
++static int bgw_spi_rx(struct bgw200 *bgw, u8 *b, unsigned int n)
++{
++	unsigned int i;
++	int ret = 0;
++
++	if (bgw->dead)
++		return -EIO;
++	bgw_stat_clear(bgw);
++	writel((readl(bgw->spi + SPI_CON) & ~SPI_CON_TX) | SPI_CON_SHIFT_OFF, bgw->spi + SPI_CON);
++	writel(SPI_IER_EOT, bgw->spi + SPI_IER);
++	gpiod_set_value(bgw->cs, 1);
++	writew(n, bgw->spi + SPI_FRM);
++	readw(bgw->spi + SPI_DAT);
++	for (i = 0; i < n && !ret; i++) {
++		ret = bgw_wait_stat(bgw, SPI_STAT_BE, false);
++		b[i] = readw(bgw->spi + SPI_DAT);
++	}
++	if (!ret)
++		ret = bgw_wait_stat(bgw, SPI_STAT_EOT, true);
++	gpiod_set_value(bgw->cs, 0);
++	bgw_stat_clear(bgw);
++	return ret;
++}
++
++static unsigned int bgw_rreg(struct bgw200 *bgw, unsigned int reg)
++{
++	u8 c[2] = { (reg << 2) & 0xfc, 0 }, v[2] = { 0, 0 };
++
++	if (bgw_spi_tx(bgw, c, 2) || bgw_spi_rx(bgw, v, 2))
++		return 0;
++	return v[0] << 8 | v[1];
++}
++
++static void bgw_wreg(struct bgw200 *bgw, unsigned int reg, unsigned int val)
++{
++	u8 c[4] = { 0x80 | ((reg << 2) & 0x7c), reg == BGW_REG_LEN ? 0 : val & 0xff,
++		    val >> 8, val & 0xff };
++
++	bgw_spi_tx(bgw, c, 2);
++	if (reg == BGW_REG_LEN)
++		bgw_spi_tx(bgw, c + 2, 2);
++}
++
++/* a bulk transfer or message: register 3 = length, then the bytes in 64-byte transfers */
++static int bgw_send(struct bgw200 *bgw, const u8 *b, unsigned int n)
++{
++	unsigned int i;
++	int ret = 0;
++
++	bgw_wreg(bgw, BGW_REG_LEN, n);
++	for (i = 0; i < n && !ret; i += 64)
++		ret = bgw_spi_tx(bgw, b + i, min(n - i, 64u));
++	return ret;
++}
++
++static int bgw_wait_reg(struct bgw200 *bgw, unsigned int reg, unsigned int val,
++			unsigned int ms)
++{
++	unsigned long end = jiffies + msecs_to_jiffies(ms);
++	unsigned int v;
++
++	do {
++		v = bgw_rreg(bgw, reg);
++		if (v == val)
++			return 0;
++		usleep_range(500, 1000);
++	} while (time_before(jiffies, end) && !bgw->dead);
++	dev_err(bgw->dev, "register 0x%02x = 0x%04x, expected 0x%04x\n", reg, v, val);
++	return -ETIMEDOUT;
++}
++
++/*
++ * Power. The SPI1 pins are switched to SPI before the module gets power and stay so until it
++ * is off again: a pin switch while it is powered is a clock edge it counts.
++ */
++static void bgw_power_off(struct bgw200 *bgw)
++{
++	gpiod_set_value_cansleep(bgw->power, 0);
++	/* no current into the unpowered module: chip select (active low) and pins low */
++	gpiod_set_value(bgw->cs, 1);
++	writel(readl(bgw->spi_ctrl) & ~SPI_CTRL_ON, bgw->spi_ctrl);
++	bgw->off_since = jiffies;
++}
++
++/*
++ * Off for less than about half a second, the module keeps its bit count: register 0 then
++ * reads 0x01e0, shifted by the clock edge of the pin switch.
++ */
++#define BGW_OFF_TIME	msecs_to_jiffies(500)
++
++static void bgw_power_on(struct bgw200 *bgw)
++{
++	unsigned long ready = bgw->off_since + BGW_OFF_TIME;
++
++	if (time_before(jiffies, ready))
++		msleep(jiffies_to_msecs(ready - jiffies));
++	gpiod_set_value(bgw->cs, 0);
++	writel(readl(bgw->spi_ctrl) | SPI_CTRL_ON, bgw->spi_ctrl);
++	writeb(SPI_GLOBAL_ENABLE, bgw->spi + SPI_GLOBAL);
++	writeb(SPI_GLOBAL_ENABLE | SPI_GLOBAL_RESET, bgw->spi + SPI_GLOBAL);
++	writeb(SPI_GLOBAL_ENABLE, bgw->spi + SPI_GLOBAL);
++	writel(SPI_CON_UNIDIR | SPI_CON_MODE3 | SPI_CON_THR | SPI_CON_8BIT | SPI_CON_MASTER |
++	       (rate & SPI_CON_RATE), bgw->spi + SPI_CON);
++	bgw->dead = false;
++	gpiod_set_value_cansleep(bgw->power, 1);
++	msleep(300);
++}
++
++/* the image files start with their length (32-bit little-endian), which is not sent */
++static int bgw_load(struct bgw200 *bgw, const char *name, unsigned int block)
++{
++	const struct firmware *fw;
++	unsigned int len, i;
++	int ret;
++
++	ret = request_firmware(&fw, name, bgw->dev);
++	if (ret)
++		return ret;
++	if (fw->size < 4 || get_unaligned_le32(fw->data) != fw->size - 4) {
++		dev_err(bgw->dev, "%s: no length header\n", name);
++		ret = -EINVAL;
++		goto out;
++	}
++	len = fw->size - 4;
++	for (i = 0; i < len && !ret; i += block) {
++		ret = bgw_send(bgw, fw->data + 4 + i, min(len - i, block));
++		/* the firmware proper: register 0x17 counts the blocks received */
++		if (!ret && block == 0x8000)
++			ret = bgw_wait_reg(bgw, BGW_REG_BLOCKS, i / block + 1, 2000);
++	}
++out:
++	release_firmware(fw);
++	return ret;
++}
++
++static int bgw_msg_header(u8 *b, unsigned int cls, unsigned int sub, unsigned int last)
++{
++	memset(b, 0, BGW_HDR_LEN);
++	b[0] = cls;
++	b[11] = sub;
++	b[12] = last;
++	return BGW_HDR_LEN;
++}
++
++/*
++ * Init (DPddInitCmd): constants as Symbian sends them, the rates 1/2/5.5/11 Mbit/s, the
++ * regulatory domain (16), the MAC address at 77.
++ */
++static void bgw_build_init(u8 *b, const u8 *mac)
++{
++	static const u8 rates[] = { 0x82, 0x84, 0x8b, 0x96 };
++	static const u8 t35[] = { 0, 0, 0xc5, 0x4d, 5, 1, 0xc4, 0x4d };
++	static const u8 t47[] = { 0xa6, 0, 0, 0, 0x69 };
++	static const u8 t59[] = { 0x56, 0x5a, 0x9a, 2, 0x56, 0x5a, 0x9a, 2 };
++	static const u8 t106[] = {
++		0, 3, 0, 0x20, 0, 8, 0, 0x78, 0, 0, 0, 0, 0, 3, 0, 0x24,
++		0, 0x0c, 0, 0xc8, 0, 0, 0, 0, 0, 3, 0, 0x28, 0, 9, 0, 0xb0,
++		0, 0, 0, 0, 0, 2, 0x80, 8, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xef };
++
++	bgw_msg_header(b, BGW_CLASS_INIT, BGW_SUB_INIT, 5);
++	b[13] = 0x2b;
++	b[14] = 0x09;
++	memcpy(b + 21, rates, sizeof(rates));
++	memcpy(b + 35, t35, sizeof(t35));
++	memcpy(b + 47, t47, sizeof(t47));
++	memcpy(b + 59, t59, sizeof(t59));
++	b[71] = 16;
++	memcpy(b + 77, mac, ETH_ALEN);
++	b[83] = 0xa0;
++	b[84] = 1;
++	b[85] = 1;
++	b[87] = 5;
++	b[89] = 15;
++	b[97] = 1;
++	b[98] = 1;
++	b[99] = 0x30;
++	memcpy(b + 106, t106, sizeof(t106));
++}
++
++#define BGW_INIT_LEN	362
++
++/* wait for an interrupt cause during the boot (the thread is not running yet) */
++static int bgw_boot_wait(struct bgw200 *bgw, unsigned int want, unsigned int ms)
++{
++	unsigned long end = jiffies + msecs_to_jiffies(ms);
++	unsigned int cause, v;
++
++	do {
++		cause = bgw_rreg(bgw, BGW_REG_CAUSE) & 0x0f;
++		if (cause & BGW_CAUSE_EVENT) {
++			v = bgw_rreg(bgw, BGW_REG_EVENT) & 0xff;
++			if (v == BGW_EVENT_READY)
++				bgw_wreg(bgw, BGW_REG_BOOT, 0xaa);
++			bgw_dbg(bgw, "boot: event %u\n", v);
++		}
++		if (cause & BGW_CAUSE_TXDONE)
++			bgw_rreg(bgw, BGW_REG_TXDONE);
++		if (cause & BGW_CAUSE_STATE)
++			bgw_rreg(bgw, BGW_REG_STATE);
++		if (cause & want)
++			return 0;
++		if (cause & BGW_CAUSE_MSG) {
++			dev_err(bgw->dev, "boot: unexpected message\n");
++			return -EIO;
++		}
++		usleep_range(500, 1000);
++	} while (time_before(jiffies, end) && !bgw->dead);
++	return -ETIMEDOUT;
++}
++
++/*
++ * The boot, as WifiPhilipsSa2443Spi.pdd does it: boot.bin, register 0x0d = 4 starts it
++ * (register 0x11 -> 0x26); firmware.bin in 32 KB blocks (register 0x11 -> 0x42); register 5 =
++ * 1 starts it (register 15 = 1); RunFirmware (register 1 = 0xf0, register 5 = 1, event 5 =
++ * ready, acknowledged in register 0x0d); then Init with the MAC address.
++ */
++static int bgw_boot(struct bgw200 *bgw)
++{
++	u8 *b = bgw->rx;
++	unsigned int v;
++	int ret;
++
++	bgw_power_on(bgw);
++	v = bgw_rreg(bgw, BGW_REG_ID);
++	if (v != 0x00f0) {
++		dev_err(bgw->dev, "no answer from the module (register 0 = 0x%04x)\n", v);
++		return -ENODEV;
++	}
++	ret = bgw_load(bgw, BGW_FW_BOOT, 0x10000);
++	if (ret)
++		return ret;
++	bgw_wreg(bgw, BGW_REG_BOOT, 4);
++	ret = bgw_wait_reg(bgw, BGW_REG_BOOTSTATE, 0x26, 2000);
++	if (ret)
++		return ret;
++	ret = bgw_load(bgw, BGW_FW_MAIN, 0x8000);
++	if (ret)
++		return ret;
++	ret = bgw_wait_reg(bgw, BGW_REG_BOOTSTATE, 0x42, 2000);
++	if (ret)
++		return ret;
++	bgw_wreg(bgw, BGW_REG_START, 1);
++	ret = bgw_wait_reg(bgw, BGW_REG_EVENT, 1, 2000);
++	if (ret)
++		return ret;
++
++	bgw_wreg(bgw, BGW_REG_CAUSE, 0xf0);
++	bgw_wreg(bgw, BGW_REG_START, 1);
++	ret = bgw_boot_wait(bgw, BGW_CAUSE_EVENT, 1000);
++	if (ret) {
++		dev_err(bgw->dev, "firmware not ready\n");
++		return ret;
++	}
++
++	memset(b, 0, BGW_INIT_LEN);
++	bgw_build_init(b, bgw->ndev->dev_addr);
++	ret = bgw_send(bgw, b, BGW_INIT_LEN);
++	if (!ret)
++		ret = bgw_boot_wait(bgw, BGW_CAUSE_TXDONE, 2000);
++	if (ret)
++		dev_err(bgw->dev, "Init not taken\n");
++	return ret;
++}
++
++/* messages to the module go through one queue, sent by the thread one at a time */
++static struct sk_buff *bgw_msg_alloc(unsigned int len, enum bgw_kind kind)
++{
++	struct sk_buff *skb = alloc_skb(len, GFP_KERNEL);
++
++	if (!skb)
++		return NULL;
++	skb_put_zero(skb, len);
++	BGW_CB(skb)->kind = kind;
++	return skb;
++}
++
++static void bgw_queue(struct bgw200 *bgw, struct sk_buff *skb)
++{
++	skb_queue_tail(&bgw->txq, skb);
++	WRITE_ONCE(bgw->kick, true);
++	wake_up(&bgw->wait);
++}
++
++/* received frames: 14-byte header, then 802.3 with LLC/SNAP -> Ethernet II */
++static void bgw_rx_frame(struct bgw200 *bgw, const u8 *m, unsigned int n)
++{
++	struct net_device *ndev = bgw->ndev;
++	const u8 *f = m + BGW_RX_HDR, *llc = f + 2 * ETH_ALEN + 2;
++	unsigned int len, pl;
++	struct sk_buff *skb;
++
++	if (n < BGW_RX_HDR + ETH_HLEN + BGW_LLC_LEN || llc[0] != 0xaa || llc[1] != 0xaa ||
++	    llc[2] != 0x03) {
++		ndev->stats.rx_errors++;
++		return;
++	}
++	len = get_unaligned_be16(f + 2 * ETH_ALEN);
++	pl = min_t(unsigned int, len < BGW_LLC_LEN ? 0 : len - BGW_LLC_LEN,
++		   n - BGW_RX_HDR - ETH_HLEN - BGW_LLC_LEN);
++	skb = netdev_alloc_skb_ip_align(ndev, ETH_HLEN + pl);
++	if (!skb) {
++		ndev->stats.rx_dropped++;
++		return;
++	}
++	skb_put_data(skb, f, 2 * ETH_ALEN);
++	skb_put_data(skb, llc + 6, 2);
++	skb_put_data(skb, llc + BGW_LLC_LEN, pl);
++	skb->protocol = eth_type_trans(skb, ndev);
++	ndev->stats.rx_packets++;
++	ndev->stats.rx_bytes += skb->len + ETH_HLEN;
++	netif_rx(skb);
++}
++
++/*
++ * The scan answer: [13] status, [14] number of records, 182-byte records from 15. Offsets
++ * from the BSSID (record + 4): SSID length 7, SSID 8, RSSI 41 (32-bit, dBm), beacon interval
++ * 47, channel 52, capabilities 61, rates element 63, WMM information element 73 (parsed,
++ * empty when absent), WMM parameter element 82 (as received), WPA element 108 and RSN
++ * element 138, both parsed into fixed slots.
++ */
++static size_t bgw_copy_ie(u8 *ies, size_t pos, const u8 *r, unsigned int off, u8 id,
++			  unsigned int max)
++{
++	unsigned int len = r[off + 1];
++
++	if (r[off] != id || !len || len > max - 2)
++		return pos;
++	memcpy(ies + pos, r + off, 2 + len);
++	return pos + 2 + len;
++}
++
++/*
++ * The RSN element as the firmware stores it: element ID and the original length, version,
++ * group suite, pairwise count and 2 suite slots, AKM count and 1 suite slot, capabilities.
++ * Rebuilt here into the element the access point sends, as wpa_supplicant compares it byte
++ * for byte with the one in message 3 of the 4-way handshake (PMKIDs and a group management
++ * suite are not kept by the firmware, so such elements do not come out the same).
++ */
++static size_t bgw_rsn_ie(u8 *ies, size_t pos, const u8 *f)
++{
++	unsigned int np = min_t(unsigned int, get_unaligned_le16(f + 8), 2);
++	unsigned int na = min_t(unsigned int, get_unaligned_le16(f + 18), 1);
++	u8 *e = ies + pos;
++
++	if (f[0] != WLAN_EID_RSN || !f[1])
++		return pos;
++	e[0] = WLAN_EID_RSN;
++	memcpy(e + 2, f + 2, 8);		/* version, group suite, pairwise count */
++	put_unaligned_le16(np, e + 8);
++	memcpy(e + 10, f + 10, 4 * np);
++	e += 10 + 4 * np;
++	put_unaligned_le16(na, e);
++	memcpy(e + 2, f + 20, 4 * na);
++	memcpy(e + 2 + 4 * na, f + 24, 2);	/* capabilities */
++	e += 2 + 4 * na + 2;
++	ies[pos + 1] = e - (ies + pos) - 2;
++	return e - ies;
++}
++
++static void bgw_scan_results(struct bgw200 *bgw, const u8 *m, unsigned int n)
++{
++	static const u8 rates[] = { WLAN_EID_SUPP_RATES, 4, 0x82, 0x84, 0x8b, 0x96 };
++	struct cfg80211_scan_info info = { .aborted = true };
++	struct cfg80211_scan_request *req;
++	unsigned int i, count = 0;
++	u8 ies[256];
++
++	if (n >= 15 && !m[13]) {
++		info.aborted = false;
++		count = m[14];
++	} else {
++		bgw_dbg(bgw, "scan failed, status %d\n", n > 13 ? m[13] : -1);
++	}
++	for (i = 0; i < count && 15 + BGW_SCAN_RECORD * (i + 1) <= n; i++) {
++		const u8 *r = m + 15 + BGW_SCAN_RECORD * i + 4;
++		struct ieee80211_channel *chan;
++		struct cfg80211_bss *bss;
++		size_t pos;
++
++		chan = ieee80211_get_channel(bgw->wiphy,
++				ieee80211_channel_to_frequency(r[52], NL80211_BAND_2GHZ));
++		if (!chan)
++			continue;
++		ies[0] = WLAN_EID_SSID;
++		ies[1] = min_t(u8, r[7], IEEE80211_MAX_SSID_LEN);
++		memcpy(ies + 2, r + 8, ies[1]);
++		pos = 2 + ies[1];
++		if (r[63] == WLAN_EID_SUPP_RATES && r[64] && r[64] <= 8) {
++			memcpy(ies + pos, r + 63, 2 + r[64]);
++			pos += 2 + r[64];
++		} else {
++			memcpy(ies + pos, rates, sizeof(rates));
++			pos += sizeof(rates);
++		}
++		ies[pos++] = WLAN_EID_DS_PARAMS;
++		ies[pos++] = 1;
++		ies[pos++] = r[52];
++		pos = bgw_rsn_ie(ies, pos, r + 138);
++		pos = bgw_copy_ie(ies, pos, r, 82, WLAN_EID_VENDOR_SPECIFIC, 108 - 82);
++		bss = cfg80211_inform_bss(bgw->wiphy, chan, CFG80211_BSS_FTYPE_UNKNOWN, r, 0,
++					  get_unaligned_le16(r + 61), get_unaligned_le16(r + 47),
++					  ies, pos, (s32)get_unaligned_le32(r + 41) * 100,
++					  GFP_KERNEL);
++		cfg80211_put_bss(bgw->wiphy, bss);
++		if (debug)
++			print_hex_dump(KERN_INFO, "bgw200 record: ", DUMP_PREFIX_OFFSET, 16, 1,
++				       r - 4, BGW_SCAN_RECORD, false);
++		bgw_dbg(bgw, "scan: %pM ch %u %d dBm cap %04x %.*s\n", r, r[52],
++			(s32)get_unaligned_le32(r + 41), get_unaligned_le16(r + 61), ies[1],
++			ies + 2);
++	}
++
++	mutex_lock(&bgw->lock);
++	req = bgw->scan_req;
++	bgw->scan_req = NULL;
++	if (req)
++		cfg80211_scan_done(req, &info);
++	mutex_unlock(&bgw->lock);
++}
++
++static void bgw_scan_abort(struct bgw200 *bgw)
++{
++	struct cfg80211_scan_info info = { .aborted = true };
++
++	mutex_lock(&bgw->lock);
++	if (bgw->scan_req)
++		cfg80211_scan_done(bgw->scan_req, &info);
++	bgw->scan_req = NULL;
++	mutex_unlock(&bgw->lock);
++}
++
++/* called with the lock held */
++static void bgw_connect_done(struct bgw200 *bgw, u16 status)
++{
++	cfg80211_connect_bss(bgw->ndev, bgw->bssid, bgw->bss, bgw->req_ie, bgw->req_ie_len,
++			     NULL, 0, status, GFP_KERNEL, NL80211_TIMEOUT_UNSPECIFIED);
++	bgw->bss = NULL;	/* the reference went with it */
++	if (status == WLAN_STATUS_SUCCESS) {
++		bgw->conn = BGW_CONNECTED;
++		netif_carrier_on(bgw->ndev);
++	} else {
++		bgw->conn = BGW_IDLE;
++	}
++}
++
++static void bgw_state(struct bgw200 *bgw, unsigned int state)
++{
++	bgw_dbg(bgw, "state 0x%02x\n", state);
++	mutex_lock(&bgw->lock);
++	if (bgw->conn == BGW_CONNECTING) {
++		if (state == BGW_STATE_ASSOCIATED)
++			bgw_connect_done(bgw, WLAN_STATUS_SUCCESS);
++		else if (state == BGW_STATE_FAILED || state == BGW_STATE_DISCONNECTED)
++			bgw_connect_done(bgw, WLAN_STATUS_UNSPECIFIED_FAILURE);
++	} else if (bgw->conn == BGW_CONNECTED && state == BGW_STATE_DISCONNECTED) {
++		bgw->conn = BGW_IDLE;
++		netif_carrier_off(bgw->ndev);
++		cfg80211_disconnected(bgw->ndev, WLAN_REASON_UNSPECIFIED, NULL, 0, false,
++				      GFP_KERNEL);
++	}
++	mutex_unlock(&bgw->lock);
++}
++
++static void bgw_message(struct bgw200 *bgw, const u8 *m, unsigned int n)
++{
++	if (m[0] == BGW_MSG_DATA) {
++		bgw_rx_frame(bgw, m, n);
++		return;
++	}
++	if (debug)
++		print_hex_dump(KERN_INFO, "bgw200 message: ", DUMP_PREFIX_OFFSET, 16, 1, m,
++			       min(n, 64u), false);
++	if (m[0] == BGW_MSG_MLME && (bgw->cmd_kind == BGW_KIND_MLME ||
++				     bgw->cmd_kind == BGW_KIND_SCAN)) {
++		if (bgw->cmd_kind == BGW_KIND_SCAN)
++			bgw_scan_results(bgw, m, n);
++		bgw->cmd_kind = 0;
++	}
++}
++
++/* one pass of the PDD's interrupt handler; false if no cause was pending */
++static bool bgw_service(struct bgw200 *bgw)
++{
++	unsigned int cause, v, i;
++
++	cause = bgw_rreg(bgw, BGW_REG_CAUSE) & 0x0f;	/* 4-7: the enables */
++	if (!cause || bgw->dead)
++		return false;
++	if (debug && bgw->irq_gpio)
++		bgw_dbg(bgw, "cause 0x%x, WLAN_IRQ %d\n", cause, gpiod_get_value(bgw->irq_gpio));
++	if (cause & BGW_CAUSE_EVENT) {
++		v = bgw_rreg(bgw, BGW_REG_EVENT) & 0xff;
++		bgw_dbg(bgw, "event %u\n", v);
++		if (v == BGW_EVENT_READY)
++			bgw_wreg(bgw, BGW_REG_BOOT, 0xaa);
++		else if (v == 9)
++			bgw_wreg(bgw, BGW_REG_START, 4);
++		else if (v == 17)
++			bgw_wreg(bgw, BGW_REG_START, 1);
++	}
++	if (cause & BGW_CAUSE_TXDONE) {
++		v = bgw_rreg(bgw, BGW_REG_TXDONE);
++		if (!bgw->tx_busy)
++			bgw_dbg(bgw, "transmit done 0x%04x, nothing sent\n", v);
++		bgw->tx_busy = false;
++	}
++	if (cause & BGW_CAUSE_STATE)
++		bgw_state(bgw, bgw_rreg(bgw, BGW_REG_STATE) & 0xff);
++	if (cause & BGW_CAUSE_MSG) {
++		v = bgw_rreg(bgw, BGW_REG_RXLEN);
++		if (v > BGW_RX_MAX) {
++			/* clock it in all the same, or the stream is out of step */
++			dev_warn(bgw->dev, "message of %u bytes dropped\n", v);
++			for (i = 0; i < v; i += BGW_RX_MAX)
++				bgw_spi_rx(bgw, bgw->rx, min(v - i, (unsigned int)BGW_RX_MAX));
++		} else if (v && !bgw_spi_rx(bgw, bgw->rx, 1) &&
++			   (v == 1 || !bgw_spi_rx(bgw, bgw->rx + 1, v - 1))) {
++			bgw_message(bgw, bgw->rx, v);
++		}
++	}
++	return true;
++}
++
++static bool bgw_send_next(struct bgw200 *bgw)
++{
++	struct net_device *ndev = bgw->ndev;
++	struct sk_buff *skb;
++	struct bgw_cb *cb;
++
++	if (bgw->tx_busy || bgw->cmd_kind || bgw->dead)
++		return false;
++	skb = skb_dequeue(&bgw->txq);
++	if (!skb)
++		return false;
++	cb = BGW_CB(skb);
++	if (bgw_send(bgw, skb->data, skb->len)) {
++		dev_kfree_skb(skb);
++		return false;
++	}
++	bgw->tx_busy = true;
++	bgw->tx_since = jiffies;
++	if (cb->kind == BGW_KIND_FRAME) {
++		ndev->stats.tx_packets++;
++		ndev->stats.tx_bytes += cb->frame_len;
++	} else if (cb->kind != BGW_KIND_CMD) {
++		bgw->cmd_kind = cb->kind;
++		bgw->cmd_deadline = jiffies + (cb->kind == BGW_KIND_SCAN ? BGW_SCAN_TIMEOUT :
++					       BGW_CMD_TIMEOUT);
++	}
++	dev_kfree_skb(skb);
++	if (netif_queue_stopped(ndev) && skb_queue_len(&bgw->txq) <= BGW_TXQ_WAKE)
++		netif_wake_queue(ndev);
++	return true;
++}
++
++static void bgw_timeouts(struct bgw200 *bgw)
++{
++	/* a command's transmit done comes with its answer */
++	if (bgw->tx_busy && !bgw->cmd_kind &&
++	    time_after(jiffies, bgw->tx_since + BGW_TXDONE_TIMEOUT)) {
++		/* InitConnect's comes late, while the module joins */
++		bgw_dbg(bgw, "no transmit done\n");
++		bgw->tx_busy = false;
++	}
++	if (bgw->cmd_kind && time_after(jiffies, bgw->cmd_deadline)) {
++		dev_warn(bgw->dev, "no answer to a command\n");
++		if (bgw->cmd_kind == BGW_KIND_SCAN)
++			bgw_scan_abort(bgw);
++		bgw->cmd_kind = 0;
++	}
++	mutex_lock(&bgw->lock);
++	if (bgw->conn == BGW_CONNECTING && time_after(jiffies, bgw->connect_deadline)) {
++		dev_info(bgw->dev, "join timed out\n");
++		bgw_connect_done(bgw, WLAN_STATUS_UNSPECIFIED_FAILURE);
++	}
++	mutex_unlock(&bgw->lock);
++}
++
++static int bgw_thread(void *data)
++{
++	struct bgw200 *bgw = data;
++	unsigned long active = jiffies;
++	unsigned int us;
++	bool did;
++
++	while (!kthread_should_stop()) {
++		did = bgw_service(bgw);
++		did |= bgw_send_next(bgw);
++		bgw_timeouts(bgw);
++		if (did) {
++			active = jiffies;
++			cond_resched();
++			continue;
++		}
++		us = time_before(jiffies, active + BGW_BUSY_TIME) ? BGW_BUSY_POLL_US :
++		     idle_poll_ms * 1000;
++		wait_event_interruptible_hrtimeout(bgw->wait,
++			kthread_should_stop() || READ_ONCE(bgw->kick),
++			ns_to_ktime((u64)us * NSEC_PER_USEC));
++		WRITE_ONCE(bgw->kick, false);
++	}
++	return 0;
++}
++
++/* network device: Ethernet II -> transmit header + 802.3 with LLC/SNAP */
++static netdev_tx_t bgw_xmit(struct sk_buff *skb, struct net_device *ndev)
++{
++	struct bgw200 *bgw = netdev_priv(ndev);
++	struct ethhdr eh;
++	unsigned int len;
++	u8 *p;
++
++	if (skb->len < ETH_HLEN || skb_cow_head(skb, BGW_TX_HEADROOM))
++		goto drop;
++	memcpy(&eh, skb->data, ETH_HLEN);
++	if (ntohs(eh.h_proto) < ETH_P_802_3_MIN)
++		goto drop;
++	len = skb->len - ETH_HLEN;
++	p = skb_push(skb, BGW_TX_HEADROOM);
++	memset(p, 0, BGW_TX_HDR);
++	p[0] = 5;
++	put_unaligned_le16(BGW_LLC_LEN + len, p + 6);
++	p += BGW_TX_HDR;
++	memcpy(p, eh.h_dest, ETH_ALEN);
++	memcpy(p + ETH_ALEN, eh.h_source, ETH_ALEN);
++	put_unaligned_be16(BGW_LLC_LEN + len, p + 2 * ETH_ALEN);
++	p += ETH_HLEN;
++	p[0] = 0xaa;
++	p[1] = 0xaa;
++	p[2] = 0x03;
++	p[3] = p[4] = p[5] = 0;
++	memcpy(p + 6, &eh.h_proto, 2);
++	BGW_CB(skb)->kind = BGW_KIND_FRAME;
++	BGW_CB(skb)->frame_len = len + ETH_HLEN;
++	bgw_queue(bgw, skb);
++	if (skb_queue_len(&bgw->txq) >= BGW_TXQ_STOP)
++		netif_stop_queue(ndev);
++	return NETDEV_TX_OK;
++
++drop:
++	ndev->stats.tx_dropped++;
++	dev_kfree_skb_any(skb);
++	return NETDEV_TX_OK;
++}
++
++static int bgw_open(struct net_device *ndev)
++{
++	struct bgw200 *bgw = netdev_priv(ndev);
++	int ret;
++
++	netif_carrier_off(ndev);
++	ret = bgw_boot(bgw);
++	if (ret) {
++		bgw_power_off(bgw);
++		return ret;
++	}
++	bgw->tx_busy = false;
++	bgw->cmd_kind = 0;
++	bgw->conn = BGW_IDLE;
++	bgw->thread = kthread_run(bgw_thread, bgw, "bgw200");
++	if (IS_ERR(bgw->thread)) {
++		ret = PTR_ERR(bgw->thread);
++		bgw_power_off(bgw);
++		return ret;
++	}
++	netif_start_queue(ndev);
++	dev_info(bgw->dev, "firmware running\n");
++	return 0;
++}
++
++static int bgw_stop(struct net_device *ndev)
++{
++	struct bgw200 *bgw = netdev_priv(ndev);
++	int i;
++
++	netif_stop_queue(ndev);
++	/* let a queued DeAuth go out */
++	for (i = 0; i < 20 && (skb_queue_len(&bgw->txq) || bgw->tx_busy); i++)
++		usleep_range(10000, 20000);
++	kthread_stop(bgw->thread);
++	bgw_power_off(bgw);
++	skb_queue_purge(&bgw->txq);
++	bgw_scan_abort(bgw);
++	mutex_lock(&bgw->lock);
++	if (bgw->bss)
++		cfg80211_put_bss(bgw->wiphy, bgw->bss);
++	bgw->bss = NULL;
++	bgw->conn = BGW_IDLE;
++	mutex_unlock(&bgw->lock);
++	netif_carrier_off(ndev);
++	return 0;
++}
++
++static const struct net_device_ops bgw_netdev_ops = {
++	.ndo_open		= bgw_open,
++	.ndo_stop		= bgw_stop,
++	.ndo_start_xmit		= bgw_xmit,
++	.ndo_set_mac_address	= eth_mac_addr,
++	.ndo_validate_addr	= eth_validate_addr,
++};
++
++/* cfg80211 */
++static struct bgw200 *bgw_from_wiphy(struct wiphy *wiphy)
++{
++	return *(struct bgw200 **)wiphy_priv(wiphy);
++}
++
++/*
++ * Scan (DPddScanCmd): header (20, 1, 0), [13] type, [14] BSSID (all ones), [20] SSID element,
++ * [54] 1 = active, [55] 1, [57] up to 14 channel numbers, [85] and [87] the minimum and
++ * maximum time per channel (ms). All 16-bit values little-endian.
++ */
++static int bgw_scan(struct wiphy *wiphy, struct cfg80211_scan_request *req)
++{
++	struct bgw200 *bgw = bgw_from_wiphy(wiphy);
++	bool active = req->n_ssids > 0;
++	struct sk_buff *skb;
++	unsigned int i;
++	int ret = 0;
++	u8 *b;
++
++	mutex_lock(&bgw->lock);
++	if (bgw->scan_req || bgw->conn == BGW_CONNECTING) {
++		ret = -EBUSY;
++		goto out;
++	}
++	skb = bgw_msg_alloc(89, BGW_KIND_SCAN);
++	if (!skb) {
++		ret = -ENOMEM;
++		goto out;
++	}
++	b = skb->data;
++	bgw_msg_header(b, BGW_CLASS_MLME, BGW_SUB_SCAN, 0);
++	eth_broadcast_addr(b + 14);
++	if (active && req->ssids[0].ssid_len) {
++		b[21] = req->ssids[0].ssid_len;
++		memcpy(b + 22, req->ssids[0].ssid, b[21]);
++	}
++	b[54] = active;
++	b[55] = 1;
++	for (i = 0; i < req->n_channels && i < 14; i++)
++		b[57 + 2 * i] = ieee80211_frequency_to_channel(req->channels[i]->center_freq);
++	put_unaligned_le16(active ? 50 : 120, b + 85);
++	put_unaligned_le16(150, b + 87);
++	bgw->scan_req = req;
++	bgw_queue(bgw, skb);
++out:
++	mutex_unlock(&bgw->lock);
++	return ret;
++}
++
++/*
++ * InitConnect (DPddInitConnectCmd): header (0, 1, 5), 140 bytes: [17] 1, [19] [21] channel,
++ * [23] 1, [25] join timeout (beacon intervals), [27] 300, [29] beacon interval, [31] 20 (all
++ * 16-bit), [33] SSID length, [34] SSID, [66] BSSID, [72] authentication (0 open), [73] 1,
++ * [75] security (0 none, 5 WPA2-CCMP), [77] BSS type (0), [79] channel, [93] 1, [94] the
++ * RSN element for the association request, [138] its length. The join shows in register 18.
++ */
++static int bgw_connect(struct wiphy *wiphy, struct net_device *ndev,
++		       struct cfg80211_connect_params *sme)
++{
++	struct bgw200 *bgw = bgw_from_wiphy(wiphy);
++	struct cfg80211_bss *bss;
++	const u8 *rsn = NULL;
++	struct sk_buff *skb;
++	unsigned int ch;
++	u8 *b;
++
++	if (sme->crypto.n_ciphers_pairwise || sme->crypto.wpa_versions) {
++		if (sme->crypto.wpa_versions != NL80211_WPA_VERSION_2 ||
++		    sme->crypto.n_ciphers_pairwise != 1 ||
++		    sme->crypto.ciphers_pairwise[0] != WLAN_CIPHER_SUITE_CCMP ||
++		    sme->crypto.cipher_group != WLAN_CIPHER_SUITE_CCMP)
++			return -EOPNOTSUPP;
++		rsn = cfg80211_find_ie(WLAN_EID_RSN, sme->ie, sme->ie_len);
++		if (!rsn || rsn[1] + 2 > BGW_CONNECT_IE_MAX)
++			return -EINVAL;
++	} else if (sme->privacy || sme->key_len) {
++		return -EOPNOTSUPP;			/* WEP: not yet */
++	}
++
++	bss = cfg80211_get_bss(wiphy, sme->channel, sme->bssid, sme->ssid, sme->ssid_len,
++			       IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_ANY);
++	if (!bss)
++		return -ENOENT;
++	skb = bgw_msg_alloc(BGW_CONNECT_LEN, BGW_KIND_CMD);
++	if (!skb) {
++		cfg80211_put_bss(wiphy, bss);
++		return -ENOMEM;
++	}
++	ch = ieee80211_frequency_to_channel(bss->channel->center_freq);
++	b = skb->data;
++	bgw_msg_header(b, BGW_CLASS_INIT, BGW_SUB_CONNECT, 5);
++	b[17] = 1;
++	b[19] = b[21] = b[79] = ch;
++	b[23] = 1;
++	b[25] = 50;
++	put_unaligned_le16(300, b + 27);
++	put_unaligned_le16(bss->beacon_interval ?: 100, b + 29);
++	b[31] = 20;
++	b[33] = sme->ssid_len;
++	memcpy(b + 34, sme->ssid, sme->ssid_len);
++	memcpy(b + 66, bss->bssid, ETH_ALEN);
++	b[73] = 1;
++	b[93] = 1;
++	if (rsn) {
++		b[75] = 5;
++		memcpy(b + 94, rsn, rsn[1] + 2);
++		b[138] = rsn[1] + 2;
++	}
++
++	mutex_lock(&bgw->lock);
++	if (bgw->bss)
++		cfg80211_put_bss(wiphy, bgw->bss);
++	bgw->bss = bss;
++	memcpy(bgw->bssid, bss->bssid, ETH_ALEN);
++	bgw->req_ie_len = rsn ? rsn[1] + 2 : 0;
++	if (rsn)
++		memcpy(bgw->req_ie, rsn, bgw->req_ie_len);
++	bgw->conn = BGW_CONNECTING;
++	bgw->connect_deadline = jiffies + BGW_CONNECT_TIMEOUT;
++	bgw_queue(bgw, skb);
++	mutex_unlock(&bgw->lock);
++	bgw_dbg(bgw, "connect %pM ch %u %s\n", bss->bssid, ch, rsn ? "WPA2" : "open");
++	return 0;
++}
++
++/* DeAuthenticate (DPddDeAuthenticateCmd): header (20, 4, 0), [13] address, [19] reason */
++static int bgw_disconnect(struct wiphy *wiphy, struct net_device *ndev, u16 reason)
++{
++	struct bgw200 *bgw = bgw_from_wiphy(wiphy);
++	struct sk_buff *skb;
++
++	mutex_lock(&bgw->lock);
++	if (bgw->conn != BGW_IDLE) {
++		skb = bgw_msg_alloc(21, BGW_KIND_MLME);
++		if (skb) {
++			bgw_msg_header(skb->data, BGW_CLASS_MLME, BGW_SUB_DEAUTH, 0);
++			memcpy(skb->data + 13, bgw->bssid, ETH_ALEN);
++			put_unaligned_le16(reason, skb->data + 19);
++			bgw_queue(bgw, skb);
++		}
++		if (bgw->conn == BGW_CONNECTED)
++			cfg80211_disconnected(ndev, reason, NULL, 0, true, GFP_KERNEL);
++		if (bgw->bss)
++			cfg80211_put_bss(wiphy, bgw->bss);
++		bgw->bss = NULL;
++		bgw->conn = BGW_IDLE;
++		netif_carrier_off(ndev);
++	}
++	mutex_unlock(&bgw->lock);
++	return 0;
++}
++
++/*
++ * SetKeys (DPddSetKeysCmd): header (20, 15, 0), 4 slots of 60 bytes, one used per message;
++ * from the slot start: [13] key, [45] key length (32-bit), [49] 1 = group key, [50] 1 =
++ * pairwise key, [55] address, [61] receive sequence counter (8 bytes), [69] cipher suite
++ * (32-bit, 4 = CCMP). Slot = key index - 1 for a group key, 0 for the pairwise key.
++ */
++static int bgw_add_key(struct wiphy *wiphy, struct net_device *ndev, int link_id,
++		       u8 key_index, bool pairwise, const u8 *mac_addr,
++		       struct key_params *params)
++{
++	struct bgw200 *bgw = bgw_from_wiphy(wiphy);
++	unsigned int slot = pairwise ? 0 : (key_index ? key_index - 1 : 0);
++	struct sk_buff *skb;
++	u8 *e;
++
++	if (params->cipher != WLAN_CIPHER_SUITE_CCMP || params->key_len != 16 || slot > 3 ||
++	    params->seq_len > 8)
++		return -EOPNOTSUPP;
++	skb = bgw_msg_alloc(BGW_SETKEYS_LEN, BGW_KIND_MLME);
++	if (!skb)
++		return -ENOMEM;
++	bgw_msg_header(skb->data, BGW_CLASS_MLME, BGW_SUB_SETKEYS, 0);
++	e = skb->data + BGW_KEY_SLOT * slot;
++	memcpy(e + 13, params->key, 16);
++	e[45] = 16;
++	e[49] = !pairwise;
++	e[50] = pairwise;
++	if (pairwise && mac_addr)
++		memcpy(e + 55, mac_addr, ETH_ALEN);
++	else
++		eth_broadcast_addr(e + 55);
++	if (params->seq)
++		memcpy(e + 61, params->seq, params->seq_len);
++	e[69] = 4;
++	bgw_dbg(bgw, "%s key %u (slot %u)\n", pairwise ? "pairwise" : "group", key_index, slot);
++	bgw_queue(bgw, skb);
++	return 0;
++}
++
++static int bgw_del_key(struct wiphy *wiphy, struct net_device *ndev, int link_id,
++		       u8 key_index, bool pairwise, const u8 *mac_addr)
++{
++	return 0;
++}
++
++static int bgw_set_default_key(struct wiphy *wiphy, struct net_device *ndev, int link_id,
++			       u8 key_index, bool unicast, bool multicast)
++{
++	return 0;
++}
++
++static const struct cfg80211_ops bgw_cfg_ops = {
++	.scan			= bgw_scan,
++	.connect		= bgw_connect,
++	.disconnect		= bgw_disconnect,
++	.add_key		= bgw_add_key,
++	.del_key		= bgw_del_key,
++	.set_default_key	= bgw_set_default_key,
++};
++
++#define BGW_CHAN(n) { \
++	.band = NL80211_BAND_2GHZ, .center_freq = 2407 + 5 * (n), .hw_value = (n), \
++	.max_power = 20 }
++
++static const struct ieee80211_channel bgw_channels[] = {
++	BGW_CHAN(1), BGW_CHAN(2), BGW_CHAN(3), BGW_CHAN(4), BGW_CHAN(5), BGW_CHAN(6),
++	BGW_CHAN(7), BGW_CHAN(8), BGW_CHAN(9), BGW_CHAN(10), BGW_CHAN(11), BGW_CHAN(12),
++	BGW_CHAN(13),
++};
++
++static const struct ieee80211_rate bgw_rates[] = {
++	{ .bitrate = 10, .hw_value = 2 },
++	{ .bitrate = 20, .hw_value = 4, .flags = IEEE80211_RATE_SHORT_PREAMBLE },
++	{ .bitrate = 55, .hw_value = 11, .flags = IEEE80211_RATE_SHORT_PREAMBLE },
++	{ .bitrate = 110, .hw_value = 22, .flags = IEEE80211_RATE_SHORT_PREAMBLE },
++};
++
++static const u32 bgw_ciphers[] = { WLAN_CIPHER_SUITE_CCMP };
++
++static int bgw_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct ieee80211_supported_band *band;
++	struct net_device *ndev;
++	struct wiphy *wiphy;
++	struct bgw200 *bgw;
++	u8 mac[ETH_ALEN];
++	int ret;
++
++	ndev = devm_alloc_etherdev(dev, sizeof(*bgw));
++	if (!ndev)
++		return -ENOMEM;
++	bgw = netdev_priv(ndev);
++	bgw->dev = dev;
++	bgw->ndev = ndev;
++	mutex_init(&bgw->lock);
++	init_waitqueue_head(&bgw->wait);
++	skb_queue_head_init(&bgw->txq);
++
++	bgw->spi = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(bgw->spi))
++		return PTR_ERR(bgw->spi);
++	bgw->spi_ctrl = devm_platform_ioremap_resource(pdev, 1);
++	if (IS_ERR(bgw->spi_ctrl))
++		return PTR_ERR(bgw->spi_ctrl);
++	bgw->power = devm_gpiod_get(dev, "power", GPIOD_OUT_LOW);
++	if (IS_ERR(bgw->power))
++		return dev_err_probe(dev, PTR_ERR(bgw->power), "no power GPIO\n");
++	/* asserted (low) while the module is off */
++	bgw->cs = devm_gpiod_get(dev, "cs", GPIOD_OUT_HIGH);
++	if (IS_ERR(bgw->cs))
++		return dev_err_probe(dev, PTR_ERR(bgw->cs), "no chip select GPIO\n");
++	bgw->irq_gpio = devm_gpiod_get_optional(dev, "irq", GPIOD_IN);
++	if (IS_ERR(bgw->irq_gpio))
++		return PTR_ERR(bgw->irq_gpio);
++	bgw->rx = devm_kmalloc(dev, BGW_RX_MAX, GFP_KERNEL);
++	if (!bgw->rx)
++		return -ENOMEM;
++	bgw_power_off(bgw);
++
++	wiphy = wiphy_new(&bgw_cfg_ops, sizeof(bgw));
++	if (!wiphy)
++		return -ENOMEM;
++	*(struct bgw200 **)wiphy_priv(wiphy) = bgw;
++	bgw->wiphy = wiphy;
++	set_wiphy_dev(wiphy, dev);
++
++	band = devm_kzalloc(dev, sizeof(*band), GFP_KERNEL);
++	if (!band) {
++		ret = -ENOMEM;
++		goto err_wiphy;
++	}
++	band->band = NL80211_BAND_2GHZ;
++	band->channels = devm_kmemdup(dev, bgw_channels, sizeof(bgw_channels), GFP_KERNEL);
++	band->bitrates = devm_kmemdup(dev, bgw_rates, sizeof(bgw_rates), GFP_KERNEL);
++	if (!band->channels || !band->bitrates) {
++		ret = -ENOMEM;
++		goto err_wiphy;
++	}
++	band->n_channels = ARRAY_SIZE(bgw_channels);
++	band->n_bitrates = ARRAY_SIZE(bgw_rates);
++	wiphy->bands[NL80211_BAND_2GHZ] = band;
++	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
++	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
++	wiphy->max_scan_ssids = 1;
++	wiphy->cipher_suites = bgw_ciphers;
++	wiphy->n_cipher_suites = ARRAY_SIZE(bgw_ciphers);
++
++	if (of_get_mac_address(dev->of_node, mac))
++		eth_random_addr(mac);
++	eth_hw_addr_set(ndev, mac);
++	memcpy(wiphy->perm_addr, mac, ETH_ALEN);
++
++	ret = wiphy_register(wiphy);
++	if (ret)
++		goto err_wiphy;
++
++	bgw->wdev.wiphy = wiphy;
++	bgw->wdev.iftype = NL80211_IFTYPE_STATION;
++	bgw->wdev.netdev = ndev;
++	ndev->ieee80211_ptr = &bgw->wdev;
++	ndev->netdev_ops = &bgw_netdev_ops;
++	ndev->needed_headroom = BGW_TX_HEADROOM;
++	strscpy(ndev->name, "wlan%d", IFNAMSIZ);
++	SET_NETDEV_DEV(ndev, dev);
++	ret = register_netdev(ndev);
++	if (ret)
++		goto err_unregister;
++
++	platform_set_drvdata(pdev, bgw);
++	dev_info(dev, "BGW200 WLAN module, %s, address %pM\n", netdev_name(ndev), mac);
++	return 0;
++
++err_unregister:
++	wiphy_unregister(wiphy);
++err_wiphy:
++	wiphy_free(wiphy);
++	return ret;
++}
++
++static int bgw_remove(struct platform_device *pdev)
++{
++	struct bgw200 *bgw = platform_get_drvdata(pdev);
++
++	unregister_netdev(bgw->ndev);
++	wiphy_unregister(bgw->wiphy);
++	wiphy_free(bgw->wiphy);
++	return 0;
++}
++
++static const struct of_device_id bgw_of_match[] = {
++	{ .compatible = "philips,bgw200" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, bgw_of_match);
++
++static struct platform_driver bgw_driver = {
++	.probe = bgw_probe,
++	.remove = bgw_remove,
++	.driver = {
++		.name = "bgw200",
++		.of_match_table = bgw_of_match,
++	},
++};
++module_platform_driver(bgw_driver);
++
++MODULE_DESCRIPTION("Philips BGW200 WLAN module on the PNX4008 SPI1 (Sony Ericsson P1i)");
++MODULE_LICENSE("GPL");
++MODULE_FIRMWARE(BGW_FW_BOOT);
++MODULE_FIRMWARE(BGW_FW_MAIN);
+-- 
+2.53.0
+

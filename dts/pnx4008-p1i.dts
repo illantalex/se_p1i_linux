@@ -492,6 +492,21 @@
 		};
 
 		/*
+		 * Philips BGW200 WLAN module (802.11b) on SPI1, schematic BCT1E2: WLAN_CS# =
+		 * GPO_02, WLAN_IRQ = GPI_04 (reads low throughout, so the driver polls and only
+		 * logs it), power WLAN_POW = STMPE801 line 3. Second register: SPI_CTRL in the clock block (SPI1 clock
+		 * and pins). The address is the one Symbian uses on this phone.
+		 */
+		wlan@20088000 {
+			compatible = "philips,bgw200";
+			reg = <0x20088000 0x1000>, <0x400040c4 0x4>;
+			power-gpios = <&stmpe_gpio 3 GPIO_ACTIVE_HIGH>;
+			cs-gpios = <&gpio 5 2 GPIO_ACTIVE_LOW>;
+			irq-gpios = <&gpio 4 4 GPIO_ACTIVE_HIGH>;
+			local-mac-address = [00 1d 28 c3 d0 d0];
+		};
+
+		/*
 		 * RTC, LPC32xx layout, kept running by Symbian (key register already holds the
 		 * driver's value, so it is not reset). Symbian counts seconds from 2000-01-01
 		 * (nxp,epoch-year): the counter read 2008-02-01 that way, the date Symbian gave

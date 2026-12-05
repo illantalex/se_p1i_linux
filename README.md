@@ -25,8 +25,9 @@ here. No reflashing; `reboot` returns to Symbian.
 | Debian | trixie armel (sysvinit) from the Memory Stick's Linux partition, root shells on the display and serial console; ~12 MB RAM used at idle |
 | USB | device mode on the Fast-Port connector: Ethernet gadget (CDC ECM, 12 Mbit/s), phone 192.168.7.2; `pc-usbnet.sh` on the PC shares its internet connection |
 | Serial | 8250 console on UART6 (optional, needs soldering), UART5 |
+| Wi-Fi | Philips BGW200 (802.11b only): `wlan0`, scan, open and WPA2-PSK (CCMP) networks through `wpa_supplicant`; ~450 KB/s each way, ping ~4 ms; polling (below) |
 
-Not yet: fast or interrupt-driven Memory Stick access, USB host, recording, camera, Wi-Fi, the GSM
+Not yet: fast or interrupt-driven Memory Stick access, USB host, recording, camera, the GSM
 baseband, and power management. The kernel does not initialise the display controller or the
 panel itself, so it relies on starting from Symbian.
 
@@ -34,14 +35,14 @@ panel itself, so it relies on starting from Symbian.
 
 | Path | What |
 |---|---|
-| `patches/` | The kernel changes, 51 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
+| `patches/` | The kernel changes, 79 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
 | `p1i.config` | Kernel config fragment, applied with `KCONFIG_ALLCONFIG` on top of `allnoconfig` |
 | `dts/pnx4008-p1i.dts` | Board device tree (the copy to edit; `build.sh` syncs it into `linux/`) |
 | `busybox.config` | BusyBox 1.37.0: static, armel glibc |
 | `rootfs/` | `inittab` (shells on `ttyS0` and `tty1`), `rcS`, `root/regdump.sh` |
 | `initramfs.list` | Initramfs entries that need root to create (`/dev/console`) |
 | `gpiod-multi.c`, `memdump.c`, `evdump.c`, `p1ikbd.c`, `dsptool.c` | One static multi-call binary: libgpiod tools, a `/dev/mem` dumper, an input-event viewer, the keypad daemon, audio DSP experiments |
-| `bgwtool.c` | WLAN (Philips BGW200 on SPI1) experiments from user space: firmware boot, Init, scan, connect; built on its own, used by `rootfs/root/wlanboot.sh` |
+| `bgwtool.c` | WLAN (Philips BGW200 on SPI1) from user space, the reference for the kernel driver: firmware boot, Init, scan, connect, WPA2; built on its own, used by `rootfs/root/wlanboot.sh`; not usable while the `bgw200` driver has the module |
 | `initramfs-init.sh` | `/init`: switches to a Linux root on the Memory Stick (partition 2) if there is one, else runs the BusyBox system |
 | `mkdebian.sh` | Builds a minimal Debian armel root (sysvinit) as a tarball, on the PC |
 | `capture.sh` | Runs a command on the phone's serial shell and saves the output on the PC |
@@ -51,7 +52,8 @@ panel itself, so it relies on starting from Symbian.
 
 Kernel patches, in short:
 
-- new drivers: PNX4008 MSTIM timer, PNX4008 Memory Stick host, PNX4008 USB clocks, ST STCF03 flash LED, jog dial;
+- new drivers: PNX4008 MSTIM timer, PNX4008 Memory Stick host, PNX4008 USB clocks, ST STCF03 flash LED, jog dial,
+  Philips BGW200 WLAN module (cfg80211);
 - `lpc32xx` irqchip, GPIO, PWM, key scanner, `i2c-pnx` and the PNX4008 watchdog enabled for
   ARMv5 multiplatform (the PNX4008 shares these blocks with the LPC32xx, but
   `ARCH_LPC32XX` itself does not boot here);
@@ -120,6 +122,23 @@ The ALSA control `Audio Source` switches the DSP's music path between the radio 
 playback, as often as needed: `amixer -c 0 sset 'Audio Source' PCM` before playing, `FM` to
 go back. Playback is refused while `FM` is selected. After a normal handover (no
 `nostream.txt`), ALSA works, the radio stays silent and the control does not exist.
+
+## Wi-Fi
+
+The WLAN module is a Philips BGW200 on SPI1, driven by `bgw200` (cfg80211, the module does
+its own MAC). Its firmware comes from Symbian's `Z:\resource`: copy `PhgSA2443_boot.bin` and
+`PhgSA2443_firmware.bin` to `/lib/firmware` in Debian (they are not in this repository). The
+module gets power and its firmware when `wlan0` goes up (about 1 s) and is off while it is
+down. WPA2-PSK runs in `wpa_supplicant` (`apt install wpasupplicant iw`):
+
+    ip link set wlan0 up
+    wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant/wlan0.conf
+    ip addr add 192.168.50.2/24 dev wlan0      # or a DHCP client
+
+The module is 802.11b only, so access points that offer only g/n rates stay invisible. Only
+CCMP is supported (no TKIP, WEP or WPA3). The driver polls the module from a kernel thread
+(1 ms while there is traffic, 20 ms when idle, about 0.4% CPU); `bgw200.debug=1` logs the
+module's states and messages.
 
 ## Debian on the Memory Stick
 
