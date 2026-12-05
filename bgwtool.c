@@ -846,6 +846,71 @@ static int mac_cmp(const uint8_t *a, const uint8_t *b, int n)
 	return memcmp(a, b, n);
 }
 
+/* the Internet checksum (RFC 1071) */
+static uint16_t ip_sum(const uint8_t *p, int n)
+{
+	uint32_t sum = 0;
+	int i;
+
+	for (i = 0; i + 1 < n; i += 2)
+		sum += p[i] << 8 | p[i + 1];
+	if (n & 1)
+		sum += p[n - 1] << 8;
+	while (sum >> 16)
+		sum = (sum & 0xffff) + (sum >> 16);
+	return ~sum;
+}
+
+/*
+ * A minimal IPv4 responder to test the data path (BGW_IP=a.b.c.d): answers ARP requests and
+ * ICMP echo requests for that address. f = the received 802.3 frame (destination, source,
+ * length, LLC/SNAP), p = its payload after the SNAP type, n = payload length.
+ */
+static void answer_frame(const uint8_t *me, const uint8_t *f, uint16_t type, const uint8_t *p,
+			 int n)
+{
+	unsigned int a, b, c, d;
+	uint8_t ip[4], r[1500];
+	uint16_t sum;
+
+	if (!getenv("BGW_IP") || sscanf(getenv("BGW_IP"), "%u.%u.%u.%u", &a, &b, &c, &d) != 4)
+		return;
+	ip[0] = a;
+	ip[1] = b;
+	ip[2] = c;
+	ip[3] = d;
+	if (type == 0x0806 && n >= 28 && p[7] == 1 && !memcmp(p + 24, ip, 4)) {	/* ARP request */
+		memcpy(r, p, 8);
+		r[7] = 2;
+		memcpy(r + 8, me, 6);
+		memcpy(r + 14, ip, 4);
+		memcpy(r + 18, p + 8, 10);	/* their address pair */
+		send_frame(p + 8, me, 0x0806, r, 28);
+		printf("  ARP reply sent\n");
+	} else if (type == 0x0800 && n >= 28 && (p[0] >> 4) == 4 && p[9] == 1 &&
+		   !memcmp(p + 16, ip, 4)) {
+		int hl = (p[0] & 15) * 4, tl = p[2] << 8 | p[3];
+
+		if (tl > n || tl > (int)sizeof(r) || hl < 20 || p[hl] != 8)
+			return;
+		memcpy(r, p, tl);
+		memcpy(r + 12, p + 16, 4);	/* swap the addresses */
+		memcpy(r + 16, p + 12, 4);
+		r[8] = 64;
+		r[10] = r[11] = 0;
+		sum = ip_sum(r, hl);
+		r[10] = sum >> 8;
+		r[11] = sum & 0xff;
+		r[hl] = 0;			/* echo reply */
+		r[hl + 2] = r[hl + 3] = 0;
+		sum = ip_sum(r + hl, tl - hl);
+		r[hl + 2] = sum >> 8;
+		r[hl + 3] = sum & 0xff;
+		send_frame(f + 6, me, 0x0800, r, tl);
+		printf("  ICMP echo reply sent\n");
+	}
+}
+
 /*
  * wpa BSSID CHANNEL SSID [SECONDS]: connect and run the WPA2-PSK 4-way handshake on the host,
  * install the keys, then list the data frames received. Passphrase in BGW_PSK.
@@ -909,6 +974,13 @@ static int wpa(const uint8_t *ap, unsigned int ch, const char *ssid, int secs)
 			       f[11], f[0], f[1], f[2], f[3], f[4], f[5], msg[34], msg[35], msg_len - 14);
 			if (getenv("BGW_FRAMEDUMP"))
 				hexdump("  frame", msg, msg_len);
+			if (done && msg[28] == 0xaa && msg_len >= 36) {
+				int pl = (msg[26] << 8 | msg[27]) - 8;
+
+				if (pl > (int)msg_len - 36)
+					pl = msg_len - 36;
+				answer_frame(me, f, msg[34] << 8 | msg[35], msg + 36, pl);
+			}
 			continue;
 		}
 		k = msg + 36;
