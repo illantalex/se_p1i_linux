@@ -1,0 +1,33 @@
+From 8bb9cf8751ae9c9fe94b0818b81c2ed51e1920c1 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sun, 6 Dec 2026 09:55:52 +0100
+Subject: [PATCH 80/82] usb: ohci-nxp: allow on ARMv5 multiplatform without
+ ARCH_LPC32XX
+
+The NXP PNX4008 has the LPC32xx USB block with the same OHCI host
+controller and ISP1301-compatible transceiver, but a PNX4008 board cannot
+enable ARCH_LPC32XX (as for lpc32xx_udc). Verified on the Sony Ericsson
+P1i: a SIMCom A7672E LTE modem enumerates at full speed and its RNDIS
+interface carries 6.7 Mbit/s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/usb/host/Kconfig | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/usb/host/Kconfig b/drivers/usb/host/Kconfig
+index 247568bc1..b61e3eae2 100644
+--- a/drivers/usb/host/Kconfig
++++ b/drivers/usb/host/Kconfig
+@@ -465,7 +465,7 @@ config USB_OHCI_HCD_S3C2410
+ config USB_OHCI_HCD_LPC32XX
+ 	tristate "Support for LPC on-chip OHCI USB controller"
+ 	depends on USB_OHCI_HCD
+-	depends on ARCH_LPC32XX || COMPILE_TEST
++	depends on ARCH_LPC32XX || ARCH_MULTI_V5 || COMPILE_TEST
+ 	depends on USB_ISP1301
+ 	default y
+ 	help
+-- 
+2.53.0
+

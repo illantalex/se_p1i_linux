@@ -1,7 +1,7 @@
 From 22d3e185f8396d87f8ae6de76e4793985c28b8fe Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Sat, 5 Dec 2026 22:11:58 +0100
-Subject: [PATCH 79/79] net: wireless: add Philips BGW200 WLAN module driver
+Subject: [PATCH 79/82] net: wireless: add Philips BGW200 WLAN module driver
 
 The Sony Ericsson P1i's WLAN is a Philips BGW200 (SA2443) 802.11b module
 on SPI1 of the PNX4008. It runs its own MAC once its firmware is loaded

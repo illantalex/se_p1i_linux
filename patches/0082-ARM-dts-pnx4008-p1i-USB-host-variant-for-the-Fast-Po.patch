@@ -1,0 +1,89 @@
+From fec90b2db0bd575f26477f0b47725c5ee6720f64 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sun, 6 Dec 2026 09:55:53 +0100
+Subject: [PATCH 82/82] ARM: dts: pnx4008-p1i: USB host variant for the
+ Fast-Port
+
+Add the OHCI host controller (SIC1 27, host clock, the transceiver),
+disabled, and pnx4008-p1i-host.dts, which disables the device controller
+and enables the host: both share the USB block, so one of them runs, and
+the host variant is booted with kexec. The Fast-Port's VBUS is not
+supplied in host mode; the device needs its own power.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm/boot/dts/Makefile             |  3 ++-
+ arch/arm/boot/dts/pnx4008-p1i-host.dts | 20 ++++++++++++++++++++
+ arch/arm/boot/dts/pnx4008-p1i.dts      | 15 +++++++++++++++
+ 3 files changed, 37 insertions(+), 1 deletion(-)
+ create mode 100644 arch/arm/boot/dts/pnx4008-p1i-host.dts
+
+diff --git a/arch/arm/boot/dts/Makefile b/arch/arm/boot/dts/Makefile
+index 82f9dc1e7..41b21b7ac 100644
+--- a/arch/arm/boot/dts/Makefile
++++ b/arch/arm/boot/dts/Makefile
+@@ -387,7 +387,8 @@ dtb-$(CONFIG_ARCH_LPC32XX) += \
+ 	lpc3250-ea3250.dtb \
+ 	lpc3250-phy3250.dtb
+ dtb-$(CONFIG_LPC32XX_IRQCHIP) += \
+-	pnx4008-p1i.dtb
++	pnx4008-p1i.dtb \
++	pnx4008-p1i-host.dtb
+ dtb-$(CONFIG_ARCH_WPCM450) += \
+ 	nuvoton-wpcm450-supermicro-x9sci-ln4f.dtb
+ dtb-$(CONFIG_ARCH_NPCM7XX) += \
+diff --git a/arch/arm/boot/dts/pnx4008-p1i-host.dts b/arch/arm/boot/dts/pnx4008-p1i-host.dts
+new file mode 100644
+index 000000000..389f2a645
+--- /dev/null
++++ b/arch/arm/boot/dts/pnx4008-p1i-host.dts
+@@ -0,0 +1,20 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Sony Ericsson P1i with the Fast-Port as USB host (e.g. for an LTE modem) instead of the
++ * USB device (Ethernet gadget). Booted with kexec from the normal kernel:
++ *   DTB=pnx4008-p1i-host ./kexec-deploy.sh
++ * Fast-Port VBUS is not supplied: the device needs its own power.
++ */
++#include "pnx4008-p1i.dts"
++
++/ {
++	model = "Sony Ericsson P1i (USB host)";
++};
++
++&usbd {
++	status = "disabled";
++};
++
++&ohci {
++	status = "okay";
++};
+diff --git a/arch/arm/boot/dts/pnx4008-p1i.dts b/arch/arm/boot/dts/pnx4008-p1i.dts
+index 305d40bcc..90274b0b0 100755
+--- a/arch/arm/boot/dts/pnx4008-p1i.dts
++++ b/arch/arm/boot/dts/pnx4008-p1i.dts
+@@ -426,6 +426,21 @@ idle@40004044 {
+ 			      <0x4005c004 0x4>;		/* backlight PWM: display on/off */
+ 		};
+ 
++		/*
++		 * USB host (OHCI, as on the LPC32xx), for a device on the Fast-Port such as an
++		 * LTE modem. It shares the block with the device controller, so only one of the
++		 * two runs: pnx4008-p1i-host.dts switches to host mode (booted with kexec).
++		 */
++		ohci: ohci@31020000 {
++			compatible = "nxp,ohci-nxp", "usb-ohci";
++			reg = <0x31020000 0x300>;
++			interrupt-parent = <&sic1>;
++			interrupts = <27 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&usbclk LPC32XX_USB_CLK_HOST>;
++			transceiver = <&usb_transceiver>;
++			status = "disabled";
++		};
++
+ 		usbd: usbd@31020000 {
+ 			compatible = "nxp,lpc3220-udc";
+ 			reg = <0x31020000 0x300>;
+-- 
+2.53.0
+

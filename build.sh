@@ -101,11 +101,13 @@ if [ ! -d linux ]; then
 	 git tag v$K_VER && git checkout -q -b p1i &&
 	 git -c user.name=build -c user.email=build@localhost am -q ../patches/*.patch)
 fi
-# dts/ is the copy that gets edited; keep the kernel tree's copy (committed on p1i) in step.
-if ! cmp -s dts/pnx4008-p1i.dts linux/arch/arm/boot/dts/pnx4008-p1i.dts; then
-	cp dts/pnx4008-p1i.dts linux/arch/arm/boot/dts/pnx4008-p1i.dts
-	echo "NOTE: copied dts/pnx4008-p1i.dts into linux/ -- commit it there too"
-fi
+# dts/ is the copy that gets edited; keep the kernel tree's copies (committed on p1i) in step.
+for f in dts/*.dts; do
+	if ! cmp -s "$f" "linux/arch/arm/boot/dts/${f#dts/}"; then
+		cp "$f" "linux/arch/arm/boot/dts/${f#dts/}"
+		echo "NOTE: copied $f into linux/ -- commit it there too"
+	fi
+done
 # Everything not in p1i.config is off; CONFIG_INITRAMFS_SOURCE in it is relative to build/.
 $K_MAKE KCONFIG_ALLCONFIG="$TOP/p1i.config" allnoconfig >/dev/null
 $K_MAKE -j"$JOBS" zImage dtbs

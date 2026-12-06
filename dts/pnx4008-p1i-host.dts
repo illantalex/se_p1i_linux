@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Sony Ericsson P1i with the Fast-Port as USB host (e.g. for an LTE modem) instead of the
+ * USB device (Ethernet gadget). Booted with kexec from the normal kernel:
+ *   DTB=pnx4008-p1i-host ./kexec-deploy.sh
+ * Fast-Port VBUS is not supplied: the device needs its own power.
+ */
+#include "pnx4008-p1i.dts"
+
+/ {
+	model = "Sony Ericsson P1i (USB host)";
+};
+
+&usbd {
+	status = "disabled";
+};
+
+&ohci {
+	status = "okay";
+};

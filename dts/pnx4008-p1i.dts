@@ -426,6 +426,21 @@
 			      <0x4005c004 0x4>;		/* backlight PWM: display on/off */
 		};
 
+		/*
+		 * USB host (OHCI, as on the LPC32xx), for a device on the Fast-Port such as an
+		 * LTE modem. It shares the block with the device controller, so only one of the
+		 * two runs: pnx4008-p1i-host.dts switches to host mode (booted with kexec).
+		 */
+		ohci: ohci@31020000 {
+			compatible = "nxp,ohci-nxp", "usb-ohci";
+			reg = <0x31020000 0x300>;
+			interrupt-parent = <&sic1>;
+			interrupts = <27 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&usbclk LPC32XX_USB_CLK_HOST>;
+			transceiver = <&usb_transceiver>;
+			status = "disabled";
+		};
+
 		usbd: usbd@31020000 {
 			compatible = "nxp,lpc3220-udc";
 			reg = <0x31020000 0x300>;

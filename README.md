@@ -24,10 +24,11 @@ here. No reflashing; `reboot` returns to Symbian.
 | Memory Stick | Memory Stick Micro slot read/write (`/dev/mspblk0p1`, FAT), 4-bit mode: reads 4.2 MB/s, writes ~1.6 MB/s; polling |
 | Debian | trixie armel (sysvinit) from the Memory Stick's Linux partition, root shells on the display and serial console; ~12 MB RAM used at idle |
 | USB | device mode on the Fast-Port connector: Ethernet gadget (CDC ECM, 12 Mbit/s), phone 192.168.7.2; `pc-usbnet.sh` on the PC shares its internet connection |
+| USB host | OHCI (full speed) on the Fast-Port, booted with kexec (`pnx4008-p1i-host.dtb`, below); tested: SIMCom A7672E LTE modem (RNDIS + AT ports), 6.7 Mbit/s download |
 | Serial | 8250 console on UART6 (optional, needs soldering), UART5 |
 | Wi-Fi | Philips BGW200 (802.11b only): `wlan0`, scan, open and WPA2-PSK (CCMP) networks through `wpa_supplicant`; ~450 KB/s each way, ping ~4 ms; polling (below) |
 
-Not yet: fast or interrupt-driven Memory Stick access, USB host, recording, camera, the GSM
+Not yet: fast or interrupt-driven Memory Stick access, switching USB host/device at runtime, recording, camera, the GSM
 baseband, and power management. The kernel does not initialise the display controller or the
 panel itself, so it relies on starting from Symbian.
 
@@ -35,9 +36,10 @@ panel itself, so it relies on starting from Symbian.
 
 | Path | What |
 |---|---|
-| `patches/` | The kernel changes, 79 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
+| `patches/` | The kernel changes, 82 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
 | `p1i.config` | Kernel config fragment, applied with `KCONFIG_ALLCONFIG` on top of `allnoconfig` |
 | `dts/pnx4008-p1i.dts` | Board device tree (the copy to edit; `build.sh` syncs it into `linux/`) |
+| `dts/pnx4008-p1i-host.dts` | The same with the Fast-Port as USB host instead of USB device |
 | `busybox.config` | BusyBox 1.37.0: static, armel glibc |
 | `rootfs/` | `inittab` (shells on `ttyS0` and `tty1`), `rcS`, `root/regdump.sh` |
 | `initramfs.list` | Initramfs entries that need root to create (`/dev/console`) |
@@ -139,6 +141,24 @@ The module is 802.11b only, so access points that offer only g/n rates stay invi
 CCMP is supported (no TKIP, WEP or WPA3). The driver polls the module from a kernel thread
 (1 ms while there is traffic, 20 ms when idle, about 0.4% CPU); `bgw200.debug=1` logs the
 module's states and messages.
+
+## USB host: LTE modem
+
+The USB block runs either as device (the USB network to the PC) or as host, and the phone
+always starts as device. `DTB=pnx4008-p1i-host ./kexec-deploy.sh` boots the host variant;
+the USB network is gone then, so use the serial console (from there, the pair it left in
+`/boot`: `kexec -l /boot/zImage --dtb=/boot/pnx4008-p1i.dtb && sync && kexec -e`).
+
+The Fast-Port does not supply VBUS, so the device needs its own power. Tested with a
+SIMCom A7672E board on an 18650 cell, cabled with the SE USB cable and a micro-USB OTG
+adapter: the modem only enables its USB with VBUS present (3.0 V or more), so its micro-USB
+VBUS is fed from the cell through 1 kOhm, and the phone's VBUS contact is insulated. It shows
+up as `usb0` (RNDIS, DHCP from the modem: 192.168.0.100, gateway 192.168.0.1) and
+`ttyUSB0`-`ttyUSB3`:
+
+    ip link set usb0 up
+    ip addr add 192.168.0.100/24 dev usb0
+    ip route replace default via 192.168.0.1 dev usb0
 
 ## Debian on the Memory Stick
 
