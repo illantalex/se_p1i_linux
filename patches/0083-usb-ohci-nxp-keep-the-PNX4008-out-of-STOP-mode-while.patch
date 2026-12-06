@@ -1,0 +1,81 @@
+From bf4b9e9c9c079bc407458b857bc12f6b4950f231 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sun, 6 Dec 2026 12:18:05 +0100
+Subject: [PATCH 83/83] usb: ohci-nxp: keep the PNX4008 out of STOP mode while
+ the host runs
+
+On the PNX4008 the SoC's STOP mode (pnx4008-idle, with the display off)
+killed the running host controller: "OHCI Unrecoverable Error", its DMA
+failing with the bus clock stopped. Worse, the USB block's DMA stayed
+broken after that until a full reset: the controller still counted
+frames, but its writes no longer reached memory (HCCA frame number stuck
+at 0, "frame counter not updating" on every enumeration), through kexec,
+controller resets and clock gating.
+
+Hold a CPU latency PM QoS request of 1 ms while the driver is bound: the
+idle driver skips STOP below 5 ms, but still uses its slower direct run
+mode (skipped only below 100 us), which the host copes with. Verified on
+the Sony Ericsson P1i with an LTE modem attached: display off for 5
+minutes, no STOP, the link stays up; the phone draws about 35 mA then
+instead of 19 mA in STOP.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/usb/host/ohci-nxp.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/drivers/usb/host/ohci-nxp.c b/drivers/usb/host/ohci-nxp.c
+index 5b32e683e..d93ba03a6 100644
+--- a/drivers/usb/host/ohci-nxp.c
++++ b/drivers/usb/host/ohci-nxp.c
+@@ -23,6 +23,7 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_qos.h>
+ #include <linux/usb/isp1301.h>
+ #include <linux/usb.h>
+ #include <linux/usb/hcd.h>
+@@ -53,6 +54,15 @@ static struct i2c_client *isp1301_i2c_client;
+ 
+ static struct clk *usb_host_clk;
+ 
++/*
++ * On the PNX4008, the SoC's STOP mode (drivers/misc/pnx4008-idle.c) kills the running host
++ * controller ("OHCI Unrecoverable Error": its DMA fails with the bus clock stopped). That
++ * idle driver skips STOP while a CPU latency request is below its STOP latency (5 ms), and
++ * its slower direct run mode only below 100 us, which the host controller copes with.
++ */
++#define OHCI_NXP_LATENCY_US	1000
++static struct pm_qos_request ohci_nxp_qos;
++
+ static void isp1301_configure_lpc32xx(void)
+ {
+ 	/* LPC32XX only supports DAT_SE0 USB mode */
+@@ -218,6 +228,7 @@ static int ohci_hcd_nxp_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	ohci_nxp_start_hc();
++	cpu_latency_qos_add_request(&ohci_nxp_qos, OHCI_NXP_LATENCY_US);
+ 	platform_set_drvdata(pdev, hcd);
+ 
+ 	dev_info(&pdev->dev, "at 0x%p, irq %d\n", hcd->regs, hcd->irq);
+@@ -227,6 +238,7 @@ static int ohci_hcd_nxp_probe(struct platform_device *pdev)
+ 		return ret;
+ 	}
+ 
++	cpu_latency_qos_remove_request(&ohci_nxp_qos);
+ 	ohci_nxp_stop_hc();
+ fail_resource:
+ 	usb_put_hcd(hcd);
+@@ -242,6 +254,7 @@ static int ohci_hcd_nxp_remove(struct platform_device *pdev)
+ 	struct usb_hcd *hcd = platform_get_drvdata(pdev);
+ 
+ 	usb_remove_hcd(hcd);
++	cpu_latency_qos_remove_request(&ohci_nxp_qos);
+ 	ohci_nxp_stop_hc();
+ 	usb_put_hcd(hcd);
+ 	clk_disable_unprepare(usb_host_clk);
+-- 
+2.53.0
+

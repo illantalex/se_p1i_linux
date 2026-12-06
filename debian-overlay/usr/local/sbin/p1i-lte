@@ -1,0 +1,22 @@
+#!/bin/sh
+# p1i-lte -- in USB host mode, keep an LTE modem's network up: wait for its interface (usb0
+# from rndis_host or cdc_ether, e.g. a SIMCom A7672E), run udhcpc on it while it is there,
+# start over when the modem is replugged. Started by /etc/boot.d/lte.
+B=/usr/local/bin/busybox
+IF=usb0
+while :; do
+	case $(readlink /sys/class/net/$IF/device/driver 2>/dev/null) in
+	*/rndis_host | */cdc_ether)
+		ip link set $IF up
+		# without -n: keeps asking (3 tries, 5 s pause) until the modem has a connection
+		$B udhcpc -f -i $IF -s /usr/local/share/p1i/udhcpc-lte -A 5 >/dev/null 2>&1 &
+		pid=$!
+		while [ -e /sys/class/net/$IF ] && kill -0 $pid 2>/dev/null; do
+			sleep 5
+		done
+		kill $pid 2>/dev/null
+		wait $pid 2>/dev/null
+		;;
+	esac
+	sleep 5
+done

@@ -43,6 +43,8 @@ EOF' \
 		"T0:2345:respawn:/sbin/agetty --autologin root -L 115200 ttyS0 vt100" \
 		>> "$1/etc/inittab"' \
 	--customize-hook='echo "export PATH=/usr/local/bin:\$PATH" > "$1/etc/profile.d/p1i.sh"' \
+	--customize-hook="sync-in $(dirname "$0")/debian-overlay /" \
+	--customize-hook='chown -R root:root "$1/etc/boot.d" "$1/usr/local/sbin" "$1/usr/local/share/p1i"' \
 	"$SUITE" "$OUT"
 
 echo "Done: $OUT ($(du -h "$OUT" | cut -f1))"

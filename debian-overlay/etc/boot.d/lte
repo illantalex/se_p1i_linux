@@ -1,0 +1,4 @@
+#!/bin/sh
+# Booted in USB host mode (pnx4008-p1i-host.dtb): keep an LTE modem's network up.
+grep -q "USB host" /proc/device-tree/model 2>/dev/null || exit 0
+setsid /usr/local/sbin/p1i-lte </dev/null >/dev/null 2>&1 &

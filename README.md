@@ -36,7 +36,7 @@ panel itself, so it relies on starting from Symbian.
 
 | Path | What |
 |---|---|
-| `patches/` | The kernel changes, 82 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
+| `patches/` | The kernel changes, 83 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
 | `p1i.config` | Kernel config fragment, applied with `KCONFIG_ALLCONFIG` on top of `allnoconfig` |
 | `dts/pnx4008-p1i.dts` | Board device tree (the copy to edit; `build.sh` syncs it into `linux/`) |
 | `dts/pnx4008-p1i-host.dts` | The same with the Fast-Port as USB host instead of USB device |
@@ -47,6 +47,7 @@ panel itself, so it relies on starting from Symbian.
 | `bgwtool.c` | WLAN (Philips BGW200 on SPI1) from user space, the reference for the kernel driver: firmware boot, Init, scan, connect, WPA2; built on its own, used by `rootfs/root/wlanboot.sh`; not usable while the `bgw200` driver has the module |
 | `initramfs-init.sh` | `/init`: switches to a Linux root on the Memory Stick (partition 2) if there is one, else runs the BusyBox system |
 | `mkdebian.sh` | Builds a minimal Debian armel root (sysvinit) as a tarball, on the PC |
+| `debian-overlay/` | Files `mkdebian.sh` adds to Debian: `p1i-lte` (LTE modem network in USB host mode) |
 | `capture.sh` | Runs a command on the phone's serial shell and saves the output on the PC |
 | `pc-usbnet.sh` | On the PC: addresses and NAT for the phone's USB network |
 | `sendfile.sh` | Copies a file from the PC to the phone over the serial shell (base64, md5-checked) |
@@ -153,12 +154,15 @@ The Fast-Port does not supply VBUS, so the device needs its own power. Tested wi
 SIMCom A7672E board on an 18650 cell, cabled with the SE USB cable and a micro-USB OTG
 adapter: the modem only enables its USB with VBUS present (3.0 V or more), so its micro-USB
 VBUS is fed from the cell through 1 kOhm, and the phone's VBUS contact is insulated. It shows
-up as `usb0` (RNDIS, DHCP from the modem: 192.168.0.100, gateway 192.168.0.1) and
-`ttyUSB0`-`ttyUSB3`:
+up as `usb0` (RNDIS) and `ttyUSB0`-`ttyUSB3` (AT commands on `ttyUSB1`). In host mode,
+`/etc/boot.d/lte` starts `p1i-lte`, which waits for the modem's interface and runs `udhcpc`
+on it (the modem hands out 192.168.0.100, gateway 192.168.0.1; DNS stays as in
+`/etc/resolv.conf`), again after a replug; the clock is set by NTP over it.
 
-    ip link set usb0 up
-    ip addr add 192.168.0.100/24 dev usb0
-    ip route replace default via 192.168.0.1 dev usb0
+Measured: 6.7 Mbit/s down and 4.5 up over plain HTTP (busybox's TLS manages about 1 Mbit/s),
+ping 25-170 ms. The host keeps the SoC out of STOP mode (STOP kills it), so with the display
+off the phone draws about 35 mA instead of 19 mA. With VBUS from its own cell, the modem
+does not recover from a pulled cable or a host restart by itself: switch it off and on.
 
 ## Debian on the Memory Stick
 

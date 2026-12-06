@@ -3,16 +3,22 @@
 # phone 192.168.7.2, PC 192.168.7.1 as gateway. Run by /init (or rcS) with the root to
 # configure as $1 ("" for the initramfs itself).
 R=$1
-ip link set usb0 up 2>/dev/null || exit 0
-ip addr add 192.168.7.2/24 dev usb0
-ip route add default via 192.168.7.1
+if grep -q "USB host" /proc/device-tree/model 2>/dev/null; then
+	# Booted with the Fast-Port as USB host: usb0, if there, is a modem's network, set up
+	# by DHCP in Debian (p1i-lte); only the DNS and clock parts below apply.
+	:
+else
+	ip link set usb0 up 2>/dev/null || exit 0
+	ip addr add 192.168.7.2/24 dev usb0
+	ip route add default via 192.168.7.1
+fi
 
 # A resolv.conf copied from a PC may point at a local resolver (127.0.0.53): replace it.
 grep -qs '^nameserver *[0-9]' $R/etc/resolv.conf && ! grep -qs '^nameserver *127\.' $R/etc/resolv.conf ||
 	printf 'nameserver 9.9.9.9\nnameserver 1.1.1.1\n' > $R/etc/resolv.conf
 
 # The clock starts from the RTC that Symbian shares (UTC), which is only as right as
-# Symbian's clock; apt rejects signatures from the future. Set it by NTP once the PC routes
+# Symbian's clock; apt rejects signatures from the future. Set it by NTP once the PC (or LTE) routes
 # (time.cloudflare.com by address: no DNS needed), trying for 10 minutes in the background,
 # and write the result to the RTC (Symbian then has it too). A one-shot ntpd does not mark
 # the kernel's time as synchronised, so the kernel's own write-back would not do it. Runs

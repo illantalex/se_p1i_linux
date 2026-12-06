@@ -1,0 +1,13 @@
+#!/bin/sh
+# udhcpc event script for the LTE modem (p1i-lte): address and default route. DNS stays as
+# in /etc/resolv.conf (public resolvers, reachable over LTE too).
+case $1 in
+deconfig)
+	ip addr flush dev "$interface"
+	;;
+bound | renew)
+	ip addr replace "$ip/${mask:-24}" dev "$interface"
+	[ -n "$router" ] && ip route replace default via "${router%% *}" dev "$interface"
+	;;
+esac
+exit 0
