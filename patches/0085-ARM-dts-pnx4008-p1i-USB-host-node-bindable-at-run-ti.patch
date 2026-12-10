@@ -1,0 +1,71 @@
+From a877dcb7fbf0b7111ecdee9202fadeff3d23bb87 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Thu, 10 Dec 2026 22:21:37 +0100
+Subject: [PATCH 85/85] ARM: dts: pnx4008-p1i: USB host node bindable at run
+ time
+
+The OHCI node is now always present, but with a compatible no driver
+matches ("nxp,pnx4008-ohci"): ohci-nxp would otherwise probe at boot and
+reconfigure the transceiver under the device controller. User space binds
+usb-ohci to it through driver_override when a self-powered device is
+plugged into the Fast-Port, after unbinding the device controller (both
+share the USB block). pnx4008-p1i-host.dts still boots straight into
+host mode by overriding the compatible.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm/boot/dts/pnx4008-p1i-host.dts | 7 ++++---
+ arch/arm/boot/dts/pnx4008-p1i.dts      | 8 +++++---
+ 2 files changed, 9 insertions(+), 6 deletions(-)
+
+diff --git a/arch/arm/boot/dts/pnx4008-p1i-host.dts b/arch/arm/boot/dts/pnx4008-p1i-host.dts
+index 389f2a645..dbe4d0f63 100644
+--- a/arch/arm/boot/dts/pnx4008-p1i-host.dts
++++ b/arch/arm/boot/dts/pnx4008-p1i-host.dts
+@@ -1,7 +1,8 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+- * Sony Ericsson P1i with the Fast-Port as USB host (e.g. for an LTE modem) instead of the
+- * USB device (Ethernet gadget). Booted with kexec from the normal kernel:
++ * Sony Ericsson P1i with the Fast-Port as USB host (e.g. for an LTE modem) from the start,
++ * without the USB device (Ethernet gadget); the normal device tree switches between the two
++ * at run time (p1i-usbmode). Booted with kexec from the normal kernel:
+  *   DTB=pnx4008-p1i-host ./kexec-deploy.sh
+  * Fast-Port VBUS is not supplied: the device needs its own power.
+  */
+@@ -16,5 +17,5 @@ &usbd {
+ };
+ 
+ &ohci {
+-	status = "okay";
++	compatible = "nxp,ohci-nxp", "usb-ohci";
+ };
+diff --git a/arch/arm/boot/dts/pnx4008-p1i.dts b/arch/arm/boot/dts/pnx4008-p1i.dts
+index 90274b0b0..c34d8dce2 100755
+--- a/arch/arm/boot/dts/pnx4008-p1i.dts
++++ b/arch/arm/boot/dts/pnx4008-p1i.dts
+@@ -429,16 +429,18 @@ idle@40004044 {
+ 		/*
+ 		 * USB host (OHCI, as on the LPC32xx), for a device on the Fast-Port such as an
+ 		 * LTE modem. It shares the block with the device controller, so only one of the
+-		 * two runs: pnx4008-p1i-host.dts switches to host mode (booted with kexec).
++		 * two drivers may be bound. The device controller is bound at boot; this node
++		 * matches no driver, so that ohci-nxp does not touch the transceiver at boot, and
++		 * p1i-usbmode (Debian) binds usb-ohci to it through driver_override when a device
++		 * is plugged in. pnx4008-p1i-host.dts instead boots straight into host mode.
+ 		 */
+ 		ohci: ohci@31020000 {
+-			compatible = "nxp,ohci-nxp", "usb-ohci";
++			compatible = "nxp,pnx4008-ohci";
+ 			reg = <0x31020000 0x300>;
+ 			interrupt-parent = <&sic1>;
+ 			interrupts = <27 IRQ_TYPE_LEVEL_HIGH>;
+ 			clocks = <&usbclk LPC32XX_USB_CLK_HOST>;
+ 			transceiver = <&usb_transceiver>;
+-			status = "disabled";
+ 		};
+ 
+ 		usbd: usbd@31020000 {
+-- 
+2.53.0
+

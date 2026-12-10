@@ -1,0 +1,6 @@
+#!/bin/sh
+# Normal device tree: switch the Fast-Port between USB device and host as needed.
+[ -e /sys/bus/platform/devices/31020000.usbd ] || exit 0
+[ -e /sys/bus/platform/devices/31020000.ohci ] || exit 0	# older kernels: no host node
+grep -q "USB host" /proc/device-tree/model 2>/dev/null && exit 0
+setsid /usr/local/sbin/p1i-usbmode </dev/null >/dev/null 2>&1 &

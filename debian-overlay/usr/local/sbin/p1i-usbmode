@@ -1,0 +1,80 @@
+#!/bin/sh
+# p1i-usbmode -- switch the Fast-Port between USB device (the Ethernet gadget, the network
+# to a PC) and USB host (a self-powered device such as an LTE modem), by what the USB
+# transceiver sees (register 8: bits 0-1 VBUS / session valid, bit 2 D+ high):
+#   device, no VBUS, the device controller not in a VBUS session (its charge line GPO_13
+#     low: in device mode the transceiver's VBUS bits are not reliable) and D+ pulled up
+#     (twice in a row) -> host: lpc32xx_udc unbound, usb-ohci bound to the host node
+#     (driver_override: the node matches no driver);
+#   host, VBUS (a PC) -> device at once; host with nothing attached for 30 s -> device.
+# After a switch the mode is held for 10 s.
+# Device is the default: with the host bound, the SoC's STOP mode is kept off. Started by
+# /etc/boot.d/usbmode with the normal device tree (pnx4008-p1i-host.dtb has no device side).
+B=/usr/local/bin/busybox
+P=/sys/bus/platform
+UDC=31020000.usbd
+HCD=31020000.ohci
+LOG=/run/p1i-usbmode.log
+
+log() { echo "$(cut -d' ' -f1 /proc/uptime) $*" >> $LOG; }
+
+to_host() {
+	log "to host"
+	echo $UDC > $P/drivers/lpc32xx_udc/unbind
+	echo usb-ohci > $P/devices/$HCD/driver_override
+	echo $HCD > $P/drivers/usb-ohci/bind
+}
+
+to_device() {
+	log "to device ($1)"
+	echo $HCD > $P/drivers/usb-ohci/unbind
+	echo $UDC > $P/drivers/lpc32xx_udc/bind
+	# a new gadget usb0: address and route as /etc/p1i-usbnet.sh gives them at boot
+	for i in 1 2 3 4 5 6 7 8 9 10; do
+		[ -e /sys/class/net/usb0 ] && break
+		sleep 1
+	done
+	ip link set usb0 up
+	ip addr add 192.168.7.2/24 dev usb0
+	ip route replace default via 192.168.7.1
+}
+
+up=0
+idle=0
+hold=0
+while :; do
+	sleep 2
+	if [ $hold -gt 0 ]; then
+		hold=$((hold - 1))
+		continue
+	fi
+	s=$(( $($B i2cget -f -y 2 0x2c 8 2>/dev/null || echo 0) ))
+	if [ -e $P/drivers/usb-ohci/$HCD ]; then
+		if [ $((s & 3)) != 0 ]; then
+			to_device "VBUS"
+			idle=0
+			hold=5
+		elif [ -e /sys/bus/usb/devices/1-1 ]; then
+			idle=0
+		else
+			idle=$((idle + 1))
+			if [ $idle -ge 15 ]; then
+				to_device "nothing attached"
+				idle=0
+				hold=5
+			fi
+		fi
+	else
+		charging=$(( ($($B devmem 0x4002800c) >> 13) & 1 ))	# P3_OUTP_STATE: GPO_13
+		if [ $((s & 3)) = 0 ] && [ $charging = 0 ] && [ $((s & 4)) != 0 ]; then
+			up=$((up + 1))
+			if [ $up -ge 2 ]; then
+				to_host
+				up=0
+				hold=5
+			fi
+		else
+			up=0
+		fi
+	fi
+done

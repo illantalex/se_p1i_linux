@@ -24,11 +24,11 @@ here. No reflashing; `reboot` returns to Symbian.
 | Memory Stick | Memory Stick Micro slot read/write (`/dev/mspblk0p1`, FAT), 4-bit mode: reads 4.2 MB/s, writes ~1.6 MB/s; polling |
 | Debian | trixie armel (sysvinit) from the Memory Stick's Linux partition, root shells on the display and serial console; ~12 MB RAM used at idle |
 | USB | device mode on the Fast-Port connector: Ethernet gadget (CDC ECM, 12 Mbit/s), phone 192.168.7.2; `pc-usbnet.sh` on the PC shares its internet connection |
-| USB host | OHCI (full speed) on the Fast-Port, booted with kexec (`pnx4008-p1i-host.dtb`, below); tested: SIMCom A7672E LTE modem (RNDIS + AT ports), 6.7 Mbit/s download |
+| USB host | OHCI (full speed) on the Fast-Port, switched to and from device mode by what is plugged in (`p1i-usbmode`, below); tested: SIMCom A7672E LTE modem (RNDIS + AT ports), 6.7 Mbit/s download |
 | Serial | 8250 console on UART6 (optional, needs soldering), UART5 |
 | Wi-Fi | Philips BGW200 (802.11b only): `wlan0`, scan, open and WPA2-PSK (CCMP) networks through `wpa_supplicant`; ~450 KB/s each way, ping ~4 ms; polling (below) |
 
-Not yet: fast or interrupt-driven Memory Stick access, switching USB host/device at runtime, recording, camera, the GSM
+Not yet: fast or interrupt-driven Memory Stick access, recording, camera, the GSM
 baseband, and power management. The kernel does not initialise the display controller or the
 panel itself, so it relies on starting from Symbian.
 
@@ -36,10 +36,10 @@ panel itself, so it relies on starting from Symbian.
 
 | Path | What |
 |---|---|
-| `patches/` | The kernel changes, 83 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
+| `patches/` | The kernel changes, 85 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
 | `p1i.config` | Kernel config fragment, applied with `KCONFIG_ALLCONFIG` on top of `allnoconfig` |
 | `dts/pnx4008-p1i.dts` | Board device tree (the copy to edit; `build.sh` syncs it into `linux/`) |
-| `dts/pnx4008-p1i-host.dts` | The same with the Fast-Port as USB host instead of USB device |
+| `dts/pnx4008-p1i-host.dts` | The same with the Fast-Port as USB host only (no switching) |
 | `busybox.config` | BusyBox 1.37.0: static, armel glibc |
 | `rootfs/` | `inittab` (shells on `ttyS0` and `tty1`), `rcS`, `root/regdump.sh` |
 | `initramfs.list` | Initramfs entries that need root to create (`/dev/console`) |
@@ -47,7 +47,7 @@ panel itself, so it relies on starting from Symbian.
 | `bgwtool.c` | WLAN (Philips BGW200 on SPI1) from user space, the reference for the kernel driver: firmware boot, Init, scan, connect, WPA2; built on its own, used by `rootfs/root/wlanboot.sh`; not usable while the `bgw200` driver has the module |
 | `initramfs-init.sh` | `/init`: switches to a Linux root on the Memory Stick (partition 2) if there is one, else runs the BusyBox system |
 | `mkdebian.sh` | Builds a minimal Debian armel root (sysvinit) as a tarball, on the PC |
-| `debian-overlay/` | Files `mkdebian.sh` adds to Debian: `p1i-lte` (LTE modem network in USB host mode) |
+| `debian-overlay/` | Files `mkdebian.sh` adds to Debian: `p1i-usbmode` (Fast-Port USB device/host switch), `p1i-lte` (LTE modem network) |
 | `capture.sh` | Runs a command on the phone's serial shell and saves the output on the PC |
 | `pc-usbnet.sh` | On the PC: addresses and NAT for the phone's USB network |
 | `sendfile.sh` | Copies a file from the PC to the phone over the serial shell (base64, md5-checked) |
@@ -145,24 +145,35 @@ module's states and messages.
 
 ## USB host: LTE modem
 
-The USB block runs either as device (the USB network to the PC) or as host, and the phone
-always starts as device. `DTB=pnx4008-p1i-host ./kexec-deploy.sh` boots the host variant;
-the USB network is gone then, so use the serial console (from there, the pair it left in
-`/boot`: `kexec -l /boot/zImage --dtb=/boot/pnx4008-p1i.dtb && sync && kexec -e`).
+The USB block runs either as device (the USB network to the PC) or as host; both drivers
+are in the kernel, only one is bound. The phone starts as device, and `p1i-usbmode`
+(started from `/etc/boot.d/usbmode`) watches the USB transceiver every 2 s:
+
+- device -> host when nothing supplies VBUS (neither VBUS valid nor session valid, and the
+  device controller is not charging from a VBUS session) but D+ is pulled up: a
+  self-powered device was plugged in;
+- host -> device as soon as VBUS appears (a PC), or after 30 s with nothing attached;
+- after a switch the mode is held for 10 s; the gadget's `usb0` gets its address and route
+  again when device mode comes back. Switches are logged in `/run/p1i-usbmode.log`.
+
+Device is the default because the host keeps STOP mode off. It needs a kernel whose device
+tree has the host node (older kernels: the hook does nothing). For host mode from the
+start, `DTB=pnx4008-p1i-host ./kexec-deploy.sh` boots the host-only variant.
 
 The Fast-Port does not supply VBUS, so the device needs its own power. Tested with a
 SIMCom A7672E board on an 18650 cell, cabled with the SE USB cable and a micro-USB OTG
 adapter: the modem only enables its USB with VBUS present (3.0 V or more), so its micro-USB
 VBUS is fed from the cell through 1 kOhm, and the phone's VBUS contact is insulated. It shows
-up as `usb0` (RNDIS) and `ttyUSB0`-`ttyUSB3` (AT commands on `ttyUSB1`). In host mode,
-`/etc/boot.d/lte` starts `p1i-lte`, which waits for the modem's interface and runs `udhcpc`
+up as `usb0` (RNDIS) and `ttyUSB0`-`ttyUSB3` (AT commands on `ttyUSB1`). `/etc/boot.d/lte`
+starts `p1i-lte`, which waits for the modem's interface and runs `udhcpc`
 on it (the modem hands out 192.168.0.100, gateway 192.168.0.1; DNS stays as in
 `/etc/resolv.conf`), again after a replug; the clock is set by NTP over it.
 
 Measured: 6.7 Mbit/s down and 4.5 up over plain HTTP (busybox's TLS manages about 1 Mbit/s),
 ping 25-170 ms. The host keeps the SoC out of STOP mode (STOP kills it), so with the display
 off the phone draws about 35 mA instead of 19 mA. With VBUS from its own cell, the modem
-does not recover from a pulled cable or a host restart by itself: switch it off and on.
+does not recover from a pulled cable or a host restart by itself: switch it off and on
+(`p1i-usbmode` goes back to device mode after 30 s and to host again once it attaches).
 
 ## Debian on the Memory Stick
 

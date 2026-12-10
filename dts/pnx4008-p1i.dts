@@ -429,16 +429,18 @@
 		/*
 		 * USB host (OHCI, as on the LPC32xx), for a device on the Fast-Port such as an
 		 * LTE modem. It shares the block with the device controller, so only one of the
-		 * two runs: pnx4008-p1i-host.dts switches to host mode (booted with kexec).
+		 * two drivers may be bound. The device controller is bound at boot; this node
+		 * matches no driver, so that ohci-nxp does not touch the transceiver at boot, and
+		 * p1i-usbmode (Debian) binds usb-ohci to it through driver_override when a device
+		 * is plugged in. pnx4008-p1i-host.dts instead boots straight into host mode.
 		 */
 		ohci: ohci@31020000 {
-			compatible = "nxp,ohci-nxp", "usb-ohci";
+			compatible = "nxp,pnx4008-ohci";
 			reg = <0x31020000 0x300>;
 			interrupt-parent = <&sic1>;
 			interrupts = <27 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&usbclk LPC32XX_USB_CLK_HOST>;
 			transceiver = <&usb_transceiver>;
-			status = "disabled";
 		};
 
 		usbd: usbd@31020000 {

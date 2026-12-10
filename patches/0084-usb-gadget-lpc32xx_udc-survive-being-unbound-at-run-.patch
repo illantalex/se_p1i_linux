@@ -1,0 +1,70 @@
+From 13070e7151b773a60446a954d1b8fdd52e40a667 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Thu, 10 Dec 2026 22:21:36 +0100
+Subject: [PATCH 84/85] usb: gadget: lpc32xx_udc: survive being unbound at run
+ time
+
+Unbinding the controller with a host connected oopsed: the gadget core
+disconnects and unbinds the gadget driver first, then calls udc_stop,
+and lpc32xx_stop() -> stop_activity() still called the driver's
+disconnect, whose data was gone (NULL dereference in
+__composite_disconnect). Clear udc->driver before stop_activity().
+
+Also stop the transceiver (VBUS) interrupt and wait for the pull-up and
+power work items in remove, before the memory they use is freed.
+
+Needed on the Sony Ericsson P1i, whose Fast-Port switches between this
+device controller and the OHCI host at run time. Verified there: unbind
+and bind with a PC connected, and device -> host -> device switches.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/usb/gadget/udc/lpc32xx_udc.c | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/usb/gadget/udc/lpc32xx_udc.c b/drivers/usb/gadget/udc/lpc32xx_udc.c
+index 6b65bedcf..f1ac5df7e 100644
+--- a/drivers/usb/gadget/udc/lpc32xx_udc.c
++++ b/drivers/usb/gadget/udc/lpc32xx_udc.c
+@@ -3060,6 +3060,13 @@ static int lpc32xx_stop(struct usb_gadget *gadget)
+ 	i2c_smbus_write_byte_data(udc->isp1301_i2c_client,
+ 		ISP1301_I2C_INTERRUPT_RISING | ISP1301_I2C_REG_CLEAR_ADDR, ~0);
+ 
++	/*
++	 * The gadget driver is already unbound (the core disconnected it before): stop_activity()
++	 * must not call its disconnect, whose data is gone (NULL dereference in
++	 * __composite_disconnect when the controller is unbound with a host connected).
++	 */
++	udc->driver = NULL;
++
+ 	if (udc->clocked) {
+ 		spin_lock(&udc->lock);
+ 		stop_activity(udc);
+@@ -3080,7 +3087,6 @@ static int lpc32xx_stop(struct usb_gadget *gadget)
+ 	}
+ 
+ 	udc->enabled = 0;
+-	udc->driver = NULL;
+ 
+ 	return 0;
+ }
+@@ -3328,6 +3334,16 @@ static int lpc32xx_udc_remove(struct platform_device *pdev)
+ 	if (udc->driver)
+ 		return -EBUSY;
+ 
++	/*
++	 * Unbound at run time (the P1i's Fast-Port switching to USB host): no VBUS handler or
++	 * work item may run after this, they would use the memory freed below.
++	 */
++	disable_irq(udc->udp_irq[IRQ_USB_ATX]);
++	cancel_work_sync(&udc->pullup_job);
++#ifdef CONFIG_PM
++	cancel_work_sync(&udc->power_job);
++#endif
++
+ 	if (cpu_latency_qos_request_active(&udc->pm_qos))
+ 		cpu_latency_qos_remove_request(&udc->pm_qos);
+ 
+-- 
+2.53.0
+
