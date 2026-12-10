@@ -47,6 +47,7 @@ panel itself, so it relies on starting from Symbian.
 | `bgwtool.c` | WLAN (Philips BGW200 on SPI1) from user space, the reference for the kernel driver: firmware boot, Init, scan, connect, WPA2; built on its own, used by `rootfs/root/wlanboot.sh`; not usable while the `bgw200` driver has the module |
 | `initramfs-init.sh` | `/init`: switches to a Linux root on the Memory Stick (partition 2) if there is one, else runs the BusyBox system |
 | `mkdebian.sh` | Builds a minimal Debian armel root (sysvinit) as a tarball, on the PC |
+| `docker-build.sh`, `docker/` | The same builds in a container: only Docker needed on the PC |
 | `debian-overlay/` | Files `mkdebian.sh` adds to Debian: `p1i-usbmode` (Fast-Port USB device/host switch), `p1i-lte` (LTE modem network) |
 | `capture.sh` | Runs a command on the phone's serial shell and saves the output on the PC |
 | `pc-usbnet.sh` | On the PC: addresses and NAT for the phone's USB network |
@@ -84,6 +85,34 @@ It grabs the input devices, so stop it (`killall p1ikbd`) before using `evdump`.
 
 ## Building
 
+### With Docker
+
+Only Docker is needed on the PC; `docker-build.sh` builds the image from `docker/Dockerfile`
+(Debian trixie with both ARM toolchains, the kernel build tools, mmdebstrap and qemu) and
+runs the native scripts below inside it, on this checkout:
+
+```sh
+./docker-build.sh                    # build/zImage-p1i: kernel, initramfs, tools
+./docker-build.sh debian             # debian-armel-trixie.tar.gz (see "Debian on the Memory Stick")
+./docker-build.sh payload ../linux_handover   # p1i_linux.bin in the handover project
+./docker-build.sh shell              # a shell in the build environment
+```
+
+The Debian root runs in a privileged container: mmdebstrap runs the armel packages' scripts
+under qemu, through the host kernel's `binfmt_misc`. If the host has no qemu-arm handler,
+`docker/binfmt.sh` registers the image's (until the host reboots). With
+`SSH_PUBKEY=~/.ssh/id_ed25519.pub ./docker-build.sh debian` that key logs in as root over SSH.
+
+What the build cannot provide, because it is not ours to distribute:
+
+- the audio DSP images and the WLAN firmware: copy them from the phone (see below and
+  "Wi-Fi"), into `firmware/` for the initramfs or `/lib/firmware` on the card;
+- the handover's Symbian app (`linuxhandover.sisx`): it needs the UIQ 3.1 SDK, the CSL ARM
+  toolchain and ActivePerl from a Windows install (see the handover project's README). The
+  bare-metal payload it loads, `p1i_linux.bin`, is built here (`payload` above).
+
+### Native
+
 Needs `arm-none-eabi-gcc` (kernel), `arm-linux-gnueabi-gcc` (armel glibc, for BusyBox and
 libgpiod), and the usual kernel build tools.
 
@@ -102,8 +131,8 @@ audio DSP images from the phone's `Z:\private\10200B19\` in `firmware/p1i-dsp/`
 (`DspStartupCode.bin`, `DspStartupData.bin`).
 
 To boot it, copy `build/zImage-p1i` into the handover project's `baremetal/`, run
-`./build-linux.sh payload` there, and copy the resulting `p1i_linux.bin` to
-`D:\other\p1i_linux.bin` on the phone (see the handover README).
+`./build-linux.sh payload` there (or `./docker-build.sh payload HANDOVER_DIR`), and copy the
+resulting `p1i_linux.bin` to `D:\other\p1i_linux.bin` on the phone (see the handover README).
 
 When changing the kernel, commit in `linux/` and refresh the series:
 
@@ -183,8 +212,12 @@ partition behind it, but its "format memory card" rewrites the whole card (delet
 partition). Partitioning is done from Linux on the phone, since over USB Symbian only exports
 the FAT partition.
 
-1. On the PC: `sudo ./mkdebian.sh` (needs `mmdebstrap` and qemu ARM emulation) and copy the
-   resulting `debian-armel-trixie.tar.gz` to the card.
+1. On the PC: `./docker-build.sh debian` (or natively `sudo ./mkdebian.sh`, which needs
+   `mmdebstrap` and qemu ARM emulation) and copy the resulting `debian-armel-trixie.tar.gz`
+   to the card. It has SSH (root by key: `SSH_PUBKEY`), kexec-tools, the audio and Wi-Fi
+   tools, a 128 MB swap file, and the files from `debian-overlay/` (USB device/host switch,
+   LTE modem network). The phone's own tools come from the initramfs, which copies them to
+   `/usr/local/bin` at every boot.
 2. On the phone, with the Linux partition at `/dev/mspblk0p2`:
    `mount /dev/mspblk0p2 /newroot && mkdir -p /tmp/card && mount /dev/mspblk0p1 /tmp/card &&
    tar -xzf /tmp/card/debian-armel-trixie.tar.gz -C /newroot && sync`
