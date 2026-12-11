@@ -52,8 +52,9 @@
  * addresses can hang the modem); if the modem refuses the call anyway, polling stops.
  *
  * Power key: it hangs on the modem's power chip, and the modem reports it as a notification,
- * message 0x25, method 3: 0 = pressed, 3 = released, then the key code 0x65 (seen with the
- * modem even in its shut-down state). p1ibat reports it as KEY_POWER on a uinput device
+ * method 3: 0 = pressed, 3 = released, then the key code 0x65 (seen with the modem even in
+ * its shut-down state). Its message number is 0x25 on one phone and 0x24 on another (or
+ * after another Symbian boot), so the key is told by method and code. p1ibat reports it as KEY_POWER on a uinput device
  * ("P1i power key", for whatever runs on top), and held for 3 s it reboots, which ends up
  * in Symbian: the way out of Linux without a shell. A short press switches the display off
  * and on (backlight bl_power; the keypad light follows it, and with the display off the
@@ -106,7 +107,7 @@
 #define MSG_BATTERY	0x04
 #define MSG_BATTERY2	0x21
 #define TYPE_LEVEL	3
-#define MSG_KEY		0x25
+#define KEY_METHOD	3	/* the key notification's method (its message number varies) */
 #define KEY_EVENT_DOWN	0
 #define KEY_EVENT_UP	3
 #define KEYCODE_POWER	0x65
@@ -398,7 +399,9 @@ static void handle_payload(const uint8_t *p, int n)
 	type = le32(p + 14);
 	if (n >= 2 + 20)
 		value = le32(p + 18);
-	if (msg == MSG_KEY && n >= 2 + 24 && (le32(p + 22) & 0xffff) == KEYCODE_POWER) {
+	if (msg != MSG_BATTERY && msg != MSG_BATTERY2 && type == KEY_METHOD && n >= 2 + 24 &&
+	    (le32(p + 22) & 0xffff) == KEYCODE_POWER &&
+	    (value == KEY_EVENT_DOWN || value == KEY_EVENT_UP)) {
 		if (value == KEY_EVENT_DOWN && !power_down_at) {
 			power_down_at = now();
 			power_key_report(1);
