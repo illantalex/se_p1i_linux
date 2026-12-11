@@ -18,7 +18,7 @@ here. No reflashing; `reboot` returns to Symbian.
 | Core | interrupts (MIC/SIC1/SIC2), tickless MSTIM clocksource/clockevent, watchdog reboot |
 | Buses | I2C1/I2C2, SoC GPIO, STMPE801 GPIO expander |
 | Sound | ALSA playback, 8-48 kHz stereo, through the audio DSP on a stream Symbian started (headphones; see the handover's README) |
-| FM radio | Si4703 tuner (`/dev/radio0`, `fm.sh`); audio after a handover with Symbian's FM radio playing, switchable with ALSA playback (below) |
+| FM radio | Si4703 tuner (`/dev/radio0`, `fm.sh`), its audio through the DSP to speaker or headphones, switchable with ALSA playback (below) |
 | Touchscreen | `lpc32xx_ts` (`/dev/input/event1`) |
 | RTC | the SoC RTC Symbian keeps running (UTC), set from NTP |
 | Memory Stick | Memory Stick Micro slot read/write (`/dev/mspblk0p1`, FAT), 4-bit mode: reads 4.2 MB/s, writes ~1.6 MB/s; polling |
@@ -36,7 +36,7 @@ panel itself, so it relies on starting from Symbian.
 
 | Path | What |
 |---|---|
-| `patches/` | The kernel changes, 86 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
+| `patches/` | The kernel changes, 87 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
 | `p1i.config` | Kernel config fragment, applied with `KCONFIG_ALLCONFIG` on top of `allnoconfig` |
 | `dts/pnx4008-p1i.dts` | Board device tree (the copy to edit; `build.sh` syncs it into `linux/`) |
 | `dts/pnx4008-p1i-host.dts` | The same with the Fast-Port as USB host only (no switching) |
@@ -148,18 +148,22 @@ rm patches/*.patch && git -C linux format-patch -o ../patches v6.1.2..p1i
 
 ## FM radio
 
-The headset cable is the antenna and shares the Fast-Port with USB, so use the serial
-console. The FM receiver's audio goes through the codec's line input and the audio DSP, and
-only Symbian's FM radio sets that path up completely:
+The headset cable is the antenna and shares the Fast-Port with USB: use the serial console,
+Wi-Fi or the phone's own UI ([fbshell](https://github.com/illantalex/fbshell)'s FM radio).
+The Si4703 is tuned through `/dev/radio0` (`/root/fm.sh on 99.3`, `seek`, `tune MHz`,
+`info`, `off`); its audio goes through the codec's line input and the audio DSP.
 
-1. create `D:\other\nostream.txt` on the card (the handover then leaves the DSP as it is),
-2. start the FM radio in Symbian with the headphones in, and hand over,
-3. `/root/fm.sh on 99.3` (`seek`, `tune MHz`, `info`, `off`).
+The ALSA control `Audio Source` switches the DSP's music path between ALSA playback (`PCM`)
+and the radio (`FM`), after any handover: the driver sets up line in as Symbian's FM radio
+does (slot 2 as line in, the codec input register, capture at 48 kHz) and wakes the DSP from
+standby first; it stays awake while `FM` is selected.
 
-The ALSA control `Audio Source` switches the DSP's music path between the radio and ALSA
-playback, as often as needed: `amixer -c 0 sset 'Audio Source' PCM` before playing, `FM` to
-go back. Playback is refused while `FM` is selected. After a normal handover (no
-`nostream.txt`), ALSA works, the radio stays silent and the control does not exist.
+    /root/fm.sh on 99.3
+    amixer -c 0 cset name='Audio Source' FM
+    amixer -c 0 cset name='Playback Route' Headphones     # or Speaker
+    amixer -c 0 cset name='Audio Source' PCM              # before playing music again
+
+Playback is refused while `FM` is selected.
 
 ## Wi-Fi
 

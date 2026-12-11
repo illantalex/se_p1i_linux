@@ -87,9 +87,13 @@ chroot /newroot /usr/local/bin/busybox sh -c "B=/usr/local/bin/busybox
 # USB network to the PC: address, route, DNS, clock (see /etc/p1i-usbnet.sh).
 /etc/p1i-usbnet.sh /newroot
 
-# The keypad daemon keeps running across switch_root: the display console gets typed on
-# from the first getty on.
-p1ikbd
+# The keypad daemon, inside the new root like p1ibat: it opens the console in front by its
+# path on each switch (fbshell and other programs on their own console), which from the
+# initramfs root would no longer exist after switch_root. Typing works from the first getty
+# on.
+chroot /newroot /usr/local/bin/busybox sh -c "B=/usr/local/bin/busybox
+	while [ ! -c /dev/tty0 ]; do \$B sleep 1; done
+	exec /usr/local/bin/p1ikbd" </dev/null >/dev/null 2>&1 &
 
 # Debian checks the root while it is still read-only, then remounts it read-write.
 mount -o remount,ro /newroot

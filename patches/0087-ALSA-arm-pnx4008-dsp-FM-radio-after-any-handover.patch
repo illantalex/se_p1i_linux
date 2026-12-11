@@ -1,0 +1,182 @@
+From 0a877fb4a6baaff56d3487522dcaeb07c4518b81 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Fri, 11 Dec 2026 18:58:10 +0100
+Subject: [PATCH 87/87] ALSA: arm: pnx4008-dsp: FM radio after any handover
+
+The "Audio Source" control only existed after a handover with Symbian's FM radio playing:
+on other handovers line in was not set up and switching to FM left the DSP silent. What
+was missing (found with fm-listen.sh): slot 2's type (message 7: line in) and the codec
+input register at audio block +0x7c as Symbian's radio leaves it, before line in is
+started (message 80 answers ok and starts nothing without them).
+
+With that register mapped (an optional sixth reg, 0x400e807c), the driver sets line in up
+itself and offers the control after any handover. A DSP in standby is restarted before
+the switch; FM keeps it awake, PCM lets it sleep again. A restarted DSP has no line in
+running, so PCM goes back to ARM_PCM1 alone after a restart.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm/boot/dts/pnx4008-p1i.dts |  7 ++--
+ sound/arm/pnx4008-dsp.c           | 59 ++++++++++++++++++++++---------
+ 2 files changed, 46 insertions(+), 20 deletions(-)
+
+diff --git a/arch/arm/boot/dts/pnx4008-p1i.dts b/arch/arm/boot/dts/pnx4008-p1i.dts
+index c34d8dce2..d8fe36819 100755
+--- a/arch/arm/boot/dts/pnx4008-p1i.dts
++++ b/arch/arm/boot/dts/pnx4008-p1i.dts
+@@ -486,11 +486,12 @@ audio-dsp@400c0000 {
+ 			 * APBP, DSPPLLCTRL to AUDIOPLLCTRL, the PCM halves, and the shared
+ 			 * buffer's parameters (status at 0x440, modules block at 0x800, FEV
+ 			 * at 0x810, filter blocks at 0x85c and 0x99c, message 52's block at
+-			 * 0xba4), and the codec registers of the audio block (outputs' mute
+-			 * at 0x24 and 0x3c)
++			 * 0xba4), the codec registers of the audio block (outputs' mute
++			 * at 0x24 and 0x3c), and the audio block's register at 0x7c (codec
++			 * input, for the FM receiver's line in)
+ 			 */
+ 			reg = <0x400c0000 0x40>, <0x400e8060 0x10>, <0x08001000 0x7e0>,
+-			      <0x08000400 0x800>, <0x400e8000 0x60>;
++			      <0x08000400 0x800>, <0x400e8000 0x60>, <0x400e807c 0x4>;
+ 			/* reloaded with DspCodecModule.bin and DspSrcFilterCoefs.bin */
+ 			memory-region = <&dsp_symbian>;
+ 			/* DAC_ON, SPK_SHDN# (NCP2892 speaker amplifier), SHF_SHDN# (MAX9722) */
+diff --git a/sound/arm/pnx4008-dsp.c b/sound/arm/pnx4008-dsp.c
+index b70128113..a24481543 100644
+--- a/sound/arm/pnx4008-dsp.c
++++ b/sound/arm/pnx4008-dsp.c
+@@ -34,12 +34,12 @@
+  * 4 = the codec's line input) and two paths (message 8 connects slots to them: the low byte
+  * of p0 is the music path to the headphones and speaker, the high byte a second one,
+  * probably the voice chain). Slot 1 is the PCM stream above; Symbian's FM radio puts slot
+- * 2, line in from the FM receiver, on the music path. After a handover with the FM radio
+- * playing, the "Audio Source" control switches the music path between the two: "PCM" for
+- * ALSA playback, "FM" for the radio (tuned with the si470x driver). The control only exists
+- * after such a handover: on one with the silent stream, line in is not set up (Symbian's
+- * radio does more than these messages), and switching left the DSP without PCM until the
+- * next handover.
++ * 2, line in from the FM receiver, on the music path. The "Audio Source" control switches
++ * the music path between the two: "PCM" for ALSA playback, "FM" for the radio (tuned with
++ * the si470x driver). Line in needs slot 2's type set and the codec input register (audio
++ * block +0x7c) as Symbian's radio leaves them before it is started; with that register
++ * mapped (optional sixth reg) the control exists after any handover, otherwise only after
++ * one with Symbian's FM radio playing.
+  *
+  * After a handover with no stream at all (D:\other\nostream.txt, radio off) the DSP is
+  * idle, and the driver sets up the PCM stream itself: the same switch, after the parameter
+@@ -149,6 +149,8 @@
+ #define PARAMS_OFF	0x400
+ #define STATUS_OFF	(0x440 - PARAMS_OFF)	/* DSP status block */
+ #define STATUS_LINE_IN_RATE	8	/* its halfword 4: line-in rate index, 8 with FM */
++#define SLOT_TYPES_FM	0x0408	/* message 7: slot 1 ARM PCM (8), slot 2 line in (4) */
++#define CODEC_INPUT_FM	0x010f0100	/* audio block +0x7c as Symbian's FM radio has it */
+ #define DSPPLL_LOCK	BIT(0)	/* DSPPLLCTRL: PLL locked */
+ #define FEV_WORDS	6	/* the FEV at shared buffer + 0x810 */
+ #define FEV_SHARED_OFF	0x810
+@@ -205,10 +207,11 @@ struct pnx4008_dsp {
+ 	phys_addr_t shared;		/* the shared buffer, 0 if the window is not mapped */
+ 	phys_addr_t modules;		/* the reserved area for the modules, 0 if none */
+ 	void __iomem *audio;		/* audio block codec registers, NULL if not mapped */
++	void __iomem *codec_input;	/* audio block +0x7c, NULL if not mapped */
+ 	struct gpio_desc *dac_gpio, *spk_gpio, *hp_gpio;	/* optional */
+ 	unsigned int route;		/* ROUTE_SPEAKER or ROUTE_HEADPHONES */
+ 	unsigned int volume;		/* percent of the DSP's full output gain */
+-	bool line_in;			/* Symbian's FM radio left line in running */
++	bool line_in;			/* line in runs (Symbian's FM radio, or ours) */
+ 	bool can_sleep;			/* the restart works: standby allowed */
+ 	bool asleep;			/* in standby, restarted on the next open */
+ 	struct mutex power_lock;	/* standby, wake-up and route changes */
+@@ -533,8 +536,9 @@ static int pnx4008_dsp_fev_source(struct pnx4008_dsp *dsp, u16 src)
+  * handover with Symbian's FM radio playing. PCM: slot 1 = PCM, slot 2 = line in; PCM only
+  * gets the DSP's requests with slot 2 on path B. Connecting a slot copies its format into
+  * the path (stereo, not the 8 kHz mono that Symbian's radio leaves in slot 1), so slot 1
+- * gets its rate first; later rate changes take effect while connected. FM: slot 1 back to
+- * 8 kHz mono (46 0x100) as Symbian's radio has it, line in captured at 48 kHz (80).
++ * gets its rate first; later rate changes take effect while connected. FM: slot 2's type
++ * and the codec input as Symbian's radio has them (else message 80 answers ok and starts
++ * nothing), slot 1 back to 8 kHz mono (46 0x100), line in captured at 48 kHz (80).
+  */
+ static int pnx4008_dsp_set_source(struct pnx4008_dsp *dsp, unsigned int source)
+ {
+@@ -553,7 +557,11 @@ static int pnx4008_dsp_set_source(struct pnx4008_dsp *dsp, unsigned int source)
+ 		if (!ret)
+ 			apbp_wr(dsp, APBP_PMASK, apbp_rd(dsp, APBP_PMASK) & ~STREAM_SEM);
+ 	} else {
+-		ret = pnx4008_dsp_msg(dsp, MSG_STREAM_RATE, STREAM_AREA, 0x100);
++		ret = pnx4008_dsp_msg(dsp, MSG_SLOT_TYPE, SLOT_TYPES_FM, 0);
++		if (!ret && dsp->codec_input)
++			writel(CODEC_INPUT_FM, dsp->codec_input);
++		if (!ret)
++			ret = pnx4008_dsp_msg(dsp, MSG_STREAM_RATE, STREAM_AREA, 0x100);
+ 		if (!ret)
+ 			ret = pnx4008_dsp_msg(dsp, MSG_SRC_TABLE, 0x108 + 16 * 8, 0);
+ 		if (!ret)
+@@ -562,8 +570,10 @@ static int pnx4008_dsp_set_source(struct pnx4008_dsp *dsp, unsigned int source)
+ 			ret = pnx4008_dsp_msg(dsp, MSG_SLOT_PATH, 0x0002, 0);
+ 		if (!ret)
+ 			ret = pnx4008_dsp_fev_source(dsp, FEV_SRC_LINE_IN);
+-		if (!ret)
++		if (!ret) {
+ 			apbp_wr(dsp, APBP_PMASK, apbp_rd(dsp, APBP_PMASK) | STREAM_SEM);
++			dsp->line_in = true;
++		}
+ 	}
+ 	return ret;
+ }
+@@ -595,11 +605,18 @@ static int pnx4008_dsp_source_put(struct snd_kcontrol *kctl, struct snd_ctl_elem
+ 		return 0;
+ 	if (dsp->substream)
+ 		return -EBUSY;		/* playback open: its stream would stop */
+-	ret = pnx4008_dsp_set_source(dsp, source);
+-	if (ret)
+-		return ret;
+-	WRITE_ONCE(dsp->source, source);
+-	return 1;
++	/* a DSP in standby is restarted first (FM keeps it awake, PCM lets it sleep again) */
++	cancel_delayed_work_sync(&dsp->standby_work);
++	mutex_lock(&dsp->power_lock);
++	ret = dsp->asleep ? pnx4008_dsp_wake(dsp) : 0;
++	if (!ret)
++		ret = pnx4008_dsp_set_source(dsp, source);
++	if (!ret)
++		WRITE_ONCE(dsp->source, source);
++	mutex_unlock(&dsp->power_lock);
++	if (READ_ONCE(dsp->source) == SOURCE_PCM)
++		pnx4008_dsp_schedule_standby(dsp);
++	return ret ? ret : 1;
+ }
+ 
+ static const struct snd_kcontrol_new pnx4008_dsp_source_ctl = {
+@@ -866,6 +883,7 @@ static int pnx4008_dsp_wake(struct pnx4008_dsp *dsp)
+ 	int ret;
+ 
+ 	ret = pnx4008_dsp_restart(dsp);
++	dsp->line_in = false;		/* a restarted DSP has no line in running */
+ 	if (!ret)
+ 		ret = pnx4008_dsp_idle_setup(dsp);
+ 	if (!ret)
+@@ -1065,6 +1083,12 @@ static int pnx4008_dsp_probe(struct platform_device *pdev)
+ 		if (IS_ERR(dsp->audio))
+ 			return PTR_ERR(dsp->audio);
+ 	}
++	/* Optional: the codec input register, for line in (FM) after any handover */
++	if (platform_get_resource(pdev, IORESOURCE_MEM, 5)) {
++		dsp->codec_input = devm_platform_ioremap_resource(pdev, 5);
++		if (IS_ERR(dsp->codec_input))
++			return PTR_ERR(dsp->codec_input);
++	}
+ 	dsp->dac_gpio = devm_gpiod_get_optional(dev, "dac", GPIOD_ASIS);
+ 	dsp->spk_gpio = devm_gpiod_get_optional(dev, "speaker-amp", GPIOD_ASIS);
+ 	dsp->hp_gpio = devm_gpiod_get_optional(dev, "headphone-amp", GPIOD_ASIS);
+@@ -1135,7 +1159,8 @@ static int pnx4008_dsp_probe(struct platform_device *pdev)
+ 	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_PLAYBACK, &pnx4008_dsp_ops);
+ 	snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_VMALLOC, NULL, 0, 0);
+ 
+-	if (fm_handover) {
++	/* FM: after Symbian's FM radio, or wherever the driver can set up line in itself */
++	if (fm_handover || (dsp->codec_input && dsp->params && dsp->audio)) {
+ 		ret = snd_ctl_add(card, snd_ctl_new1(&pnx4008_dsp_source_ctl, dsp));
+ 		if (ret)
+ 			return ret;
+-- 
+2.53.0
+

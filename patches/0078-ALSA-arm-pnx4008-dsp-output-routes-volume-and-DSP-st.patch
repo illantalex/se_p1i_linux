@@ -1,7 +1,7 @@
 From d79e02f0960e5d74dcbbc8024066410e36167ce7 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Tue, 24 Nov 2026 21:10:30 +0100
-Subject: [PATCH 78/86] ALSA: arm: pnx4008-dsp: output routes, volume and DSP
+Subject: [PATCH 78/87] ALSA: arm: pnx4008-dsp: output routes, volume and DSP
  standby
 
 With the DSP running all the time (adopted or restarted), pnx4008-idle

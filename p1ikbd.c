@@ -3,7 +3,7 @@
  * p1ikbd -- P1i keypad to console, the way Symbian does it.
  *
  * Grabs the keypad and jog dial input devices (so the kernel's console keymap no longer sees
- * them) and types characters into the active virtual console with TIOCSTI:
+ * them) and types characters into the virtual console in front with TIOCSTI:
  *
  *   Shift, Alt     act on the next key only; pressed twice they lock (Caps / Alt lock),
  *                  a third press unlocks
@@ -22,6 +22,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <linux/input.h>
+#include <linux/vt.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -70,18 +71,48 @@ enum mod { MOD_OFF, MOD_ONCE, MOD_LOCK };
 
 static enum mod shift, alt;
 static int ctrl_once, verbose;
-static int tty = -1;
+static int ctl = -1;		/* /dev/tty0, to ask which console is in front */
+static int tty = -1, tty_num;	/* that console */
 
 /* Key being held and what it typed, for auto-repeat; rep_code < 0: nothing to repeat. */
 static int rep_code = -1;
 static char rep_out[8];
 static long rep_next_ms;
 
+/*
+ * An open /dev/tty0 stays with the console that was in front when it was opened, so follow
+ * console switches (e.g. a program started with openvt -s) by opening the one in front now.
+ * A console is hung up when its session leader exits, which leaves our file useless: then
+ * open it again.
+ */
+static void open_front(int force)
+{
+	struct vt_stat vs;
+	char path[16];
+	int fd;
+
+	if (ioctl(ctl, VT_GETSTATE, &vs) || (vs.v_active == tty_num && !force))
+		return;
+	snprintf(path, sizeof(path), "/dev/tty%u", vs.v_active);
+	fd = open(path, O_RDWR | O_NOCTTY);
+	if (fd < 0)
+		return;
+	if (tty >= 0)
+		close(tty);
+	tty = fd;
+	tty_num = vs.v_active;
+}
+
 static void type(const char *s)
 {
-	for (; *s; s++)
-		if (ioctl(tty, TIOCSTI, s) < 0)
+	open_front(0);
+	for (; *s; s++) {
+		if (!ioctl(tty >= 0 ? tty : ctl, TIOCSTI, s))
+			continue;
+		open_front(1);
+		if (ioctl(tty >= 0 ? tty : ctl, TIOCSTI, s) < 0)
 			perror("TIOCSTI");
+	}
 }
 
 static long now_ms(void)
@@ -223,9 +254,8 @@ int main(int argc, char **argv)
 
 	verbose = argc > 1 && !strcmp(argv[1], "-f");
 
-	/* tty0 is whichever virtual console is in front. */
-	tty = open("/dev/tty0", O_RDWR | O_NOCTTY);
-	if (tty < 0) {
+	ctl = open("/dev/tty0", O_RDWR | O_NOCTTY);
+	if (ctl < 0) {
 		perror("/dev/tty0");
 		return 1;
 	}

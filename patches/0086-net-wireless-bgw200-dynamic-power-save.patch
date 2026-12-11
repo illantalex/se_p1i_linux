@@ -1,7 +1,7 @@
 From dc1a24788377ce90a7b6a9b9e1cf5ebe5877aba3 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Fri, 11 Dec 2026 15:21:59 +0100
-Subject: [PATCH 86/86] net: wireless: bgw200: dynamic power save
+Subject: [PATCH 86/87] net: wireless: bgw200: dynamic power save
 
 While associated, the module dozes (MLME-POWERMGT: header 20, 0, 5; mode, WakeUp,
 ReceiveDTIMs) after ps_timeout_ms (200) without traffic, and is woken before anything is
