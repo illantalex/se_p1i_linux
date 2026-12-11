@@ -1,7 +1,7 @@
 From a877dcb7fbf0b7111ecdee9202fadeff3d23bb87 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Thu, 10 Dec 2026 22:21:37 +0100
-Subject: [PATCH 85/85] ARM: dts: pnx4008-p1i: USB host node bindable at run
+Subject: [PATCH 85/86] ARM: dts: pnx4008-p1i: USB host node bindable at run
  time
 
 The OHCI node is now always present, but with a compatible no driver

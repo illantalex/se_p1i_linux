@@ -1,0 +1,242 @@
+From dc1a24788377ce90a7b6a9b9e1cf5ebe5877aba3 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Fri, 11 Dec 2026 15:21:59 +0100
+Subject: [PATCH 86/86] net: wireless: bgw200: dynamic power save
+
+While associated, the module dozes (MLME-POWERMGT: header 20, 0, 5; mode, WakeUp,
+ReceiveDTIMs) after ps_timeout_ms (200) without traffic, and is woken before anything is
+sent to it. A dozing module ignores messages until woken as Symbian's PDD does it:
+registers 6 = 0xff, 8 = 1, 13 = 0, then register 22 reads 2 and register 23 drains to 0.
+Switched with set_power_mgmt (iw dev wlan0 set power_save), on by default.
+
+In standby with the display off, the P1i draws about 31 mA associated instead of 160 mA
+(23 mA with the interface down).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/net/wireless/bgw200.c | 113 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 113 insertions(+)
+
+diff --git a/drivers/net/wireless/bgw200.c b/drivers/net/wireless/bgw200.c
+index b2af433c3..a52aca7da 100644
+--- a/drivers/net/wireless/bgw200.c
++++ b/drivers/net/wireless/bgw200.c
+@@ -24,6 +24,10 @@
+  * their type (12 = received frame, 17 = MLME answer, 18 = MIB answer). Only one command is
+  * sent at a time: queued commands wedge the firmware.
+  *
++ * Power save is on by default (iw dev wlan0 set power_save off/on): while associated the
++ * module dozes after ps_timeout_ms without traffic (about 31 mA for the phone in standby,
++ * against 160 mA awake) and is woken before anything is sent.
++ *
+  * This version polls the cause register from a kernel thread (every millisecond while
+  * something happens, less often when idle): WLAN_IRQ (GPI_04) reads low throughout, also
+  * with a cause pending, so it is only logged (debug=1). The module
+@@ -85,11 +89,14 @@
+ #define BGW_REG_LEN		0x03		/* length of the next bulk transfer */
+ #define BGW_REG_RXLEN		0x04
+ #define BGW_REG_START		0x05
++#define BGW_REG_WAKE_MASK	0x06
++#define BGW_REG_WAKE		0x08
+ #define BGW_REG_BOOT		0x0d
+ #define BGW_REG_EVENT		0x0f
+ #define BGW_REG_TXDONE		0x10
+ #define BGW_REG_BOOTSTATE	0x11
+ #define BGW_REG_STATE		0x12
++#define BGW_REG_POWER		0x16		/* 2 = awake */
+ #define BGW_REG_BLOCKS		0x17
+ 
+ #define BGW_CAUSE_EVENT		BIT(0)
+@@ -110,6 +117,7 @@
+ #define BGW_CLASS_MLME		20
+ #define BGW_CLASS_MIB		23
+ #define BGW_SUB_INIT		0
++#define BGW_SUB_POWERMGT	0
+ #define BGW_SUB_CONNECT		1
+ #define BGW_SUB_SCAN		1
+ #define BGW_SUB_DEAUTH		4
+@@ -150,6 +158,10 @@ static unsigned int idle_poll_ms = 20;
+ module_param(idle_poll_ms, uint, 0644);
+ MODULE_PARM_DESC(idle_poll_ms, "Interrupt cause polling interval while idle (ms)");
+ 
++static unsigned int ps_timeout_ms = 200;
++module_param(ps_timeout_ms, uint, 0644);
++MODULE_PARM_DESC(ps_timeout_ms, "Time without traffic before the module dozes, with power save on (ms)");
++
+ static bool debug;
+ module_param(debug, bool, 0644);
+ MODULE_PARM_DESC(debug, "Log module events, states and messages");
+@@ -198,6 +210,9 @@ struct bgw200 {
+ 	unsigned long tx_since;
+ 	u8 cmd_kind;				/* answer awaited for this kind, or 0 */
+ 	unsigned long cmd_deadline;
++	bool ps;				/* the module is in power save */
++	bool ps_enabled;			/* power save wanted (cfg80211) */
++	unsigned long last_traffic;
+ 	u8 *rx;
+ 
+ 	/* connection state, shared by the cfg80211 operations and the thread */
+@@ -568,6 +583,7 @@ static void bgw_rx_frame(struct bgw200 *bgw, const u8 *m, unsigned int n)
+ 	skb_put_data(skb, llc + BGW_LLC_LEN, pl);
+ 	skb->protocol = eth_type_trans(skb, ndev);
+ 	ndev->stats.rx_packets++;
++	bgw->last_traffic = jiffies;
+ 	ndev->stats.rx_bytes += skb->len + ETH_HLEN;
+ 	netif_rx(skb);
+ }
+@@ -782,6 +798,83 @@ static bool bgw_service(struct bgw200 *bgw)
+ 	return true;
+ }
+ 
++/*
++ * Wake a dozing module before talking to it (the PDD's SPI interface, slot 44): registers 6 =
++ * 0xff, 8 = 1, 13 = 0, then register 22 reads 2 (the request repeated every 500 reads) and
++ * register 23 drains to 0.
++ */
++static int bgw_wake(struct bgw200 *bgw)
++{
++	unsigned long end = jiffies + msecs_to_jiffies(500);
++	unsigned int i;
++
++	bgw_wreg(bgw, BGW_REG_WAKE_MASK, 0xff);
++	bgw_wreg(bgw, BGW_REG_WAKE, 1);
++	bgw_wreg(bgw, BGW_REG_BOOT, 0);
++	for (i = 1; bgw_rreg(bgw, BGW_REG_POWER) != 2; i++) {
++		if (time_after(jiffies, end))
++			return -ETIMEDOUT;
++		if (i % 500 == 0) {
++			bgw_wreg(bgw, BGW_REG_WAKE_MASK, 0xff);
++			bgw_wreg(bgw, BGW_REG_WAKE, 1);
++		}
++		udelay(20);
++	}
++	while (bgw_rreg(bgw, BGW_REG_BLOCKS)) {
++		if (time_after(jiffies, end))
++			return -ETIMEDOUT;
++		udelay(20);
++	}
++	bgw_dbg(bgw, "awake after %u reads\n", i);
++	return 0;
++}
++
++/*
++ * Power management (DPddPwrSaveEnterCmd and DPddPwrSaveExitCmd, MLME-POWERMGT.request):
++ * header (20, 0, 5), [13] 1 = power save, [14] WakeUp, [18] ReceiveDTIMs (32-bit); taken
++ * with a transmit done and a state change (register 18 = 4 after entering). Symbian enters
++ * with (1, 0, 1) and leaves with (0, 1, 0), after waking the module.
++ */
++static bool bgw_send_ps(struct bgw200 *bgw, bool on)
++{
++	u8 b[BGW_HDR_LEN + 9];
++
++	bgw_msg_header(b, BGW_CLASS_MLME, BGW_SUB_POWERMGT, 5);
++	b[13] = on;
++	put_unaligned_le32(!on, b + 14);
++	put_unaligned_le32(on, b + 18);
++	if (!on && bgw_wake(bgw))
++		dev_warn(bgw->dev, "module does not wake up\n");
++	if (bgw_send(bgw, b, sizeof(b)))
++		return false;
++	bgw_dbg(bgw, "power save %s\n", on ? "on" : "off");
++	bgw->ps = on;
++	bgw->tx_busy = true;
++	bgw->tx_since = jiffies;
++	return true;
++}
++
++/*
++ * Dynamic power save, as Symbian does it: the module dozes (and the access point buffers its
++ * frames) after ps_timeout_ms without traffic while associated, and is woken before anything
++ * is sent to it.
++ */
++static bool bgw_power_save(struct bgw200 *bgw)
++{
++	bool want;
++
++	if (bgw->tx_busy || bgw->cmd_kind || bgw->dead)
++		return false;
++	if (bgw->ps)
++		want = READ_ONCE(bgw->ps_enabled) && skb_queue_empty(&bgw->txq) &&
++		       READ_ONCE(bgw->conn) == BGW_CONNECTED;
++	else
++		want = READ_ONCE(bgw->ps_enabled) && skb_queue_empty(&bgw->txq) &&
++		       READ_ONCE(bgw->conn) == BGW_CONNECTED &&
++		       time_after(jiffies, bgw->last_traffic + msecs_to_jiffies(ps_timeout_ms));
++	return want != bgw->ps && bgw_send_ps(bgw, want);
++}
++
+ static bool bgw_send_next(struct bgw200 *bgw)
+ {
+ 	struct net_device *ndev = bgw->ndev;
+@@ -790,6 +883,8 @@ static bool bgw_send_next(struct bgw200 *bgw)
+ 
+ 	if (bgw->tx_busy || bgw->cmd_kind || bgw->dead)
+ 		return false;
++	if (bgw->ps && !skb_queue_empty(&bgw->txq))
++		return bgw_send_ps(bgw, false);
+ 	skb = skb_dequeue(&bgw->txq);
+ 	if (!skb)
+ 		return false;
+@@ -801,6 +896,7 @@ static bool bgw_send_next(struct bgw200 *bgw)
+ 	bgw->tx_busy = true;
+ 	bgw->tx_since = jiffies;
+ 	if (cb->kind == BGW_KIND_FRAME) {
++		bgw->last_traffic = jiffies;
+ 		ndev->stats.tx_packets++;
+ 		ndev->stats.tx_bytes += cb->frame_len;
+ 	} else if (cb->kind != BGW_KIND_CMD) {
+@@ -848,6 +944,8 @@ static int bgw_thread(void *data)
+ 		did = bgw_service(bgw);
+ 		did |= bgw_send_next(bgw);
+ 		bgw_timeouts(bgw);
++		/* not counted as activity: it would keep the fast polling going */
++		bgw_power_save(bgw);
+ 		if (did) {
+ 			active = jiffies;
+ 			cond_resched();
+@@ -918,6 +1016,8 @@ static int bgw_open(struct net_device *ndev)
+ 	bgw->tx_busy = false;
+ 	bgw->cmd_kind = 0;
+ 	bgw->conn = BGW_IDLE;
++	bgw->ps = false;
++	bgw->last_traffic = jiffies;
+ 	bgw->thread = kthread_run(bgw_thread, bgw, "bgw200");
+ 	if (IS_ERR(bgw->thread)) {
+ 		ret = PTR_ERR(bgw->thread);
+@@ -1164,6 +1264,17 @@ static int bgw_set_default_key(struct wiphy *wiphy, struct net_device *ndev, int
+ 	return 0;
+ }
+ 
++static int bgw_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev, bool enabled,
++			      int timeout)
++{
++	struct bgw200 *bgw = bgw_from_wiphy(wiphy);
++
++	WRITE_ONCE(bgw->ps_enabled, enabled);
++	WRITE_ONCE(bgw->kick, true);
++	wake_up(&bgw->wait);
++	return 0;
++}
++
+ static const struct cfg80211_ops bgw_cfg_ops = {
+ 	.scan			= bgw_scan,
+ 	.connect		= bgw_connect,
+@@ -1171,6 +1282,7 @@ static const struct cfg80211_ops bgw_cfg_ops = {
+ 	.add_key		= bgw_add_key,
+ 	.del_key		= bgw_del_key,
+ 	.set_default_key	= bgw_set_default_key,
++	.set_power_mgmt		= bgw_set_power_mgmt,
+ };
+ 
+ #define BGW_CHAN(n) { \
+@@ -1258,6 +1370,7 @@ static int bgw_probe(struct platform_device *pdev)
+ 	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
+ 	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
+ 	wiphy->max_scan_ssids = 1;
++	wiphy->flags |= WIPHY_FLAG_PS_ON_BY_DEFAULT;
+ 	wiphy->cipher_suites = bgw_ciphers;
+ 	wiphy->n_cipher_suites = ARRAY_SIZE(bgw_ciphers);
+ 
+-- 
+2.53.0
+

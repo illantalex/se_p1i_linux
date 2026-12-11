@@ -1,7 +1,7 @@
 From 13070e7151b773a60446a954d1b8fdd52e40a667 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Thu, 10 Dec 2026 22:21:36 +0100
-Subject: [PATCH 84/85] usb: gadget: lpc32xx_udc: survive being unbound at run
+Subject: [PATCH 84/86] usb: gadget: lpc32xx_udc: survive being unbound at run
  time
 
 Unbinding the controller with a host connected oopsed: the gadget core

@@ -36,7 +36,7 @@ panel itself, so it relies on starting from Symbian.
 
 | Path | What |
 |---|---|
-| `patches/` | The kernel changes, 85 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
+| `patches/` | The kernel changes, 86 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
 | `p1i.config` | Kernel config fragment, applied with `KCONFIG_ALLCONFIG` on top of `allnoconfig` |
 | `dts/pnx4008-p1i.dts` | Board device tree (the copy to edit; `build.sh` syncs it into `linux/`) |
 | `dts/pnx4008-p1i-host.dts` | The same with the Fast-Port as USB host only (no switching) |
@@ -172,6 +172,12 @@ down. WPA2-PSK runs in `wpa_supplicant` (`apt install wpasupplicant iw`):
     ip link set wlan0 up
     wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant/wlan0.conf
     ip addr add 192.168.50.2/24 dev wlan0      # or a DHCP client
+
+Power save is on by default: while associated, the module dozes 200 ms after the last frame
+(the access point keeps frames for it until the next beacon) and is woken before anything is
+sent, which adds up to a beacon interval to the first ping. In standby with the display off
+the phone then draws about 31 mA, against 160 mA with `iw dev wlan0 set power_save off`
+and 23 mA with `wlan0` down. The driver's `ps_timeout_ms` parameter sets the delay.
 
 The module is 802.11b only, so access points that offer only g/n rates stay invisible. Only
 CCMP is supported (no TKIP, WEP or WPA3). The driver polls the module from a kernel thread
