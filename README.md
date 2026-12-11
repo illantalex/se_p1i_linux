@@ -105,8 +105,9 @@ under qemu, through the host kernel's `binfmt_misc`. If the host has no qemu-arm
 
 What the build cannot provide, because it is not ours to distribute:
 
-- the audio DSP images and the WLAN firmware: copy them from the phone (see below and
-  "Wi-Fi"), into `firmware/` for the initramfs or `/lib/firmware` on the card;
+- the audio DSP images and the WLAN firmware: the handover app copies them from the
+  phone's ROM to the card (`D:\other\firmware\`) at every handover, and Linux's init puts
+  them into `/lib/firmware` (see below);
 - the handover's Symbian app (`linuxhandover.sisx`): it needs the UIQ 3.1 SDK, the CSL ARM
   toolchain and ActivePerl from a Windows install (see the handover project's README). The
   bare-metal payload it loads, `p1i_linux.bin`, is built here (`payload` above).
@@ -125,10 +126,15 @@ unpacks the kernel into `linux/` as a git repository and applies `patches/` on a
 `p1i`. The result is `build/zImage-p1i`: the zImage with the device tree appended and the
 initramfs built in.
 
-Proprietary firmware is not part of this repository. If a local `firmware/` directory
-exists, `build.sh` copies it into the initramfs as `/lib/firmware`; `dsptool` expects the
-audio DSP images from the phone's `Z:\private\10200B19\` in `firmware/p1i-dsp/`
-(`DspStartupCode.bin`, `DspStartupData.bin`).
+Proprietary firmware is not part of this repository. The handover app copies it from
+Symbian's ROM to the card's `other/firmware/` (only files that are missing or changed): the
+audio DSP images from `Z:\private\10200B19\` to `p1i-dsp/`, the WLAN firmware from
+`Z:\resource\`. At boot, `/init` copies that directory into `/lib/firmware`, both in the
+initramfs and on the Debian root. The DSP driver is built in and reads its two modules
+before the card is mounted, so it only sees them in the initramfs itself: if a local
+`firmware/` directory exists, `build.sh` builds it in as `/lib/firmware` (only needed after
+a kexec from a kernel without the DSP memory reservation; otherwise Symbian's copy in RAM is
+used).
 
 To boot it, copy `build/zImage-p1i` into the handover project's `baremetal/`, run
 `./build-linux.sh payload` there (or `./docker-build.sh payload HANDOVER_DIR`), and copy the
@@ -158,8 +164,8 @@ go back. Playback is refused while `FM` is selected. After a normal handover (no
 ## Wi-Fi
 
 The WLAN module is a Philips BGW200 on SPI1, driven by `bgw200` (cfg80211, the module does
-its own MAC). Its firmware comes from Symbian's `Z:\resource`: copy `PhgSA2443_boot.bin` and
-`PhgSA2443_firmware.bin` to `/lib/firmware` in Debian (they are not in this repository). The
+its own MAC). Its firmware, `PhgSA2443_boot.bin` and `PhgSA2443_firmware.bin` from Symbian's
+`Z:\resource`, reaches `/lib/firmware` through the card (see "Building"). The
 module gets power and its firmware when `wlan0` goes up (about 1 s) and is off while it is
 down. WPA2-PSK runs in `wpa_supplicant` (`apt install wpasupplicant iw`):
 

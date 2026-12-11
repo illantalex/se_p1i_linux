@@ -25,19 +25,22 @@ while [ ! -b /dev/mspblk0 ] && [ $i -lt 30 ]; do usleep 100000; i=$((i + 1)); do
 [ -b /dev/mspblk0 ] || fallback "no Memory Stick"
 i=0
 while [ ! -b $ROOT ] && [ $i -lt 20 ]; do usleep 100000; i=$((i + 1)); done
-[ -b $ROOT ] || fallback "no partition 2 on the Memory Stick"
 
+# The firmware the handover app copies from Symbian's ROM to the card's other/firmware/
+# (audio DSP, WLAN) goes into /lib/firmware, for this initramfs and (below) the Linux root.
 if mount -o ro /dev/mspblk0p1 /mnt 2>/dev/null; then
+	[ -d /mnt/other/firmware ] && mkdir -p /lib/firmware && cp -r /mnt/other/firmware/. /lib/firmware/
 	noroot=$([ -e /mnt/other/noroot ] && echo 1)
 	umount /mnt
-	[ -n "$noroot" ] && fallback "other/noroot on the card"
 fi
+[ -b $ROOT ] || fallback "no partition 2 on the Memory Stick"
+[ -n "$noroot" ] && fallback "other/noroot on the card"
 
 mount -o rw,noatime $ROOT /newroot || fallback "cannot mount $ROOT"
 [ -e /newroot/sbin/init ] || fallback "no /sbin/init on $ROOT"
 
 # Keep the root's copy of our tools (memdump, evdump, p1ikbd, dsptool, uartspy, p1ibat,
-# p1imodem, gpio*) and the firmware from this payload current.
+# p1imodem, gpio*) and the firmware from this payload and the card current.
 if ! cmp -s /usr/bin/gpiod-multi /newroot/usr/local/bin/gpiod-multi; then
 	mkdir -p /newroot/usr/local/bin
 	cp /usr/bin/gpiod-multi /newroot/usr/local/bin/
