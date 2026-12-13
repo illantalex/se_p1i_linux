@@ -1,0 +1,417 @@
+From 0498b54e62a65153152482209d5b65385895faf4 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sun, 13 Dec 2026 19:13:14 +0100
+Subject: [PATCH] ALSA: arm: pnx4008-dsp: capture PCM device for the microphone
+
+With the microphone looped to the codec's line input, the DSP writes
+8 kHz 16-bit mono samples to the shared buffer at 0x2e00 in two halves
+of 40 samples and raises semaphore 6 for each. Add a capture substream
+that reads it: the poll timer now serves both directions, and on every
+semaphore 6 copies the half the DSP has just filled (the one that
+changed since the last signal) into the ALSA buffer.
+
+Opening it starts Symbian's raw capture sequence (input gain block,
+message 31, message 8, the codec's line-in registers, message 83, FEV
+from the line input) unless a capture is already running, and fails
+with -EIO if no half arrives within 100 ms. On a DSP our driver
+restarted the sequence is accepted but captures nothing yet, so this
+works after a handover with Symbian's capture running (linuxhandover's
+micstream.txt) or on a DSP as Symbian left it. While the capture runs
+playback is refused, standby is held off and a route change is only
+remembered, since rewriting the FEV stops the capture.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sound/arm/pnx4008-dsp.c | 274 ++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 266 insertions(+), 8 deletions(-)
+
+diff --git a/sound/arm/pnx4008-dsp.c b/sound/arm/pnx4008-dsp.c
+index 2e92024e9..29820ecbb 100644
+--- a/sound/arm/pnx4008-dsp.c
++++ b/sound/arm/pnx4008-dsp.c
+@@ -53,6 +53,16 @@
+  * standby_delay seconds of silence it puts the DSP into standby as Symbian does
+  * (amplifiers off, message 3 (1), PLLs off), so the system can use STOP mode; the next
+  * playback or route change restarts it and restores route and volume.
++ *
++ * Capture: the microphone hangs on the modem's analog chip, which Symbian has loop it to the
++ * codec's line input (the modem's HIFI_ALOOP); the DSP then writes it, 8 kHz 16-bit mono, to
++ * the shared buffer at 0x2e00 in two halves of 40 samples and raises its semaphore 6 for
++ * each. The capture PCM device reads that: on every semaphore 6 the half the DSP has just
++ * filled (the one that changed since the last; the other holds at most the first samples of
++ * the next). Linux cannot start the capture on a DSP it restarted yet (it accepts Symbian's
++ * sequence and captures nothing), nor set the modem's loop: so far it works after a
++ * handover with Symbian's capture running (linuxhandover's micstream.txt), which the driver
++ * then leaves alone, or on a DSP as Symbian left it (after the FM radio).
+  */
+ 
+ #include <linux/delay.h>
+@@ -146,6 +156,14 @@
+ 
+ #define STREAM_SEM	BIT(2)	/* area 0 semaphore, both directions */
+ #define CAPTURE_SEM	BIT(6)	/* raw capture from the microphone (message 83, area 0x2e00) */
++#define CAPTURE_AREA	0x2e00	/* shared buffer offset of the capture's two halves */
++#define CAPTURE_FRAMES	40	/* per half: 5 ms at 8 kHz, 16-bit mono */
++#define CAPTURE_BYTES	(2 * 2 * CAPTURE_FRAMES)
++#define MSG_CAPTURE	83	/* start the raw capture: area, format */
++#define CAPTURE_FORMAT	0x100	/* 8 kHz mono (as message 46's 0x100) */
++#define INPUT_GAIN_SHARED	0x83c	/* message 31's block for the input, as Symbian's */
++#define CODEC_INPUT_MIC	0x0b0f0600	/* audio block +0x7c: the modem's line (microphone) */
++#define CAPTURE_BUFFER_MAX	(64 * 1024)	/* 4 s */
+ /* The mapped parameter window: shared buffer + 0x400 to 0xbff */
+ #define PARAMS_OFF	0x400
+ #define STATUS_OFF	(0x440 - PARAMS_OFF)	/* DSP status block */
+@@ -217,6 +235,16 @@ struct pnx4008_dsp {
+ 	bool asleep;			/* in standby, restarted on the next open */
+ 	struct mutex power_lock;	/* standby, wake-up and route changes */
+ 	struct delayed_work standby_work;
++	/* capture */
++	void __iomem *cap_area;		/* the two halves at shared + 0x2e00, NULL if none */
++	struct snd_pcm_substream *capture;
++	unsigned int cap_pos;		/* bytes into the ALSA buffer */
++	unsigned int cap_period;	/* bytes since the last period */
++	unsigned int cap_half;		/* the half copied last */
++	bool cap_running;
++	bool capture_live;		/* the DSP captures (Symbian's, or started by us) */
++	u16 cap_prev[2 * CAPTURE_FRAMES];
++	struct pm_qos_request cap_qos;
+ };
+ 
+ enum { SOURCE_PCM, SOURCE_FM };
+@@ -376,31 +404,68 @@ static void pnx4008_dsp_fill(struct pnx4008_dsp *dsp, struct snd_pcm_runtime *ru
+ 	dsp->half ^= 1;
+ }
+ 
++/*
++ * Copy the capture half the DSP has just filled into the ALSA buffer: the one that changed
++ * more since the last signal (the other holds at most the first samples of the next half),
++ * the other one than last time if that does not tell (silence).
++ */
++static void pnx4008_dsp_capture_copy(struct pnx4008_dsp *dsp, struct snd_pcm_runtime *runtime)
++{
++	u16 cur[2 * CAPTURE_FRAMES];
++	unsigned int i, diff[2] = { 0, 0 }, half;
++
++	memcpy_fromio(cur, dsp->cap_area, CAPTURE_BYTES);
++	for (i = 0; i < 2 * CAPTURE_FRAMES; i++)
++		diff[i / CAPTURE_FRAMES] += cur[i] != dsp->cap_prev[i];
++	half = diff[0] == diff[1] ? dsp->cap_half ^ 1 : diff[1] > diff[0];
++	memcpy(dsp->cap_prev, cur, CAPTURE_BYTES);
++	memcpy(runtime->dma_area + dsp->cap_pos, cur + half * CAPTURE_FRAMES, CAPTURE_BYTES / 2);
++	dsp->cap_half = half;
++	dsp->cap_pos += CAPTURE_BYTES / 2;
++	if (dsp->cap_pos >= snd_pcm_lib_buffer_bytes(dsp->capture))
++		dsp->cap_pos = 0;
++	dsp->cap_period += CAPTURE_BYTES / 2;
++}
++
++/* Both directions: semaphore 2 for a playback half, 6 for a capture half */
+ static enum hrtimer_restart pnx4008_dsp_poll(struct hrtimer *timer)
+ {
+ 	struct pnx4008_dsp *dsp = container_of(timer, struct pnx4008_dsp, timer);
+-	struct snd_pcm_substream *substream;
+-	bool elapsed = false;
++	struct snd_pcm_substream *substream, *capture;
++	bool elapsed = false, cap_elapsed = false;
+ 	u16 sem;
+ 
+ 	spin_lock(&dsp->lock);
+-	if (!dsp->running) {
++	if (!dsp->running && !dsp->cap_running) {
+ 		spin_unlock(&dsp->lock);
+ 		return HRTIMER_NORESTART;
+ 	}
+ 	substream = dsp->substream;
++	capture = dsp->capture;
+ 	sem = apbp_rd(dsp, APBP_SEM);
+ 	if (sem)
+ 		apbp_wr(dsp, APBP_PCLEAR, sem);	/* others are Symbian's notifications */
+-	if (sem & STREAM_SEM) {
++	if (dsp->running && (sem & STREAM_SEM)) {
+ 		pnx4008_dsp_fill(dsp, substream->runtime);
+ 		pnx4008_dsp_psem(dsp, STREAM_SEM);
+ 		elapsed = true;
+ 	}
++	if (dsp->cap_running && (sem & CAPTURE_SEM)) {
++		unsigned int period = frames_to_bytes(capture->runtime,
++						      capture->runtime->period_size);
++
++		pnx4008_dsp_capture_copy(dsp, capture->runtime);
++		if (dsp->cap_period >= period) {
++			dsp->cap_period -= period;
++			cap_elapsed = true;
++		}
++	}
+ 	spin_unlock(&dsp->lock);
+ 
+ 	if (elapsed)
+ 		snd_pcm_period_elapsed(substream);
++	if (cap_elapsed)
++		snd_pcm_period_elapsed(capture);
+ 	hrtimer_forward_now(timer, ns_to_ktime(POLL_NS));
+ 	return HRTIMER_RESTART;
+ }
+@@ -426,6 +491,14 @@ static int pnx4008_dsp_open(struct snd_pcm_substream *substream)
+ 	struct pnx4008_dsp *dsp = snd_pcm_substream_chip(substream);
+ 	int ret;
+ 
++	/*
++	 * Setting up the PCM stream (message 8 with slot 1 on the music path, the FEV's
++	 * source) would end the capture: not yet together
++	 */
++	if (READ_ONCE(dsp->capture_live)) {
++		dev_warn(dsp->dev, "the DSP captures from the microphone: no playback meanwhile\n");
++		return -EBUSY;
++	}
+ 	cancel_delayed_work_sync(&dsp->standby_work);
+ 	mutex_lock(&dsp->power_lock);
+ 	ret = dsp->asleep ? pnx4008_dsp_wake(dsp) : 0;
+@@ -462,7 +535,8 @@ static int pnx4008_dsp_close(struct snd_pcm_substream *substream)
+ {
+ 	struct pnx4008_dsp *dsp = snd_pcm_substream_chip(substream);
+ 
+-	hrtimer_cancel(&dsp->timer);
++	if (!READ_ONCE(dsp->cap_running))
++		hrtimer_cancel(&dsp->timer);
+ 	dsp->substream = NULL;
+ 	cpu_latency_qos_remove_request(&dsp->qos);
+ 	pnx4008_dsp_schedule_standby(dsp);
+@@ -905,7 +979,8 @@ static void pnx4008_dsp_standby_work(struct work_struct *work)
+ 
+ 	mutex_lock(&dsp->power_lock);
+ 	/* Not while playing, nor with the FM radio's line in (fm-listen.sh) as the source */
+-	if (!dsp->asleep && !READ_ONCE(dsp->substream) && dsp->source == SOURCE_PCM &&
++	if (!dsp->asleep && !READ_ONCE(dsp->substream) && !READ_ONCE(dsp->capture) &&
++	    !dsp->capture_live && dsp->source == SOURCE_PCM &&
+ 	    readw(dsp->params + FEV_OFF + 2) != FEV_SRC_LINE_IN)
+ 		pnx4008_dsp_standby(dsp);
+ 	mutex_unlock(&dsp->power_lock);
+@@ -948,7 +1023,10 @@ static int pnx4008_dsp_route_put(struct snd_kcontrol *kctl, struct snd_ctl_elem_
+ 	 */
+ 	cancel_delayed_work_sync(&dsp->standby_work);
+ 	mutex_lock(&dsp->power_lock);
+-	if (dsp->asleep) {
++	if (dsp->capture_live) {
++		/* the route's FEV would end the capture: only remembered (e.g. alsactl restore) */
++		WRITE_ONCE(dsp->route, route);
++	} else if (dsp->asleep) {
+ 		WRITE_ONCE(dsp->route, route);
+ 		ret = pnx4008_dsp_wake(dsp);
+ 	} else {
+@@ -1021,6 +1099,181 @@ static const struct snd_kcontrol_new pnx4008_dsp_volume_ctl = {
+ 	.tlv.p = pnx4008_dsp_volume_tlv,
+ };
+ 
++/* The capture's FEV as Symbian sets it: line in as the source, the capture's enables */
++static int pnx4008_dsp_capture_fev(struct pnx4008_dsp *dsp)
++{
++	void __iomem *fev = dsp->params + FEV_OFF;
++
++	writew(0x0020, fev);
++	writew(FEV_SRC_LINE_IN, fev + 2);
++	writew(0x6400, fev + 4);
++	writew(0, fev + 6);
++	writew(0, fev + 8);
++	writew(0, fev + 10);
++	return pnx4008_dsp_msg(dsp, MSG_FEV, FEV_WORDS, FEV_SHARED_OFF);
++}
++
++/*
++ * Start the raw capture as Symbian does (its trace with mictest): semaphore 6 unmasked, the
++ * input's gain block (message 31), message 8 (0, 2), the codec's capture registers and its
++ * input from the modem's line, message 83 with the area, then the FEV. Works on a DSP as
++ * Symbian left it; one Linux restarted accepts all of it and captures nothing. The modem's
++ * loop from the microphone (HIFI_ALOOP) is not set: it stays as Symbian left it.
++ */
++static int pnx4008_dsp_capture_start(struct pnx4008_dsp *dsp)
++{
++	int ret;
++
++	if (!dsp->params || !dsp->audio || !dsp->codec_input)
++		return -ENODEV;
++	apbp_wr(dsp, APBP_PMASK, apbp_rd(dsp, APBP_PMASK) & ~CAPTURE_SEM);
++	pnx4008_dsp_shared32(dsp, 0x83c, 0);
++	pnx4008_dsp_shared32(dsp, 0x840, 0x5f1);
++	pnx4008_dsp_shared32(dsp, 0x844, 0x3fff4000);
++	pnx4008_dsp_shared32(dsp, 0x848, 0x7fff);
++	ret = pnx4008_dsp_msg(dsp, MSG_GAIN, 7, INPUT_GAIN_SHARED);
++	if (!ret)
++		ret = pnx4008_dsp_msg(dsp, MSG_SLOT_PATH, 0, 2);
++	if (ret)
++		return ret;
++	writel(3, dsp->audio + 0x48);
++	writel(1, dsp->audio + 0x4c);
++	writel(0x80, dsp->audio + 0x50);
++	writel(0x1c0000, dsp->audio + 0x54);
++	writel(0x1000, dsp->audio + 0x58);
++	writel(0, dsp->audio + 0x5c);
++	writel(CODEC_INPUT_MIC, dsp->codec_input);
++	ret = pnx4008_dsp_msg(dsp, MSG_CAPTURE, CAPTURE_AREA, CAPTURE_FORMAT);
++	if (!ret)
++		ret = pnx4008_dsp_capture_fev(dsp);
++	return ret;
++}
++
++static const struct snd_pcm_hardware pnx4008_dsp_capture_hw = {
++	.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
++		SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER,
++	.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	.rates = SNDRV_PCM_RATE_8000,
++	.rate_min = 8000,
++	.rate_max = 8000,
++	.channels_min = 1,
++	.channels_max = 1,
++	.buffer_bytes_max = CAPTURE_BUFFER_MAX,
++	.period_bytes_min = CAPTURE_BYTES / 2,
++	.period_bytes_max = CAPTURE_BUFFER_MAX / 2,
++	.periods_min = 2,
++	.periods_max = CAPTURE_BUFFER_MAX / (CAPTURE_BYTES / 2),
++};
++
++static int pnx4008_dsp_capture_open(struct snd_pcm_substream *substream)
++{
++	struct pnx4008_dsp *dsp = snd_pcm_substream_chip(substream);
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	int ret = 0;
++	u16 v;
++
++	if (!dsp->cap_area)
++		return -ENODEV;
++	if (READ_ONCE(dsp->substream))
++		return -EBUSY;	/* the capture's slot path and FEV would end playback */
++	cancel_delayed_work_sync(&dsp->standby_work);
++	mutex_lock(&dsp->power_lock);
++	if (dsp->asleep)
++		ret = pnx4008_dsp_wake(dsp);
++	if (!ret && !dsp->capture_live) {
++		ret = pnx4008_dsp_capture_start(dsp);
++		if (!ret && readw_poll_timeout(dsp->apbp + APBP_SEM, v, v & CAPTURE_SEM, 1000,
++					       100000)) {
++			dev_warn(dsp->dev, "the DSP does not capture: so far only after a handover "
++				 "with Symbian's capture running (micstream.txt)\n");
++			ret = -EIO;
++		}
++		if (!ret)
++			WRITE_ONCE(dsp->capture_live, true);
++	} else if (!ret) {
++		ret = pnx4008_dsp_capture_fev(dsp);	/* if a route change rewrote it */
++	}
++	mutex_unlock(&dsp->power_lock);
++	if (ret) {
++		pnx4008_dsp_schedule_standby(dsp);
++		return ret;
++	}
++
++	runtime->hw = pnx4008_dsp_capture_hw;
++	/* whole halves: a half never wraps at the buffer's end */
++	ret = snd_pcm_hw_constraint_integer(runtime, SNDRV_PCM_HW_PARAM_PERIODS);
++	if (!ret)
++		ret = snd_pcm_hw_constraint_step(runtime, 0, SNDRV_PCM_HW_PARAM_PERIOD_SIZE,
++						 CAPTURE_FRAMES);
++	if (ret < 0)
++		return ret;
++	dsp->capture = substream;
++	cpu_latency_qos_add_request(&dsp->cap_qos, 0);
++	return 0;
++}
++
++static int pnx4008_dsp_capture_close(struct snd_pcm_substream *substream)
++{
++	struct pnx4008_dsp *dsp = snd_pcm_substream_chip(substream);
++
++	if (!READ_ONCE(dsp->running))
++		hrtimer_cancel(&dsp->timer);
++	dsp->capture = NULL;
++	cpu_latency_qos_remove_request(&dsp->cap_qos);
++	return 0;
++}
++
++static int pnx4008_dsp_capture_prepare(struct snd_pcm_substream *substream)
++{
++	struct pnx4008_dsp *dsp = snd_pcm_substream_chip(substream);
++
++	dsp->cap_pos = 0;
++	dsp->cap_period = 0;
++	return 0;
++}
++
++static int pnx4008_dsp_capture_trigger(struct snd_pcm_substream *substream, int cmd)
++{
++	struct pnx4008_dsp *dsp = snd_pcm_substream_chip(substream);
++
++	switch (cmd) {
++	case SNDRV_PCM_TRIGGER_START:
++	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
++	case SNDRV_PCM_TRIGGER_RESUME:
++		spin_lock(&dsp->lock);
++		/* a signal pending from before is no new half: start from the next one */
++		apbp_wr(dsp, APBP_PCLEAR, CAPTURE_SEM);
++		memcpy_fromio(dsp->cap_prev, dsp->cap_area, CAPTURE_BYTES);
++		dsp->cap_running = true;
++		spin_unlock(&dsp->lock);
++		hrtimer_start(&dsp->timer, ns_to_ktime(POLL_NS), HRTIMER_MODE_REL);
++		return 0;
++	case SNDRV_PCM_TRIGGER_STOP:
++	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
++	case SNDRV_PCM_TRIGGER_SUSPEND:
++		spin_lock(&dsp->lock);
++		dsp->cap_running = false;
++		spin_unlock(&dsp->lock);
++		return 0;
++	}
++	return -EINVAL;
++}
++
++static snd_pcm_uframes_t pnx4008_dsp_capture_pointer(struct snd_pcm_substream *substream)
++{
++	struct pnx4008_dsp *dsp = snd_pcm_substream_chip(substream);
++
++	return bytes_to_frames(substream->runtime, READ_ONCE(dsp->cap_pos));
++}
++
++static const struct snd_pcm_ops pnx4008_dsp_capture_ops = {
++	.open = pnx4008_dsp_capture_open,
++	.close = pnx4008_dsp_capture_close,
++	.prepare = pnx4008_dsp_capture_prepare,
++	.trigger = pnx4008_dsp_capture_trigger,
++	.pointer = pnx4008_dsp_capture_pointer,
++};
++
+ static const struct snd_pcm_ops pnx4008_dsp_ops = {
+ 	.open = pnx4008_dsp_open,
+ 	.close = pnx4008_dsp_close,
+@@ -1077,6 +1330,8 @@ static int pnx4008_dsp_probe(struct platform_device *pdev)
+ 		if (IS_ERR(dsp->params))
+ 			return PTR_ERR(dsp->params);
+ 		dsp->shared = res->start - PARAMS_OFF;
++		/* the capture's halves, in the same internal SRAM */
++		dsp->cap_area = devm_ioremap(dev, dsp->shared + CAPTURE_AREA, CAPTURE_BYTES);
+ 	}
+ 	/* Optional: the codec registers and the amplifiers, for routes and standby */
+ 	if (platform_get_resource(pdev, IORESOURCE_MEM, 4)) {
+@@ -1156,18 +1411,21 @@ static int pnx4008_dsp_probe(struct platform_device *pdev)
+ 	 */
+ 	dsp->can_sleep = dsp->shared && dsp->modules && dsp->audio && !fm_handover &&
+ 			 !mic_handover;
++	dsp->capture_live = mic_handover;
+ 
+ 	strscpy(card->driver, "PNX4008-DSP", sizeof(card->driver));
+ 	strscpy(card->shortname, "PNX4008 DSP", sizeof(card->shortname));
+ 	strscpy(card->longname, "NXP PNX4008 audio DSP (stream adopted from Symbian)",
+ 		sizeof(card->longname));
+ 
+-	ret = snd_pcm_new(card, "PNX4008 DSP", 0, 1, 0, &pcm);
++	ret = snd_pcm_new(card, "PNX4008 DSP", 0, 1, dsp->cap_area ? 1 : 0, &pcm);
+ 	if (ret)
+ 		return ret;
+ 	pcm->private_data = dsp;
+ 	strscpy(pcm->name, "PNX4008 DSP", sizeof(pcm->name));
+ 	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_PLAYBACK, &pnx4008_dsp_ops);
++	if (dsp->cap_area)
++		snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_CAPTURE, &pnx4008_dsp_capture_ops);
+ 	snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_VMALLOC, NULL, 0, 0);
+ 
+ 	/* FM: after Symbian's FM radio, or wherever the driver can set up line in itself */
+-- 
+2.53.0
+

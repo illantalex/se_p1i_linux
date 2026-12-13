@@ -36,7 +36,7 @@ panel itself, so it relies on starting from Symbian.
 
 | Path | What |
 |---|---|
-| `patches/` | The kernel changes, 90 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
+| `patches/` | The kernel changes, 91 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
 | `p1i.config` | Kernel config fragment, applied with `KCONFIG_ALLCONFIG` on top of `allnoconfig` |
 | `dts/pnx4008-p1i.dts` | Board device tree (the copy to edit; `build.sh` syncs it into `linux/`) |
 | `dts/pnx4008-p1i-host.dts` | The same with the Fast-Port as USB host only (no switching) |
@@ -267,8 +267,9 @@ memory layout. A few things that matter when porting further:
   output (`HIFI_ALOOP`), which feeds the codec's line input (as the FM radio does); the DSP
   then writes 8 kHz samples to its shared buffer at 0x2E00, two halves of 40 samples, with
   semaphore 6 for each. Linux cannot set that up itself yet: after a handover with
-  linuxhandover's `micstream.txt` the capture keeps running, the DSP driver leaves it alone
-  and `miccap` records it.
+  linuxhandover's `micstream.txt` the capture keeps running, the DSP driver leaves it alone,
+  and both `miccap` and the ALSA capture device record it
+  (`arecord -D hw:0,0 -f S16_LE -r 8000 -c 1`; playback is refused meanwhile).
 
 ## Licence
 
