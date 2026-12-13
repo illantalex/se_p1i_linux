@@ -36,7 +36,7 @@ panel itself, so it relies on starting from Symbian.
 
 | Path | What |
 |---|---|
-| `patches/` | The kernel changes, 87 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
+| `patches/` | The kernel changes, 89 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
 | `p1i.config` | Kernel config fragment, applied with `KCONFIG_ALLCONFIG` on top of `allnoconfig` |
 | `dts/pnx4008-p1i.dts` | Board device tree (the copy to edit; `build.sh` syncs it into `linux/`) |
 | `dts/pnx4008-p1i-host.dts` | The same with the Fast-Port as USB host only (no switching) |
@@ -256,6 +256,12 @@ memory layout. A few things that matter when porting further:
 - The display controller (DUM) refreshes the panel from Symbian's framebuffer at
   `0x81000000` by itself whenever it is written, so a reserved region plus
   `simple-framebuffer` is enough.
+- STOP mode (`pnx4008-idle`, only with the display off) stops UART3's clock: the modem's
+  frames were lost then, so `p1i-modem` keeps idle out of STOP while the line is awake.
+  After a few minutes on battery the modem itself stops reporting the power key (no CTS, no
+  frame; plugging in the charger brings a press). The keypad still wakes the phone, which
+  [fbshell](https://github.com/illantalex/fbshell) uses: any key brings the display back on
+  its lock screen.
 
 ## Licence
 

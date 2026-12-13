@@ -1,0 +1,48 @@
+From 757abf5c0512a4f641e3f533b4879c3fa1eec302 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sun, 13 Dec 2026 13:15:36 +0100
+Subject: [PATCH 89/89] misc: pnx4008-idle: follow the display on every idle
+ path
+
+The display update module's channels are held while the display is off
+and given back with a full redraw when it comes on, but only on the low
+power path: while a driver kept idle out of it (CPU latency PM QoS: the
+USB device controller while the cable is in, the modem link while awake)
+idle returned before that. A display switched on with the USB cable in
+stayed held, its last frame frozen on the panel, while everything else
+ran. Follow the backlight at the start of every idle period.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/misc/pnx4008-idle.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/misc/pnx4008-idle.c b/drivers/misc/pnx4008-idle.c
+index 5c4080ef8..a9b81248d 100644
+--- a/drivers/misc/pnx4008-idle.c
++++ b/drivers/misc/pnx4008-idle.c
+@@ -273,6 +273,13 @@ static void pnx4008_idle(void)
+ 	u32 pwr = readl_relaxed(regs[PWR]), v;
+ 	int i;
+ 
++	/*
++	 * The display's channels follow the backlight on every path: a display switched on
++	 * while a driver keeps idle out of low power (USB cable in, the modem link awake)
++	 * stayed held, its last frame frozen on the panel
++	 */
++	dum_follow_display();
++
+ 	/* Left in direct run by a PLL slow to lock after STOP: back once it has */
+ 	if (!(pwr & PWR_CTRL_NORMAL_RUN)) {
+ 		if (pll_locked()) {
+@@ -309,7 +316,6 @@ static void pnx4008_idle(void)
+ 	writel_relaxed(EMC_REFRESH_13MHZ, regs[EMC] + EMC_REFRESH);
+ 	writel(pwr & ~PWR_CTRL_NORMAL_RUN, regs[PWR]);
+ 
+-	dum_follow_display();
+ 	if (stop_wanted() && display_allows_stop()) {
+ 		writel(~0, regs[START] + START_RSR_INT);
+ 		writel(~0, regs[START] + START_RSR_PIN);
+-- 
+2.53.0
+

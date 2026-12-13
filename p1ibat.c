@@ -58,7 +58,8 @@
  * ("P1i power key", for whatever runs on top), and held for 3 s it reboots, which ends up
  * in Symbian: the way out of Linux without a shell. A short press switches the display off
  * and on (backlight bl_power; the keypad light follows it, and with the display off the
- * idle driver may use STOP mode).
+ * idle driver may use STOP mode), unless fbshell runs: it switches the display itself (with
+ * its lock screen) and says so with its pid in /run/fbshell.pid.
  *
  * Indicator LED and vibrator (both on the modem's power chip) as LED class devices, through
  * uleds: /sys/class/leds/red:indicator and green:indicator (brightness 1 = on, 0 = off; red
@@ -75,6 +76,7 @@
  */
 
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <linux/uinput.h>
 #include <linux/uleds.h>
@@ -115,6 +117,8 @@
 #define NTYPES		16
 
 #define OPA_FILE	"/media/card/other/opa.txt"
+/* opa.txt's time, once taken: after a kexec (same modem session) the same file is valid */
+#define OPA_OK_FILE	"/media/card/other/opa.ok"
 #define OPA_LED_METHOD_OFF	4	/* ILedControlDevice: u8 LED */
 #define OPA_LED_METHOD_BLINK	5	/* u8 LED, u32 period ms, u16 on ms (on = period: steady) */
 #define OPA_VIB_METHOD_STOP	5	/* IVibratorDevice */
@@ -336,6 +340,20 @@ static void power_key_report(int down)
 /* Display (and keypad) backlight off or on again: bl_power 4 (powerdown) or 0 */
 #define BL_POWER	"/sys/class/backlight/backlight/bl_power"
 
+/* fbshell switches the display itself while it runs */
+static int display_owned(void)
+{
+	FILE *f = fopen("/run/fbshell.pid", "r");
+	int pid = 0;
+
+	if (!f)
+		return 0;
+	if (fscanf(f, "%d", &pid) != 1)
+		pid = 0;
+	fclose(f);
+	return pid > 0 && (kill(pid, 0) == 0 || errno == EPERM);
+}
+
 static void display_toggle(void)
 {
 	char buf[8] = "";
@@ -410,7 +428,7 @@ static void handle_payload(const uint8_t *p, int n)
 
 			power_down_at = 0;
 			power_key_report(0);
-			if (short_press)
+			if (short_press && !display_owned())
 				display_toggle();
 		}
 		return;
@@ -527,7 +545,9 @@ static void send_payload(const uint8_t *payload, int n)
  * IID: Symbian has several for some); 0 if not (yet) there, -1 if
  * the file is from an earlier Symbian boot. Its stub addresses are then meaningless, and
  * the modem dereferences them: a stale stub hung the modem (2026-10-25). The scan runs just
- * before the handover, so its file time (UTC, like ours) must be shortly before our boot.
+ * before the handover, so its file time (UTC, like ours) must be shortly before our boot,
+ * or the one an earlier boot took (OPA_OK_FILE): Linux started again with kexec, which
+ * leaves the modem as it is. A new handover writes a new opa.txt.
  */
 static int load_opa(void)
 {
@@ -544,10 +564,26 @@ static int load_opa(void)
 	clock_gettime(CLOCK_BOOTTIME, &up);
 	boot = time(NULL) - up.tv_sec;
 	if (st.st_mtime < boot - OPA_MAX_AGE_S || st.st_mtime > boot + 60) {
-		kmsg(OPA_FILE " is not from the Symbian boot before this handover (%ld s before"
-		     " it): not asking the modem (linuxhandover writes it since a068af6)\n",
-		     (long)(boot - st.st_mtime));
-		return -1;
+		long taken = 0;
+
+		f = fopen(OPA_OK_FILE, "r");
+		if (f) {
+			if (fscanf(f, "%ld", &taken) != 1)
+				taken = 0;
+			fclose(f);
+		}
+		if (taken != (long)st.st_mtime) {
+			kmsg(OPA_FILE " is not from the Symbian boot before this handover (%ld s"
+			     " before it): not asking the modem (linuxhandover writes it since"
+			     " a068af6)\n", (long)(boot - st.st_mtime));
+			return -1;
+		}
+	} else {
+		f = fopen(OPA_OK_FILE, "w");
+		if (f) {
+			fprintf(f, "%ld\n", (long)st.st_mtime);
+			fclose(f);
+		}
 	}
 	f = fopen(OPA_FILE, "r");
 	if (!f)

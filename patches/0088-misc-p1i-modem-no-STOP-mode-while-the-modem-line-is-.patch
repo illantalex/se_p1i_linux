@@ -1,0 +1,140 @@
+From 204a95b0a4958d46c3b1a70bdad6b7ba46b91e21 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sun, 13 Dec 2026 13:15:36 +0100
+Subject: [PATCH 88/89] misc: p1i-modem: no STOP mode while the modem line is
+ awake
+
+With the display off, pnx4008-idle uses STOP mode whenever nothing is
+due for 20 ms, which includes the moments p1ibat waits in poll() for the
+modem's frame after lifting the break. STOP stops UART3's clock, and the
+frame is lost: over a few hours on battery fewer than half of the battery
+replies arrived, late or in bursts, and so did the power key's
+notifications (a lost release made p1ibat's hold timer reboot the phone
+on a short press). With the charger in (no STOP) every reply came.
+
+While the break is off, and 50 ms after it is back on (longer while bytes
+still come in), hold a CPU latency PM QoS request of 0: no STOP and no
+direct run. The windows are about 20 ms per exchange. Afterwards every
+minute's battery reply arrived on battery too.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/misc/p1i-modem.c | 43 +++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 42 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/misc/p1i-modem.c b/drivers/misc/p1i-modem.c
+index ec9a2abcb..f2631d1d4 100644
+--- a/drivers/misc/p1i-modem.c
++++ b/drivers/misc/p1i-modem.c
+@@ -17,6 +17,11 @@
+  *   ioctl     TIOCSBRK / TIOCCBRK: break on / off; nothing else changes line control
+  *   release   receive interrupts off, break on
+  *
++ * While the line is awake (break off, and P1I_MODEM_TAIL_MS after the last received byte
++ * once it is back on) a CPU latency PM QoS request keeps pnx4008-idle out of STOP mode and
++ * direct run: STOP stops the UART's clock, and the modem's frames were lost then (more
++ * than half of the replies over a few hours, and the power key's notifications).
++ *
+  * Receive overruns (in the UART or in the driver's buffer) are counted in sysfs: overruns.
+  * One user at a time.
+  */
+@@ -31,6 +36,7 @@
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_qos.h>
+ #include <linux/poll.h>
+ #include <linux/serial_reg.h>
+ #include <linux/termios.h>
+@@ -41,6 +47,7 @@
+ #define P1I_MODEM_REG(r)	((r) << 2)
+ #define P1I_MODEM_RX_BUF	4096
+ #define P1I_MODEM_TX_MAX	256
++#define P1I_MODEM_TAIL_MS	50	/* awake after the break, for a frame still coming in */
+ 
+ struct p1i_modem {
+ 	void __iomem *base;
+@@ -51,6 +58,8 @@ struct p1i_modem {
+ 	struct mutex tx_lock;
+ 	unsigned long open;
+ 	unsigned long overruns;
++	struct pm_qos_request qos;	/* while the line is awake */
++	struct delayed_work asleep_work;
+ 	struct miscdevice misc;
+ };
+ 
+@@ -79,6 +88,28 @@ static void p1i_modem_set_break(struct p1i_modem *m, bool on)
+ 	spin_unlock_irqrestore(&m->lock, flags);
+ }
+ 
++static bool p1i_modem_break_on(struct p1i_modem *m)
++{
++	return p1i_modem_in(m, UART_LCR) & UART_LCR_SBC;
++}
++
++/* The line awake: no STOP or direct run until the break is back on and the line quiet */
++static void p1i_modem_awake(struct p1i_modem *m)
++{
++	cancel_delayed_work_sync(&m->asleep_work);
++	if (!cpu_latency_qos_request_active(&m->qos))
++		cpu_latency_qos_add_request(&m->qos, 0);
++}
++
++static void p1i_modem_asleep_work(struct work_struct *work)
++{
++	struct p1i_modem *m = container_of(work, struct p1i_modem, asleep_work.work);
++
++	/* a receive interrupt may have scheduled this after the break went off again */
++	if (p1i_modem_break_on(m) && cpu_latency_qos_request_active(&m->qos))
++		cpu_latency_qos_remove_request(&m->qos);
++}
++
+ static irqreturn_t p1i_modem_irq(int irq, void *data)
+ {
+ 	struct p1i_modem *m = data;
+@@ -109,8 +140,12 @@ static irqreturn_t p1i_modem_irq(int irq, void *data)
+ 	}
+ 	spin_unlock(&m->lock);
+ 
+-	if (ret == IRQ_HANDLED)
++	if (ret == IRQ_HANDLED) {
++		/* still receiving after the break went on: stay awake a little longer */
++		if (delayed_work_pending(&m->asleep_work))
++			mod_delayed_work(system_wq, &m->asleep_work, msecs_to_jiffies(P1I_MODEM_TAIL_MS));
+ 		wake_up_interruptible(&m->wait);
++	}
+ 	return ret;
+ }
+ 
+@@ -150,6 +185,9 @@ static int p1i_modem_release(struct inode *inode, struct file *file)
+ 	spin_unlock_irqrestore(&m->lock, flags);
+ 	free_irq(m->irq, m);
+ 	p1i_modem_set_break(m, true);
++	cancel_delayed_work_sync(&m->asleep_work);
++	if (cpu_latency_qos_request_active(&m->qos))
++		cpu_latency_qos_remove_request(&m->qos);
+ 	clear_bit(0, &m->open);
+ 	return 0;
+ }
+@@ -227,8 +265,10 @@ static long p1i_modem_ioctl(struct file *file, unsigned int cmd, unsigned long a
+ 	switch (cmd) {
+ 	case TIOCSBRK:
+ 		p1i_modem_set_break(m, true);
++		schedule_delayed_work(&m->asleep_work, msecs_to_jiffies(P1I_MODEM_TAIL_MS));
+ 		return 0;
+ 	case TIOCCBRK:
++		p1i_modem_awake(m);
+ 		p1i_modem_set_break(m, false);
+ 		return 0;
+ 	default:
+@@ -281,6 +321,7 @@ static int p1i_modem_probe(struct platform_device *pdev)
+ 	INIT_KFIFO(m->rx);
+ 	init_waitqueue_head(&m->wait);
+ 	mutex_init(&m->tx_lock);
++	INIT_DELAYED_WORK(&m->asleep_work, p1i_modem_asleep_work);
+ 
+ 	m->misc.minor = MISC_DYNAMIC_MINOR;
+ 	m->misc.name = "p1i-modem";
+-- 
+2.53.0
+
