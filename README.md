@@ -36,14 +36,14 @@ panel itself, so it relies on starting from Symbian.
 
 | Path | What |
 |---|---|
-| `patches/` | The kernel changes, 89 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
+| `patches/` | The kernel changes, 90 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
 | `p1i.config` | Kernel config fragment, applied with `KCONFIG_ALLCONFIG` on top of `allnoconfig` |
 | `dts/pnx4008-p1i.dts` | Board device tree (the copy to edit; `build.sh` syncs it into `linux/`) |
 | `dts/pnx4008-p1i-host.dts` | The same with the Fast-Port as USB host only (no switching) |
 | `busybox.config` | BusyBox 1.37.0: static, armel glibc |
 | `rootfs/` | `inittab` (shells on `ttyS0` and `tty1`), `rcS`, `root/regdump.sh` |
 | `initramfs.list` | Initramfs entries that need root to create (`/dev/console`) |
-| `gpiod-multi.c`, `memdump.c`, `evdump.c`, `p1ikbd.c`, `dsptool.c` | One static multi-call binary: libgpiod tools, a `/dev/mem` dumper, an input-event viewer, the keypad daemon, audio DSP experiments |
+| `gpiod-multi.c`, `memdump.c`, `evdump.c`, `p1ikbd.c`, `dsptool.c`, `miccap.c` | One static multi-call binary: libgpiod tools, a `/dev/mem` dumper, an input-event viewer, the keypad daemon, audio DSP experiments, raw microphone capture |
 | `bgwtool.c` | WLAN (Philips BGW200 on SPI1) from user space, the reference for the kernel driver: firmware boot, Init, scan, connect, WPA2; built on its own, used by `rootfs/root/wlanboot.sh`; not usable while the `bgw200` driver has the module |
 | `initramfs-init.sh` | `/init`: switches to a Linux root on the Memory Stick (partition 2) if there is one, else runs the BusyBox system |
 | `mkdebian.sh` | Builds a minimal Debian armel root (sysvinit) as a tarball, on the PC |
@@ -262,6 +262,13 @@ memory layout. A few things that matter when porting further:
   frame; plugging in the charger brings a press). The keypad still wakes the phone, which
   [fbshell](https://github.com/illantalex/fbshell) uses: any key brings the display back on
   its lock screen.
+- The earpiece and the built-in microphone hang on the modem's analog chip (N2000), not on
+  the SoC's codec. For a capture Symbian has the modem loop the microphone to its line
+  output (`HIFI_ALOOP`), which feeds the codec's line input (as the FM radio does); the DSP
+  then writes 8 kHz samples to its shared buffer at 0x2E00, two halves of 40 samples, with
+  semaphore 6 for each. Linux cannot set that up itself yet: after a handover with
+  linuxhandover's `micstream.txt` the capture keeps running, the DSP driver leaves it alone
+  and `miccap` records it.
 
 ## Licence
 

@@ -4,7 +4,7 @@
  * (one copy of glibc) instead of five ~660 KB ones, which would not fit the 4 MB payload.
  * build.sh renames each tool's main() to <tool>_main with objcopy and links them with
  * this; /usr/bin/gpioset etc. are symlinks to it. memdump.c, evdump.c, p1ikbd.c,
- * dsptool.c, uartspy.c, p1ibat.c and p1imodem.c ride along the same way.
+ * dsptool.c, uartspy.c, p1ibat.c, p1imodem.c and miccap.c ride along the same way.
  */
 
 #include <stdio.h>
@@ -22,6 +22,7 @@ int dsptool_main(int argc, char **argv);
 int uartspy_main(int argc, char **argv);
 int p1ibat_main(int argc, char **argv);
 int p1imodem_main(int argc, char **argv);
+int miccap_main(int argc, char **argv);
 
 static const struct {
 	const char *name;
@@ -39,6 +40,7 @@ static const struct {
 	{ "uartspy", uartspy_main },
 	{ "p1ibat", p1ibat_main },
 	{ "p1imodem", p1imodem_main },
+	{ "miccap", miccap_main },
 };
 
 int main(int argc, char **argv)

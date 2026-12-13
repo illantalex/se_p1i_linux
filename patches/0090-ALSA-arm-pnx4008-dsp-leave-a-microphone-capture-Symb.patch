@@ -1,0 +1,71 @@
+From 2ed43b4514c066e4038a8b0cd11493e426878af4 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sun, 13 Dec 2026 17:54:42 +0100
+Subject: [PATCH] ALSA: arm: pnx4008-dsp: leave a microphone capture Symbian
+ started alone
+
+The P1i's microphone reaches the DSP through the codec's line input (the
+modem's analog chip loops it there), and the DSP writes 8 kHz samples
+to the shared buffer at 0x2e00 with semaphore 6 per half. Linux cannot
+start that capture yet, but one Symbian started before the handover
+keeps running (linuxhandover's micstream.txt). The probe took that DSP
+for an idle one and set up its PCM stream over it, and standby would
+end it: with semaphore 6 unmasked and no playback stream, leave the DSP
+as it is and do not put it into standby, for reading the capture from
+user space while the capture support is worked out.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sound/arm/pnx4008-dsp.c | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/sound/arm/pnx4008-dsp.c b/sound/arm/pnx4008-dsp.c
+index a24481543..2e92024e9 100644
+--- a/sound/arm/pnx4008-dsp.c
++++ b/sound/arm/pnx4008-dsp.c
+@@ -145,6 +145,7 @@
+ #define VOLUME_DEFAULT	30	/* Symbian's speaker gain is 0x27dc, 31 % of 0x7fff */
+ 
+ #define STREAM_SEM	BIT(2)	/* area 0 semaphore, both directions */
++#define CAPTURE_SEM	BIT(6)	/* raw capture from the microphone (message 83, area 0x2e00) */
+ /* The mapped parameter window: shared buffer + 0x400 to 0xbff */
+ #define PARAMS_OFF	0x400
+ #define STATUS_OFF	(0x440 - PARAMS_OFF)	/* DSP status block */
+@@ -1034,7 +1035,7 @@ static int pnx4008_dsp_probe(struct platform_device *pdev)
+ 	struct pnx4008_dsp *dsp;
+ 	struct snd_card *card;
+ 	struct snd_pcm *pcm;
+-	bool fm_handover = false, idle = false, powered_down = false;
++	bool fm_handover = false, mic_handover = false, idle = false, powered_down = false;
+ 	struct resource *res;
+ 	int ret;
+ 
+@@ -1107,6 +1108,15 @@ static int pnx4008_dsp_probe(struct platform_device *pdev)
+ 	} else if (!dsp->params) {
+ 		dev_warn(dev, "no audio stream left by Symbian (PMASK %04x): playback will be silent\n",
+ 			 apbp_rd(dsp, APBP_PMASK));
++	} else if (!(apbp_rd(dsp, APBP_PMASK) & CAPTURE_SEM)) {
++		/*
++		 * Experimental: a microphone capture Symbian started before the handover
++		 * (linuxhandover's micstream.txt), left as it runs for finding out how to
++		 * read it; no standby, which would end it
++		 */
++		dev_info(dev, "Symbian's microphone capture left running (PMASK %04x): DSP left as it is\n",
++			 apbp_rd(dsp, APBP_PMASK));
++		mic_handover = true;
+ 	} else if (readw(dsp->params + STATUS_OFF + STATUS_LINE_IN_RATE) == 8) {
+ 		dev_info(dev, "Symbian's FM radio left line in running: Audio Source FM\n");
+ 		dsp->source = SOURCE_FM;
+@@ -1144,7 +1154,8 @@ static int pnx4008_dsp_probe(struct platform_device *pdev)
+ 	 * Standby after silence needs the restart (the parameter window and the modules) and
+ 	 * the route (codec registers): not after a FM handover, whose route Symbian set up
+ 	 */
+-	dsp->can_sleep = dsp->shared && dsp->modules && dsp->audio && !fm_handover;
++	dsp->can_sleep = dsp->shared && dsp->modules && dsp->audio && !fm_handover &&
++			 !mic_handover;
+ 
+ 	strscpy(card->driver, "PNX4008-DSP", sizeof(card->driver));
+ 	strscpy(card->shortname, "PNX4008 DSP", sizeof(card->shortname));
+-- 
+2.53.0
+
