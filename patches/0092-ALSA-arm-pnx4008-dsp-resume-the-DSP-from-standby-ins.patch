@@ -1,0 +1,217 @@
+From 9c3998476bb9e7e043500050fd543dbd721c61ad Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sun, 13 Dec 2026 21:13:28 +0100
+Subject: [PATCH] ALSA: arm: pnx4008-dsp: resume the DSP from standby instead
+ of restarting it
+
+The wake-up from standby reset the DSP and restarted it on the firmware
+in its memory, which re-runs its start-up code and loses whatever Symbian
+set up at boot. Resume it as Symbian does instead (dspcontrolldd's state
+message, dspextension's exports #20-#22): DSPCLKCTRL bit 2, the PLL and
+its lock, bit 3, then message 3 (2), with DSPCLKCTRL bit 8 cleared
+around the command write.
+
+Two things kept the resume from working before. Symbian writes 3 (2)
+while the DSP's PLL is still off; sent that way here it is never
+answered, and the next message that needs the shared buffer fails
+(status 3/4). With the clocks on first it is answered within 1 ms. And
+the DSP has to go into standby as Symbian's does, with no semaphore
+pending and PMASK bffc; with semaphores 1 and 2 left pending it did not
+answer the resume either. Standby now does that, and switches the
+clocks off in dspextension's order.
+
+If the resume or the setup after it fails, the DSP is restarted as
+before; wake_resume=0 always restarts it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sound/arm/pnx4008-dsp.c | 118 +++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 104 insertions(+), 14 deletions(-)
+
+diff --git a/sound/arm/pnx4008-dsp.c b/sound/arm/pnx4008-dsp.c
+index 29820ecbb..39eefda77 100644
+--- a/sound/arm/pnx4008-dsp.c
++++ b/sound/arm/pnx4008-dsp.c
+@@ -52,7 +52,9 @@
+  * Headphones) and "Playback Volume" controls, which switch as Symbian does. After
+  * standby_delay seconds of silence it puts the DSP into standby as Symbian does
+  * (amplifiers off, message 3 (1), PLLs off), so the system can use STOP mode; the next
+- * playback or route change restarts it and restores route and volume.
++ * playback or route change resumes it as Symbian does (message 3 (2), no reset, so the
++ * DSP keeps what Symbian set up at boot), or restarts it if that fails, and restores
++ * route and volume.
+  *
+  * Capture: the microphone hangs on the modem's analog chip, which Symbian has loop it to the
+  * codec's line input (the modem's HIFI_ALOOP); the DSP then writes it, 8 kHz 16-bit mono, to
+@@ -126,6 +128,8 @@
+ #define DSPPLL_ON	0x0001001e	/* DSPPLLCTRL as Symbian runs it */
+ #define DSPCLK_ISOLATE	BIT(7)	/* DSPCLKCTRL: set by Symbian's power-down */
+ #define DSPCLK_ON	(BIT(2) | BIT(3))
++#define DSPCLK_WAKE	BIT(8)	/* cleared by Symbian while it writes message 3 (2) */
++#define STANDBY_PMASK	0xbffc	/* as Symbian's DSP goes into standby */
+ #define DSPCLK_HOSTIF	(BIT(5) | BIT(12))	/* host interface clocks */
+ #define AUDIOPLL_OFF	0x0c	/* from DSPPLLCTRL */
+ #define AUDIOPLL_ON	0x00603e04
+@@ -255,6 +259,11 @@ module_param(standby_delay, uint, 0644);
+ MODULE_PARM_DESC(standby_delay,
+ 		 "seconds of silence before the DSP goes into standby (0: never)");
+ 
++static bool wake_resume = true;
++module_param(wake_resume, bool, 0644);
++MODULE_PARM_DESC(wake_resume,
++		 "wake from standby with Symbian's resume (message 3 (2)); 0: always restart the DSP");
++
+ static int pnx4008_dsp_wake(struct pnx4008_dsp *dsp);
+ static void pnx4008_dsp_schedule_standby(struct pnx4008_dsp *dsp);
+ 
+@@ -722,9 +731,9 @@ static void pnx4008_dsp_poke(struct pnx4008_dsp *dsp, u16 addr, u16 val)
+ 
+ /*
+  * Symbian puts the DSP into standby (message 3 (1)) and switches its PLLs off when nothing
+- * has played for a while. Standby shuts the DSP's modules down in its PMU, and nothing in
+- * the firmware brings the AHB master and the DMA back: a resume (message 3 (2)) leaves a
+- * DSP that answers messages but cannot reach the shared buffer or SDRAM. So restart it on
++ * has played for a while. Standby shuts the DSP's modules down in its PMU. Resuming it
++ * (pnx4008_dsp_resume) brings them back; this is the fallback, and what wakes a DSP
++ * Symbian left in standby (whose state is not known): restart it on
+  * the firmware and data Symbian loaded, as dspbootldd's exports do around a boot, with
+  * the PMU's shutdown bits cleared in reset; then the start-up handshake (message 11), the
+  * modules (12) and the output filters (16, 17: without 17 the speaker output is barely
+@@ -920,9 +929,11 @@ static int pnx4008_dsp_set_route(struct pnx4008_dsp *dsp, unsigned int route)
+ 
+ /*
+  * Standby as Symbian's after a while of silence: amplifiers and DAC off, the outputs
+- * stopped (message 70 with no output, an empty FEV), message 3 (1), then the DSP's and the
+- * audio PLLs and its clock off. pnx4008-idle only uses STOP mode while the DSP PLL is off.
+- * The next open restarts the DSP (pnx4008_dsp_wake).
++ * stopped (message 70 with no output, an empty FEV), no semaphore pending and PMASK bffc
++ * (as Symbian's DSP goes into standby: with semaphores left pending it did not answer the
++ * resume), message 3 (1), then the DSP's and the audio PLLs and its clock off, in
++ * dspextension #22's order. pnx4008-idle only uses STOP mode while the DSP PLL is off.
++ * The next open wakes the DSP (pnx4008_dsp_wake).
+  */
+ static void pnx4008_dsp_standby(struct pnx4008_dsp *dsp)
+ {
+@@ -936,6 +947,10 @@ static void pnx4008_dsp_standby(struct pnx4008_dsp *dsp)
+ 		writew(0, fev + 2 * i);
+ 	if (!ret)
+ 		ret = pnx4008_dsp_msg(dsp, MSG_FEV, FEV_WORDS, FEV_SHARED_OFF);
++	if (!ret) {
++		apbp_wr(dsp, APBP_PCLEAR, apbp_rd(dsp, APBP_SEM));
++		apbp_wr(dsp, APBP_PMASK, STANDBY_PMASK);
++	}
+ 	if (!ret)
+ 		ret = pnx4008_dsp_msg(dsp, MSG_STATE, 1, 0);
+ 	if (ret) {
+@@ -943,8 +958,9 @@ static void pnx4008_dsp_standby(struct pnx4008_dsp *dsp)
+ 		return;
+ 	}
+ 	usleep_range(10000, 20000);
++	writel(readl(dsp->dspclkctrl) & ~BIT(3), dsp->dspclkctrl);
+ 	writel(readl(dsp->dsppllctrl) & ~DSPPLL_RUN, dsp->dsppllctrl);
+-	writel(readl(dsp->dspclkctrl) & ~DSPCLK_ON, dsp->dspclkctrl);
++	writel(readl(dsp->dspclkctrl) & ~BIT(2), dsp->dspclkctrl);
+ 	writel(readl(dsp->dsppllctrl + AUDIOPLL_OFF) & ~AUDIOPLL_RUN,
+ 	       dsp->dsppllctrl + AUDIOPLL_OFF);
+ 	dsp->rate = 0;
+@@ -952,17 +968,91 @@ static void pnx4008_dsp_standby(struct pnx4008_dsp *dsp)
+ 	dev_dbg(dsp->dev, "standby\n");
+ }
+ 
+-/* Restart after standby, the PCM stream and the route as they were. */
+-static int pnx4008_dsp_wake(struct pnx4008_dsp *dsp)
++/*
++ * Resume from standby instead of a restart, so whatever Symbian set up at boot stays. The
++ * clocks as dspextension's exports #20 and #21 switch them (clock bit 2, the PLL, its
++ * lock, then clock bit 3), then message 3 (2) with DSPCLKCTRL bit 8 cleared around the
++ * command write, as dspcontrolldd sends it. Symbian writes the message before
++ * the clocks, but sent that way it never got a reply here, and the DSP could not reach
++ * the shared buffer afterwards; with the clocks on first it replies at once and works.
++ */
++static int pnx4008_dsp_resume(struct pnx4008_dsp *dsp)
++{
++	u16 sts, r0;
++	u32 clk, v;
++	int i;
++
++	writel(readl(dsp->dspclkctrl) & ~DSPCLK_ISOLATE, dsp->dspclkctrl);
++	writel(readl(dsp->dspclkctrl) | BIT(2), dsp->dspclkctrl);
++	writel(DSPPLL_ON, dsp->dsppllctrl);
++	if (readl_poll_timeout(dsp->dsppllctrl, v, v & DSPPLL_LOCK, 100, 20000))
++		return -ETIMEDOUT;
++	writel(readl(dsp->dspclkctrl) | BIT(3), dsp->dspclkctrl);
++	writel(AUDIOPLL_ON, dsp->dsppllctrl + AUDIOPLL_OFF);
++
++	mutex_lock(&dsp->msg_lock);
++	if (apbp_rd(dsp, APBP_PSTS) & PSTS_REP_ALL) {
++		apbp_rd(dsp, APBP_REP(2));
++		apbp_rd(dsp, APBP_REP(1));
++		apbp_rd(dsp, APBP_REP(0));
++	}
++	clk = readl(dsp->dspclkctrl);
++	writel(clk & ~DSPCLK_WAKE, dsp->dspclkctrl);
++	apbp_wr(dsp, APBP_PCFG, apbp_rd(dsp, APBP_PCFG) | PCFG_REP0_IE);
++	apbp_wr(dsp, APBP_CMD(2), 0);
++	apbp_wr(dsp, APBP_CMD(1), 2);
++	apbp_wr(dsp, APBP_CMD(0), MSG_STATE);
++	writel(clk | DSPCLK_WAKE, dsp->dspclkctrl);
++
++	for (i = 0; i < 500 && !((sts = apbp_rd(dsp, APBP_PSTS)) & PSTS_REP0); i++)
++		usleep_range(1000, 1100);
++	if (!(sts & PSTS_REP0)) {
++		mutex_unlock(&dsp->msg_lock);
++		dev_warn(dsp->dev, "resume: no reply (PSTS %04x)\n", sts);
++		return -ETIMEDOUT;
++	}
++	apbp_rd(dsp, APBP_REP(2));
++	apbp_rd(dsp, APBP_REP(1));
++	r0 = apbp_rd(dsp, APBP_REP(0));
++	mutex_unlock(&dsp->msg_lock);
++	if ((r0 & 0xff) != MSG_STATE || (r0 & 0x0f00)) {
++		dev_warn(dsp->dev, "resume: reply %04x\n", r0);
++		return -EIO;
++	}
++	dev_dbg(dsp->dev, "resumed after %d ms\n", i);
++	return 0;
++}
++
++/* The PCM stream and the route as they were (standby stopped line in too) */
++static int pnx4008_dsp_wake_setup(struct pnx4008_dsp *dsp)
+ {
+ 	int ret;
+ 
+-	ret = pnx4008_dsp_restart(dsp);
+-	dsp->line_in = false;		/* a restarted DSP has no line in running */
+-	if (!ret)
+-		ret = pnx4008_dsp_idle_setup(dsp);
++	dsp->line_in = false;
++	ret = pnx4008_dsp_idle_setup(dsp);
+ 	if (!ret)
+ 		ret = pnx4008_dsp_set_route(dsp, dsp->route);
++	return ret;
++}
++
++/* Wake from standby: resume, or restart if that fails */
++static int pnx4008_dsp_wake(struct pnx4008_dsp *dsp)
++{
++	int ret = -EAGAIN;
++
++	if (READ_ONCE(wake_resume)) {
++		ret = pnx4008_dsp_resume(dsp);
++		if (!ret)
++			ret = pnx4008_dsp_wake_setup(dsp);
++		if (ret)
++			dev_warn(dsp->dev, "resume from standby failed (%d): restarting the DSP\n",
++				 ret);
++	}
++	if (ret) {
++		ret = pnx4008_dsp_restart(dsp);
++		if (!ret)
++			ret = pnx4008_dsp_wake_setup(dsp);
++	}
+ 	if (ret) {
+ 		dev_err(dsp->dev, "wake-up from standby failed (%d)\n", ret);
+ 		return ret;
+-- 
+2.53.0
+

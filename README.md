@@ -36,7 +36,7 @@ panel itself, so it relies on starting from Symbian.
 
 | Path | What |
 |---|---|
-| `patches/` | The kernel changes, 91 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
+| `patches/` | The kernel changes, 92 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
 | `p1i.config` | Kernel config fragment, applied with `KCONFIG_ALLCONFIG` on top of `allnoconfig` |
 | `dts/pnx4008-p1i.dts` | Board device tree (the copy to edit; `build.sh` syncs it into `linux/`) |
 | `dts/pnx4008-p1i-host.dts` | The same with the Fast-Port as USB host only (no switching) |
@@ -270,6 +270,12 @@ memory layout. A few things that matter when porting further:
   linuxhandover's `micstream.txt` the capture keeps running, the DSP driver leaves it alone,
   and both `miccap` and the ALSA capture device record it
   (`arecord -D hw:0,0 -f S16_LE -r 8000 -c 1`; playback is refused meanwhile).
+- After 10 s of silence the DSP driver puts the DSP into standby as Symbian does (PLLs off,
+  so the SoC can use STOP mode) and resumes it on the next open without a reset, so the DSP
+  keeps what Symbian set up at boot: PLL and clocks on in `dspextension`'s order first, then
+  the resume message 3 (2). Sent before the clocks, as Symbian's `dspcontrolldd` does, or
+  with DSP semaphores left pending in standby, it went unanswered. A full restart on the
+  firmware in the DSP stays the fallback (`snd_pnx4008_dsp.wake_resume=0` forces it).
 
 ## Licence
 
