@@ -1,5 +1,5 @@
 #!/bin/sh
-# opa.sh NAME|IID METHOD [ARG...] -- EXPERIMENT: call a method of one of the modem's OPA objects
+# opa.sh NAME|IID|ADDR METHOD [ARG...] -- EXPERIMENT: call a method of one of the modem's OPA objects
 # (EMP's "Open Platform API": the DB2001 modem's services for the application side), the
 # way Symbian's BServer does it, on the session it opened before the handover.
 #
@@ -34,6 +34,8 @@
 # stalls).
 #
 # p1ibat reads UART3 too: it is stopped for the call and started again afterwards.
+# DRY=1 prints the frame's payload instead of sending it. With several objects of one
+# interface (IAudioDevice has four), ADDR (opa.txt's first column) picks one.
 [ $# -ge 2 ] || { sed -n '2,34s/^# \{0,1\}//p' "$0"; exit 1; }
 NAME=$1
 METHOD=$2
@@ -56,7 +58,7 @@ if [ "$FORCE" != 1 ] && { [ $AGE -gt 1800 ] || [ $AGE -lt -60 ]; }; then
 	[ -n "$T" ] && umount "$T" && rmdir "$T"
 	exit 1
 fi
-LINE=$(tr -d "\r" < "$M/other/opa.txt" | awk -v n="$NAME" '$5 == n || index($2, n) == 1 { print; exit }')
+LINE=$(tr -d "\r" < "$M/other/opa.txt" | awk -v n="$NAME" '$1 == n || $5 == n || index($2, n) == 1 { print; exit }')
 if [ -n "$T" ]; then
 	umount "$T"
 	rmdir "$T"
@@ -78,6 +80,12 @@ for a in "$@"; do
 	*) echo "bad argument $a"; exit 1 ;;
 	esac
 done
+
+# DRY=1: print the request instead of sending it
+if [ "$DRY" = 1 ]; then
+	echo "16 00 $PDU"
+	exit 0
+fi
 
 BAT=$(pidof p1ibat)
 [ -n "$BAT" ] && kill $BAT && sleep 0.5

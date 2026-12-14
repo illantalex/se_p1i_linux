@@ -772,6 +772,32 @@ Keep this experiment separate from PCM voice adoption:
 | Lifecycle | repeated open/close, no stale `capture_live`, no unknown SEM loss, no route corruption | one successful inherited session |
 | Resume/cold start | route and calibration restored, sustained duplex after the transition | successful ordinary PCM playback resume |
 
+## 12.5 Test 2026-12-14: method 22 alone from Linux
+
+Setup: phone in Linux (#192) after a handover without FM or `micstream`; DSP Audio Source FM
+(line in -> DSP -> rear speaker), tuner off, volume 40. The path was checked first: the tuner
+switched on gave audible hiss. Requests built with `rootfs/root/opa-setting.sh` (method-22
+layout of 6.2, byte-identical to the trace's `HIFI_ALOOP=1`), one object at a time
+(`opa.txt` lists four `IAudioDevice` objects: `807d4154`, `807dd2dc`, `807ef3cc`,
+`807f786c`, each with its own session and stub).
+
+- `HIFI_ALOOP=1` on each of the four: reply `9`, status 0, result 0 every time. Nothing
+  audible from the microphone.
+- `POWER_ON=1` then `HIFI_ALOOP=1` on each of the four: all status 0, nothing audible.
+- A faint hiss at volume 40 stayed the same with the loop set or cleared: line-in noise, not
+  the loop.
+- Restored: `HIFI_ALOOP=0` and `POWER_ON=0` on all four (status 0). `POWER_ON=0` on
+  `807d4154` was followed after about 2 s by a modem notification `[12][object 4][12][method
+  8]...`, the only unsolicited message in the test.
+- The modem stayed healthy throughout.
+
+Conclusion: method 22 is accepted on every object but has no audible effect on its own. The
+setting probably needs the session context Symbian builds around it: the profile load
+(method 21, not replayable until its last bytes are captured), the one-byte method 35, PCM
+setup (method 34) or an open audio channel (`IAudioChannel` method 19). Next evidence needed:
+an ordered, complete trace of Symbian's raw recording (12.1 item 1), with the request
+header's session/stub so the object is known.
+
 ## 13. File map
 
 | Path | Relevance |
