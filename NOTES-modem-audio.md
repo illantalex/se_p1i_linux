@@ -957,6 +957,28 @@ opa-setting.sh HIFI_ALOOP 1
 plus the codec input `0x400e807c = 0x0b0f0600` on the SoC side. Still missing for recording
 from Linux: a DSP raw capture that starts on a DSP Linux restarted or resumed (9.1).
 
+## 12.12 Test 2026-12-14 22:30: DSP capture with the modem loop set from Linux
+
+Same boot as 12.11 (Linux-restarted DSP, `farfield_hq_rec.apf` loaded), modem loop on
+(`POWER_ON 1`, `TXPGA1 4`, `HIFI_ALOOP 1`):
+
+- `arecord -D hw:0,0 -f S16_LE -r 8000 -c 1`: the capture now **starts** on a DSP Linux
+  restarted (before, without the modem set up, the open failed: no semaphore 6 within 100 ms).
+  But semaphore 6 comes only about 35 times a second (not 200) and every sample is 0; the
+  buffer at `+0x2e00` stays 0. The same as on Symbian's FM-state DSP (12.8).
+- Not changed by: message 80 `(0, 1)` (line in at 8 kHz); method 35 `u8 1` on the third or on
+  the settings object (the voice-recorder trace has 35 going 0 -> 1 -> 0 and method 34 mode 0).
+- The audio block `0x400e8000-0x5c`, the PLLs/clocks (`0x60-0x6c`) and the codec input
+  (`0x7c`) match Symbian's state during its capture, except `0x3c` (the speaker route's
+  output mute) and `0x54` (`0x1c0a0a`; its low bytes come back after writing `0x1c0000`).
+
+So semaphore 6's pace and data need something neither side has yet: a DSP-internal state from
+Symbian (its DSP is never reset), or a modem PCM mode (method 34, values unknown) that clocks
+the input. Next test to tell them apart: a `micstream` handover (Symbian's capture running at
+200 per second with speech), then switch the modem loop off from Linux (`HIFI_ALOOP 0`,
+`POWER_ON 0`): if the pace drops to about 35 per second, it comes from the modem side; if it
+stays at 200 with silence, the missing piece is inside the DSP.
+
 ## 13. File map
 
 | Path | Relevance |
