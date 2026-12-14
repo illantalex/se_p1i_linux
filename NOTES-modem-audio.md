@@ -853,6 +853,26 @@ and the waveform.
 Restored afterwards: `HIFI_ALOOP 0`, `POWER_ON 0` (status 0), Audio Source PCM, codec input
 `0x010f0100`.
 
+## 12.8 Test 2026-12-14: recording the loop on Symbian's FM-state DSP
+
+FM handover (radio playing, `nostream.txt`), IAudioDevice object with Symbian's session
+(`6a5071c0`; second in `opa.txt` again, stub differs per boot). Script (scratchpad
+`looprec.sh`): Symbian's raw capture start (message 83, codec input `0x0b0f0600`), 3 s with
+the loop off, `POWER_ON 1` + `HIFI_ALOOP 1` (status 0), 8 s while speaking.
+
+- The capture ran at 33-36 halves/s, rms 1 in both parts; the samples are almost all 0
+  (range -10..+6). In this state message 83's capture does not sample the codec input at
+  all: it cannot record the loop, and the 36 halves/s seen before (9.1) is not a slow sample
+  clock but a capture that is not fed.
+- Silent meanwhile: the capture's FEV replaces the route's, so nothing reaches an output.
+- Afterwards, the driver's FM monitor path (PCM -> FM, Speaker, volume 12, codec input
+  `0x0b0f0600`, loop on): a faint constant distorted sound that does not follow the voice,
+  unlike 12.7. The capture started before (message 83, slot path `(0, 2)`) was probably
+  still holding the input; the FEV restore does not stop it.
+
+So the robotic voice of 12.7 can only be recorded from outside for now (another device at the
+speaker), on a handover where Linux restarts the DSP and no capture is started first.
+
 ## 13. File map
 
 | Path | Relevance |
