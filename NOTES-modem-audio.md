@@ -928,6 +928,35 @@ two boots: these `a1` values are modem-side objects created early at boot, at fi
 addresses (inference; `0x281398e8` lies below `0x2813a118`, so it probably exists without a
 recording too).
 
+## 12.11 Test 2026-12-14 22:20: the microphone loop from Linux alone
+
+Cold reboot, handover without FM, `micstream` or any recording (DSP restarted by Linux).
+Settings object: the second `IAudioDevice` in `opa.txt` (`807dd2e4`, session `6a5071c8`).
+Monitor path as in 12.7 (Audio Source FM, Speaker, volume 40, codec input `0x0b0f0600`).
+
+1. Control: `POWER_ON 1`, `HIFI_ALOOP 1` (status 0): silent.
+2. `HIFI_ALOOP 0`, `POWER_ON 0`, then in Symbian's order:
+   `opa-profile.sh 0x281398e8 /ifs/settings/acoustic/farfield_hq_rec.apf` (method 21,
+   byte-identical to the trace's 105 bytes; status 0, reply after 170 ms),
+   `POWER_ON 1`, `TXPGA1 4`, `HIFI_ALOOP 1` (all status 0).
+
+Result: **the microphone is heard**, robotic as in 12.9 (8 kHz imaging, harmless for an 8 kHz
+recording). The modem stayed healthy. So the `a1` value `0x281398e8` from another boot's
+trace is valid after a cold boot too: a fixed modem-side object, as inferred in 12.10.
+
+Linux's sequence for the microphone loop (on the settings object, `OBJ=<opa.txt address>`):
+
+```text
+opa-profile.sh 0x281398e8 /ifs/settings/acoustic/farfield_hq_rec.apf
+opa-setting.sh POWER_ON 1
+opa-setting.sh TXPGA1 4
+opa-setting.sh HIFI_ALOOP 1
+# off: opa-setting.sh HIFI_ALOOP 0; opa-setting.sh POWER_ON 0 (the profile stays loaded)
+```
+
+plus the codec input `0x400e807c = 0x0b0f0600` on the SoC side. Still missing for recording
+from Linux: a DSP raw capture that starts on a DSP Linux restarted or resumed (9.1).
+
 ## 13. File map
 
 | Path | Relevance |
