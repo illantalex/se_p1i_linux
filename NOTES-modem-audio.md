@@ -840,6 +840,16 @@ line-in acquisition at 8 kHz (message 80 `(0, 1)`: no change). Open: the FM moni
 capture, message 83, which gave clean speech after `micstream`) would show which; it does not
 start on a DSP Linux restarted or resumed yet (9.1).
 
+Through the headphones (route Headphones, volume 20, USB unplugged) the voice sounds the
+same, robotic: neither the output nor acoustic feedback is the cause; the distortion is in the
+signal the modem delivers or in how the codec samples it. One hypothesis links it to 9.1: on
+Symbian's FM-state DSP the raw capture delivered about 36 halves/s (about 1440 samples/s)
+instead of 200, as if the codec sampled the modem's line much too slowly outside Symbian's
+recording set-up; a monitor at that rate sounds robotic. The audio block's `0x28`/`0x40` are
+wrapping buffer positions, not sample counters, so they do not tell the rate. A raw capture
+with the loop set from Linux (FM handover, where the capture runs) would show both the rate
+and the waveform.
+
 Restored afterwards: `HIFI_ALOOP 0`, `POWER_ON 0` (status 0), Audio Source PCM, codec input
 `0x010f0100`.
 
