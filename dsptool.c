@@ -14,12 +14,15 @@
  *   dsptool restart SHARED             restart the DSP on the program and data already in it
  *                                      (after Symbian's standby): PMU shutdown bits cleared
  *                                      in reset, reset released, message 11
- *   dsptool msg TYPE P0 P1 [SUB]       send a message, wait for and print the reply
+ *   dsptool msg TYPE P0 P1 [SUB]       send a message, wait for and print the reply; fails
+ *                                      on a wrong type or a nonzero status (REP0 bits 8-11)
  *   dsptool rep                        print pending replies (REP0-2), if any
  *   dsptool fev SHARED H0 .. H5 [swap] message 6 with a Function Enable Vector (6 halfwords
  *                                      as in suzifev.h) at shared+0x810; "swap" stores
  *                                      each pair high halfword first
- *   dsptool sem MS                     watch the DSP->ARM semaphores (SEM) for MS ms
+ *   dsptool sem MS [ACK]               watch the DSP->ARM semaphores (SEM) for MS ms; read
+ *                                      only unless ACK (a bit mask) says which bits to
+ *                                      acknowledge. PMASK is not touched
  *   dsptool fill SHARED AREA BYTES STEP write a sine into BYTES of shared area AREA, no
  *                                      handshake: STEP 0 = silence, 1 = 1 kHz at 48 kHz,
  *                                      2 = 2 kHz, ... (16-bit, same value in both channels)
@@ -27,7 +30,9 @@
  *                                      play a 1 kHz tone through shared area AREA (ping-pong,
  *                                      HALF bytes per half, 16-bit stereo at 48 kHz): fill a
  *                                      half whenever the DSP raises SEMIN, then set SEMOUT;
- *                                      STEP n = n kHz (default 1), PMASK default 0xffff
+ *                                      STEP n = n kHz (default 1, assuming the stream runs at
+ *                                      48 kHz), PMASK while it runs (default 0xffff, the old
+ *                                      value is put back)
  *   dsptool play SHARED AREA HALF SEMIN SEMOUT FILE [MS [FIRST [SLOTS]]]
  *                                      stream FILE (raw bytes: PCM, or MP3 for the DSP's
  *                                      decoder) through area AREA like tone, until its end
@@ -37,7 +42,9 @@
  *                                      FIRST = slot refilled on the first request (0);
  *                                      SLOTS = HALF-sized slots the area is cycled through
  *                                      (2; 4 = Symbian's two 2016-byte halves taken by the
- *                                      DSP in 1008-byte steps)
+ *                                      DSP in 1008-byte steps). Fails if it stalls (3 s
+ *                                      without a request). Raw bytes only: no WAV header, rate
+ *                                      or format check; the DSP stream has to be set up first
  *   dsptool save SHARED FILE           write the shared buffer (0x6000 bytes) to FILE
  *   dsptool restore SHARED FILE OFF LEN copy bytes OFF..OFF+LEN-1 of FILE (a shared buffer
  *                                      snapshot from Symbian) to the same offsets
@@ -50,6 +57,11 @@
  * Shared buffer layout (dspextension.dll): parameter areas at +0x000/0x400/0x440/0x4C0/
  * 0x500/0x800, PCM areas 0-7 at +0x1000/0x1E00/0x2600/0x0000/0x2E00/0x3C40/0x4440/0x4C40;
  * semaphore bits per area ARM->DSP 2,3,4,0,6,7,8,9 and DSP->ARM 2,3,4,0,6,7,8,13.
+ *
+ * fill, tone and play write only within an area (up to the next area or parameter block,
+ * area_span[]). tone and play acknowledge only SEMIN, so a capture or another stream's
+ * signal is not lost (other bits are reported), and put PMASK back as it was. None of this
+ * is coordinated with the ALSA driver or miccap: do not run it on a stream they own.
  */
 
 #include <fcntl.h>
@@ -91,6 +103,9 @@
 
 static const uint32_t area_off[8] = { 0x1000, 0x1E00, 0x2600, 0x0000, 0x2E00, 0x3C40, 0x4440,
 				      0x4C40 };
+/* Bytes from each area to the next one (area 3: to the parameter blocks at +0x400) */
+static const uint32_t area_span[8] = { 0xE00, 0x800, 0x800, 0x400, 0xE40, 0x800, 0x800,
+				       SHARED_SIZE - 0x4C40 };
 
 #define DSPCLKCTRL	0x64
 
@@ -178,8 +193,10 @@ static void download(const uint16_t *w, size_t n, unsigned int mem, uint16_t add
 	wr(PADR, addr);
 	while (n--)
 		wr(PDATA, *w++);
-	while (rd(PSTS) & PSTS_WR_BUSY)
+	for (n = 0; n < 100000 && (rd(PSTS) & PSTS_WR_BUSY); n++)
 		;
+	if (rd(PSTS) & PSTS_WR_BUSY)
+		fprintf(stderr, "warning: download still busy (PSTS %04x)\n", rd(PSTS));
 }
 
 /* Export #15: release reset. */
@@ -259,18 +276,21 @@ static int msg(unsigned int type, unsigned int sub, uint16_t p0, uint16_t p1)
 	r1 = rd(REP(1));
 	r0 = rd(REP(0));
 	printf("msg %u (%04x %04x): REP0 %04x REP1 %04x REP2 %04x -> %s, status %u\n",
-	       type, p0, p1, r0, r1, r2, (r0 & 0xFF) == type ? "ok" : "type mismatch",
-	       (r0 >> 8) & 0xF);
-	return (r0 & 0xFF) == type ? 0 : -1;
+	       type, p0, p1, r0, r1, r2, (r0 & 0xFF) != type ? "type mismatch" :
+	       (r0 & 0x0F00) ? "FAILED" : "ok", (r0 >> 8) & 0xF);
+	return (r0 & 0xFF) == type && !(r0 & 0x0F00) ? 0 : -1;
 }
 
-static void boot(const char *code_path, const char *data_path, uint32_t shared, int fd)
+static int boot(const char *code_path, const char *data_path, uint32_t shared, int fd)
 {
 	size_t nc, nd;
 	int i;
 	uint16_t *code = load_file(code_path, &nc);
 	uint16_t *data = load_file(data_path, &nd);
 
+	printf("before:\n");
+	regs();
+	power_up();	/* reset held: a running DSP must not see the buffer half cleared */
 	/*
 	 * Zero the shared buffer so whatever the DSP writes there stands out. Only its 0x6000
 	 * bytes: Symbian puts it at the start of the internal SRAM (0x08000000), whose rest is
@@ -286,9 +306,6 @@ static void boot(const char *code_path, const char *data_path, uint32_t shared, 
 		memset(sh, 0, SHARED_SIZE);
 		munmap(sh, SHARED_SIZE);
 	}
-	printf("before:\n");
-	regs();
-	power_up();
 	download(code, nc, MEM_PROGRAM, 0);
 	printf("program: %zu words at 0\n", nc);
 	if (nd > DATA_MMIO_FIRST) {
@@ -318,7 +335,7 @@ static void boot(const char *code_path, const char *data_path, uint32_t shared, 
 	printf("started (%d ms):\n", i);
 	regs();
 	rep("start-up notification");
-	msg(11, 0, shared >> 16, shared & 0xFFFF);
+	return msg(11, 0, shared >> 16, shared & 0xFFFF);
 }
 
 /*
@@ -326,7 +343,7 @@ static void boot(const char *code_path, const char *data_path, uint32_t shared, 
  * PMU shutdown bits cleared in reset (as boot() does), reset released, message 11. After
  * Symbian's standby the AHB master stays shut down otherwise.
  */
-static void restart(uint32_t shared)
+static int restart(uint32_t shared)
 {
 	static const uint16_t zero = 0;
 	int i;
@@ -340,7 +357,7 @@ static void restart(uint32_t shared)
 	printf("started (%d ms):\n", i);
 	regs();
 	rep("start-up notification");
-	msg(11, 0, shared >> 16, shared & 0xFFFF);
+	return msg(11, 0, shared >> 16, shared & 0xFFFF);
 }
 
 static volatile uint16_t *map_shared(int fd, uint32_t shared)
@@ -352,6 +369,30 @@ static volatile uint16_t *map_shared(int fd, uint32_t shared)
 		exit(1);
 	}
 	return p;
+}
+
+/* An area and the bytes written to it from its start; semaphore bits */
+static int check_area(const char *what, int area, unsigned int bytes)
+{
+	if (area < 0 || area > 7) {
+		fprintf(stderr, "%s: area %d: 0-7\n", what, area);
+		return -1;
+	}
+	if (bytes > area_span[area]) {
+		fprintf(stderr, "%s: 0x%x bytes do not fit area %d (0x%x bytes to the next)\n",
+			what, bytes, area, area_span[area]);
+		return -1;
+	}
+	return 0;
+}
+
+static int check_sem(const char *what, int semin, int semout)
+{
+	if (semin < 0 || semin > 15 || semout < 0 || semout > 15) {
+		fprintf(stderr, "%s: semaphore bits are 0-15\n", what);
+		return -1;
+	}
+	return 0;
 }
 
 /* dspextension #12: set ARM->DSP semaphore bits, with the DSP clock request held (bit 9). */
@@ -375,27 +416,27 @@ static long now_ms(void)
 	return t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
-static void sem_watch(int ms)
+/* Read only, unless ACK names the bits to acknowledge (an owner's signals would be lost) */
+static void sem_watch(int ms, uint16_t ack)
 {
 	long end = now_ms() + ms;
 	uint16_t seen = 0, last = 0xffff;
 	unsigned int n = 0;
 
-	wr(PMASK, 0xffff);	/* no interrupts: polled */
 	while (now_ms() < end) {
 		uint16_t s = rd(SEM);
 
 		if (s != last)
 			printf("%6ld ms: SEM %04x PSTS %04x\n", ms - (end - now_ms()), s, rd(PSTS));
 		last = s;
-		if (s) {
-			seen |= s;
+		seen |= s;
+		if (s & ack) {
 			n++;
-			wr(PCLEAR, s);
+			wr(PCLEAR, s & ack);
 		}
 		delay_us(200);
 	}
-	printf("bits seen: %04x (%u acks)\n", seen, n);
+	printf("bits seen: %04x (%u acks of %04x)\n", seen, n, ack);
 }
 
 /* Message 6: the Function Enable Vector, 6 halfwords at shared+0x810. */
@@ -454,21 +495,25 @@ static const int16_t sine48[48] = {
 	0, -1305, -2588, -3827, -5000, -6088, -7071, -7934, -8660, -9239, -9659, -9914,
 	-10000, -9914, -9659, -9239, -8660, -7934, -7071, -6088, -5000, -3827, -2588, -1305 };
 
-static void fill(volatile uint16_t *sh, int area, unsigned int bytes, unsigned int step)
+static int fill(volatile uint16_t *sh, int area, unsigned int bytes, unsigned int step)
 {
-	volatile uint16_t *base = sh + area_off[area] / 2;
+	volatile uint16_t *base;
 	unsigned int i, phase = 0;
 
+	if (check_area("fill", area, bytes))
+		return 1;
+	base = sh + area_off[area] / 2;
 	for (i = 0; i < bytes / 4; i++, phase = (phase + step) % 48)
 		base[2 * i] = base[2 * i + 1] = step ? sine48[phase] : 0;
+	return 0;
 }
 
-static void tone(volatile uint16_t *sh, int area, unsigned int half, int semin, int semout,
-		 int ms, unsigned int step, uint16_t pmask)
+static int tone(volatile uint16_t *sh, int area, unsigned int half, int semin, int semout,
+		int ms, unsigned int step, uint16_t pmask)
 {
-	volatile uint16_t *base = sh + area_off[area] / 2;
+	volatile uint16_t *base;
 	unsigned int frames = half / 4, i, cur = 0, phase = 0, fills = 0;
-	uint16_t others = 0;
+	uint16_t others = 0, old_pmask;
 	long end = now_ms() + ms;
 	static const int16_t sine[48] = {
 		0, 1305, 2588, 3827, 5000, 6088, 7071, 7934, 8660, 9239, 9659, 9914,
@@ -476,6 +521,10 @@ static void tone(volatile uint16_t *sh, int area, unsigned int half, int semin, 
 		0, -1305, -2588, -3827, -5000, -6088, -7071, -7934, -8660, -9239, -9659, -9914,
 		-10000, -9914, -9659, -9239, -8660, -7934, -7071, -6088, -5000, -3827, -2588, -1305 };
 
+	if (check_area("tone", area, 2 * half) || check_sem("tone", semin, semout) || !frames)
+		return 1;
+	base = sh + area_off[area] / 2;
+	old_pmask = rd(PMASK);
 	wr(PMASK, pmask);
 	for (cur = 0; cur < 2; cur++)
 		for (i = 0; i < frames; i++, phase = (phase + step) % 48)
@@ -485,11 +534,7 @@ static void tone(volatile uint16_t *sh, int area, unsigned int half, int semin, 
 	while (now_ms() < end) {
 		uint16_t s = rd(SEM);
 
-		/* Other bits are acknowledged too, so they cannot hold the DSP up. */
-		if (s & ~(1 << semin)) {
-			others |= s & ~(1 << semin);
-			wr(PCLEAR, s & ~(1 << semin));
-		}
+		others |= s & ~(1 << semin);	/* left for their owner */
 		if (!(s & (1 << semin))) {
 			delay_us(100);
 			continue;
@@ -502,9 +547,10 @@ static void tone(volatile uint16_t *sh, int area, unsigned int half, int semin, 
 		fills++;
 	}
 	printf("tone: %u half buffers filled in %d ms (expected about %u at 48 kHz), PSEM %04x "
-	       "SEM %04x, other bits acknowledged %04x\n", fills, ms, ms * 48 / frames, rd(PSEM),
+	       "SEM %04x, other bits seen %04x\n", fills, ms, ms * 48 / frames, rd(PSEM),
 	       rd(SEM), others);
-	wr(PMASK, 0xffff);
+	wr(PMASK, old_pmask);
+	return fills ? 0 : 1;
 }
 
 /* Copy the next HALF bytes of the file into half CUR (zeros after its end). */
@@ -522,19 +568,27 @@ static int play_fill(volatile uint16_t *half, FILE *f, unsigned int bytes)
 static int play(volatile uint16_t *sh, int area, unsigned int half, int semin, int semout,
 		const char *path, int ms, int first, int slots)
 {
-	volatile uint16_t *base = sh + area_off[area] / 2;
-	FILE *f = strcmp(path, "-") ? fopen(path, "rb") : stdin;
+	volatile uint16_t *base;
+	FILE *f;
 	unsigned int cur, fills = 0, left = 2;
-	uint16_t others = 0;
+	uint16_t others = 0, old_pmask;
 	long start = now_ms(), last = start, sec = start;
 	unsigned int sec_fills = 0;
+	int stalled;
 
-	if (slots < 2 || slots > 8 || half * slots > 0x1000)
-		slots = 2;
-	if (!f || half > 4096 || half & 1) {
-		fprintf(stderr, "play: cannot open %s or bad half size\n", path);
+	if (slots < 2 || slots > 8 || !half || half > 4096 || half & 1) {
+		fprintf(stderr, "play: SLOTS 2-8, HALF even and up to 4096\n");
 		return 1;
 	}
+	if (check_area("play", area, half * slots) || check_sem("play", semin, semout))
+		return 1;
+	f = strcmp(path, "-") ? fopen(path, "rb") : stdin;
+	if (!f) {
+		perror(path);
+		return 1;
+	}
+	base = sh + area_off[area] / 2;
+	old_pmask = rd(PMASK);
 	wr(PMASK, 0xbff8);
 	left = slots;	/* slots still to play after the end of the file */
 	for (cur = 0; cur < (unsigned int)slots; cur++)
@@ -553,10 +607,7 @@ static int play(volatile uint16_t *sh, int area, unsigned int half, int semin, i
 			sec_fills = fills;
 		}
 
-		if (s & ~(1 << semin)) {
-			others |= s & ~(1 << semin);
-			wr(PCLEAR, s & ~(1 << semin));
-		}
+		others |= s & ~(1 << semin);	/* left for their owner */
 		if (!(s & (1 << semin))) {
 			delay_us(100);
 			continue;
@@ -569,14 +620,16 @@ static int play(volatile uint16_t *sh, int area, unsigned int half, int semin, i
 		cur = (cur + 1) % slots;
 		fills++;
 	}
-	printf("play: %u halves of %u bytes in %ld ms (%ld bytes/s), %s, other bits %04x\n",
+	stalled = left && now_ms() - start < ms;
+	printf("play: %u halves of %u bytes in %ld ms (%ld bytes/s), %s, other bits seen %04x\n",
 	       fills, half, now_ms() - start,
 	       (long)((long long)fills * half * 1000 / (now_ms() - start + 1)),
-	       !left ? "file done" : now_ms() - start >= ms ? "time up" :
-	       "stalled (3 s without a request)", others);
-	fclose(f);
-	wr(PMASK, 0xffff);
-	return 0;
+	       !left ? "file done" : stalled ? "STALLED (3 s without a request)" : "time up",
+	       others);
+	if (f != stdin)
+		fclose(f);
+	wr(PMASK, old_pmask);
+	return stalled ? 1 : 0;
 }
 
 static int save(volatile uint16_t *sh, const char *path)
@@ -618,10 +671,11 @@ int main(int argc, char **argv)
 
 	if (argc < 2) {
 		fprintf(stderr, "usage: dsptool regs | rep | boot CODE DATA SHARED_PHYS | "
-			"msg TYPE P0 P1 [SUB] | fev SHARED H0..H5 [swap] | sem MS |\n"
+			"msg TYPE P0 P1 [SUB] | fev SHARED H0..H5 [swap] | sem MS [ACK] |\n"
 			"       tone SHARED AREA HALF SEMIN SEMOUT MS [STEP [PMASK]] | load FILE PHYS |\n"
 			"       modules SHARED ADDR1 ADDR2 | restore SHARED FILE OFF LEN |\n"
 			"       play SHARED AREA HALF SEMIN SEMOUT FILE | save SHARED FILE |\n"
+			"       fill SHARED AREA BYTES STEP |\n"
 			"       restart SHARED\n");
 		return 1;
 	}
@@ -638,9 +692,9 @@ int main(int argc, char **argv)
 	} else if (!strcmp(argv[1], "rep")) {
 		rep("pending");
 	} else if (!strcmp(argv[1], "restart") && argc == 3) {
-		restart(strtoul(argv[2], NULL, 0));
+		return restart(strtoul(argv[2], NULL, 0)) ? 1 : 0;
 	} else if (!strcmp(argv[1], "boot") && argc == 5) {
-		boot(argv[2], argv[3], strtoul(argv[4], NULL, 0), fd);
+		return boot(argv[2], argv[3], strtoul(argv[4], NULL, 0), fd) ? 1 : 0;
 	} else if (!strcmp(argv[1], "fev") && argc >= 9) {
 		uint16_t h[6];
 		int i;
@@ -649,15 +703,16 @@ int main(int argc, char **argv)
 			h[i] = strtoul(argv[3 + i], NULL, 0);
 		return fev(map_shared(fd, strtoul(argv[2], NULL, 0)), h,
 			   argc > 9 && !strcmp(argv[9], "swap")) ? 1 : 0;
-	} else if (!strcmp(argv[1], "sem") && argc == 3) {
-		sem_watch(atoi(argv[2]));
+	} else if (!strcmp(argv[1], "sem") && (argc == 3 || argc == 4)) {
+		sem_watch(atoi(argv[2]), argc == 4 ? strtoul(argv[3], NULL, 0) : 0);
 	} else if (!strcmp(argv[1], "fill") && argc == 6) {
-		fill(map_shared(fd, strtoul(argv[2], NULL, 0)), atoi(argv[3]),
-		     strtoul(argv[4], NULL, 0), atoi(argv[5]));
+		return fill(map_shared(fd, strtoul(argv[2], NULL, 0)), atoi(argv[3]),
+			    strtoul(argv[4], NULL, 0), atoi(argv[5]));
 	} else if (!strcmp(argv[1], "tone") && argc >= 8) {
-		tone(map_shared(fd, strtoul(argv[2], NULL, 0)), atoi(argv[3]),
-		     strtoul(argv[4], NULL, 0), atoi(argv[5]), atoi(argv[6]), atoi(argv[7]),
-		     argc > 8 ? atoi(argv[8]) : 1, argc > 9 ? strtoul(argv[9], NULL, 0) : 0xffff);
+		return tone(map_shared(fd, strtoul(argv[2], NULL, 0)), atoi(argv[3]),
+			    strtoul(argv[4], NULL, 0), atoi(argv[5]), atoi(argv[6]), atoi(argv[7]),
+			    argc > 8 ? atoi(argv[8]) : 1,
+			    argc > 9 ? strtoul(argv[9], NULL, 0) : 0xffff);
 	} else if (!strcmp(argv[1], "play") && argc >= 8) {
 		return play(map_shared(fd, strtoul(argv[2], NULL, 0)), atoi(argv[3]),
 			    strtoul(argv[4], NULL, 0), atoi(argv[5]), atoi(argv[6]), argv[7],

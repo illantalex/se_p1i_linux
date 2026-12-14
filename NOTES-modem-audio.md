@@ -1,0 +1,794 @@
+# P1i microphone and earpiece: modem, DSP and VoIP audio
+
+Status 2026-12-14. Purpose: establish how Linux can use the built-in microphone and
+earpiece simultaneously for VoIP and calls, and identify what is still missing before an
+implementation or an on-device experiment is justified.
+
+Evidence labels used below:
+
+- **Confirmed (binary/schematic)**: directly present in a source file, firmware binary,
+  configuration resource or schematic. This does not by itself prove runtime behaviour.
+- **Confirmed (trace/report)**: seen in a captured request/register trace or reported from a
+  phone experiment. Trace reuse and other caveats are stated where relevant.
+- **Hypothesis**: an interpretation or experiment that has not been validated.
+- **Current investigation**: all new firmware/source analysis described here was read-only.
+  No new on-device experiment was performed and no OPA audio request was sent.
+
+## 1. Executive summary
+
+- The built-in microphone and earpiece are connected to the N2000 analog baseband chip,
+  identified in the schematic as an Ericsson AB2010/Vincenne2, not directly to the PNX4008
+  codec. Linux therefore needs both modem-side routing and SoC-side audio configuration.
+- The existing analogue microphone monitor route is
+
+  ```text
+  MIC1 -> HIFI_ALOOP -> LINEP/N -> PNX4008 AUDIO_IN1 -> DSP raw capture
+  ```
+
+  **Confirmed (trace/report):** Linux has recorded clean speech through this route, but only
+  when Symbian had already established the modem loop before handover. This is a microphone
+  monitoring path, not a bidirectional call implementation. No analogue SoC-to-earpiece
+  connection is visible in the schematic.
+- There are two digital serial paths in the design, and they must not be conflated:
+
+  ```text
+  PNX PCM1 <-> Marita/modem       (notably GSM downlink/uplink)
+  PNX PCM2 <-> Vincenne/AB2010    (microphone/earpiece side)
+  ```
+
+  PCM1 and PCM2 share the PCM clock/frame-sync nets, but have separate data nets.
+- The P1i acoustic Central Repository explicitly defines a handset **VoIP** combination using
+  `handset_call.apf`, Vincenne microphone input (`ESourceMP_PCM2_Slot1`), uplink loopback,
+  recording from that loopback, and 8 kHz uplink processing. This is strong configuration
+  evidence for a bidirectional application-audio graph.
+- `SemcVoIPAudioApi.dll` opens audio input and output stream objects in the same start
+  sequence. **Confirmed (binary):** application-level full-duplex streaming is intended. The
+  DLL does not import `OpaClient.dll`; it is not a direct recipe for issuing OPA channel calls.
+- The leading handset-VoIP model is therefore
+
+  ```text
+  Linux playback -> ARM shared SRAM -> PNX DSP voice path
+                 -> PNX PCM2 DLD -> Vincenne -> BEARP/BEARN earpiece
+
+  microphone -> Vincenne -> PNX PCM2 ULD (MP_PCM2 slot 1)
+             -> DSP uplink -> uplink loopback -> ARM recording
+  ```
+
+  **This diagram remains a hypothesis at the DSP-output/earpiece link.** The microphone SOURCE
+  and loopback configuration are confirmed; `DACSelect=5`, the default downlink SOURCE when
+  repository key `0x12` is omitted, and the exact physical output sink still need a runtime
+  trace. It is not permission to write an invented FEV vector.
+- The P1i `IAudioDevice` proxy now settles the old method ambiguity:
+
+  - method 22 is the named-value operation, with two packed UTF-16 descriptors and a trailing
+    `u32`;
+  - method 35 is a separate operation taking exactly one `u8`; names seen after it in
+    `opawatch` are stale buffer contents, not arguments;
+  - `COpaCmd_SetupMpPcm` maps to method 34 (`u32 0, u8 mode`), not to a named PCM setting;
+  - both uplink and downlink channel-open commands map to `IAudioChannel` method 19, with
+    different direction bytes.
+- Full-duplex Linux audio is **not yet demonstrated**. Missing are the active-route DSP trace,
+  PCM format/slot timing, output-sink definition, ARM streaming ABI for the voice case, and a
+  driver that preserves all voice state. The existing ALSA playback/capture exclusion is a
+  software limitation, but simply deleting it would be unsafe.
+
+## 2. Hardware evidence
+
+Source: `~/projects/se/p1/P1_schematics/BCT1E0.pdf`, sheets P18_Audio_BB and P19_Audio_PDA.
+The following are **confirmed (schematic)** net connections.
+
+### 2.1 Analogue endpoints
+
+| N2000 (AB2010/Vincenne2) pin/net | Connection |
+|---|---|
+| `MIC1P`, `MIC1N` | built-in microphone through R5026/C5017 |
+| `BEARP`, `BEARN`, through `BEARP_INT`/`BEARN_INT`, L5000/L5001 | earpiece connector X5003/X5004 |
+| `AUXI1P/N` | near `AFMS_V`; exact use remains a hypothesis |
+| `AUXI2P/N` | near `INTMIC`; exact use remains a hypothesis |
+| `AUXI3P/N` | `ATMSL_MICP`/`ATMSR_MICN` (`MICP_INT`/`MICN_INT`), accessory/Fast-Port microphone |
+| `AUXO1`, `AUXO2` | not traced for this investigation |
+| `LINEP`, `LINEN` | `LINE_P_L`/`LINE_N_R` -> PNX codec `AUDIO_IN1L/R`; FM outputs share these nets |
+
+PNX4008 audio block (D2500 in the schematic): `AUDIO_OUT1L/R` feeds the rear-speaker
+amplifier (`SPK_SHDN#` = GPO_15), `AUDIO_OUT2` feeds headphones, and `AUDIO_IN1` receives the
+AB/FM analogue line. Headphones and USB share the Fast-Port and cannot be used together.
+
+### 2.2 Digital PCM connections
+
+| Function | PNX4008 connection | Other endpoint |
+|---|---|---|
+| `PCM1_D0` | `MPPCM1_DLD` | Marita/modem downlink data |
+| `PCM1_D1` | `MPPCM1_ULD` | Marita/modem uplink data |
+| `PCM2_D0` | `MPPCM2_ULD` | Vincenne/AB2010 `PCMO` (K2) |
+| `PCM2_D1` | `MPPCM2_DLD` | Vincenne/AB2010 `PCMI` (J2) |
+| `PCM1_SYNC`, PCM2 sync domain | `PCMSYN1` | N2000 `PCMSYNK` (K1) and modem |
+| `PCM1_CLK`, PCM2 clock domain | `PCMCLK1` | N2000 `PCMCLK` (J1) and modem |
+
+The schematic establishes connectivity, not the serial protocol or which end is clock master.
+It also does not establish that a handset GSM call uses the PNX at all.
+
+### 2.3 Architectural consequences
+
+1. **Analogue monitor:** confirmed for microphone capture only.
+2. **Marita PCM1:** directly configured for the farfield GSM call; useful as a comparison and
+   possible source of a live duplex trace.
+3. **Vincenne PCM2:** the leading candidate for application-audio-to-earpiece and microphone
+   capture in handset VoIP, because the Central Repository names PCM2/Vincenne as the
+   microphone source and there is no visible analogue SoC-to-earpiece route.
+
+Do not use `PCM_LOOP` as shorthand for "enable VoIP". Its presence in an APF does not define a
+session, a source, a sink, or the host transport.
+
+## 3. What the P1i acoustic configuration actually says
+
+The highest-value resource is:
+
+- `~/projects/se/private/10202be9/1020867A.txt` (UTF-16LE Central Repository text,
+  "Acoustic combination tables").
+
+This is **confirmed (configuration)**, not a captured active state. A particular VoIP
+application may select another accessory.
+
+### 3.1 Relevant enums
+
+The file defines handset virtual accessory `0xFDE9`, farfield `0xFDEA`, and routing mode
+`0x08 = VoIP`. Source definitions include:
+
+| Value | Name/comment |
+|---:|---|
+| 0 | `ESourceNone` |
+| 1 | `ESourceDtmf` |
+| 2 | `ESourceARM_PCM2` |
+| 4 | `ESourceAdc` (FM/line/M2M microphone) |
+| 5 | `ESourceMP_PCM1_Slot1` (Marita/GSM downlink) |
+| 6 | `ESourceMP_PCM2_Slot1` (Vincenne microphone) |
+| 7 | `ESourceMP_PCM2_Slot0` (Bluetooth microphone) |
+| 8 | `ESourceUplinkLoopback` |
+| 9 | `ESourceNoise` |
+| 10 | `ESourceAMR_NB2` (video conference) |
+
+Sink definitions include `0 = none`, `1 = AMR_NB`, `2 = MP_PCM1_Slot1` (Marita/GSM),
+`3 = MP_PCM2_Slot0` (Bluetooth), and `4 = UplinkLoopback`.
+
+These numeric configuration values are **not** proven APBP message-7 arguments or FEV bit
+numbers. In particular, `suzifev.h` uses different slot labels; see section 9.
+
+### 3.2 Handset GSM call
+
+The handset `call` row has only the Marita/APF entries and volume/hardware controls:
+
+```text
+handset_call.apf
+uplink trim GDVAR 1718
+downlink trim GDVAR 1717
+dynamic range 26
+rear/headphone amplifiers off
+```
+
+It has no PNX primary downlink/uplink selection. This is consistent with a modem-internal GSM
+mic/earpiece call. An ordinary handset call is therefore not a good first PCM-duplex adoption
+case. If its DSP trace shows no PCM activity, that would not disprove a separate VoIP path.
+
+### 3.3 Farfield GSM call
+
+The farfield `call` row explicitly selects:
+
+```text
+Primary AAT:              farfield_call.aat
+Primary DACSelect:        1
+Primary downlink SOURCE:  5 = Marita MP_PCM1 slot 1
+Uplink SOURCE:            6 = Vincenne MP_PCM2 slot 1
+Uplink sink:              2 = Marita MP_PCM1 slot 1
+Uplink rate/AAT:          8000 / u_farfield.aat
+Marita APF:               farfield_call.apf
+Rear amplifier:           on
+```
+
+This aligns with a full-duplex GSM speakerphone graph:
+
+```text
+Marita PCM1 RX -> PNX voice/primary speaker path -> rear speaker
+Vincenne PCM2 microphone -> PNX uplink -> Marita PCM1 TX
+```
+
+It is configuration-supported evidence, not a trace of that graph running.
+
+### 3.4 Handset play and VoIP
+
+Handset `play` uses `handset_play.aat`, `DACSelect=5`, and `handset_play.apf`. Handset `VoIP`
+uses the same output selection with call-rate processing:
+
+```text
+Primary AAT:             handset_call.aat
+Primary DACSelect:       5
+Primary downlink SOURCE: key omitted
+Uplink SOURCE:           6 = Vincenne MP_PCM2 slot 1
+Uplink sink:             4 = uplink loopback
+Uplink rate/AAT:         8000 / u_handset.aat
+Marita APF:              handset_call.apf
+Uplink trim GDVAR:       1718
+Downlink trim GDVAR:     1717
+Recording SOURCE:        8 = uplink loopback
+Dynamic range:           26
+```
+
+`handset_call.aat` and `u_handset.aat` are in
+`~/projects/se/private/10200B19/AATFiles/`; both specify 8 kHz. The uplink file contains
+full-duplex/echo-processing parameters. These are SoC DSP AAT resources, not modem IFS APF
+contents.
+
+Key interpretation gaps:
+
+1. What output does `DACSelect=5` select? The schematic rules out treating it as a direct PNX
+   analogue earpiece pin.
+2. Is ordinary ARM host playback the default downlink SOURCE when key `0x12` is absent? This is
+   plausible but unproven.
+3. Which PCM slot and DSP output functions connect that downlink to Vincenne and then to
+   `BEARP/N`?
+4. Does the active application actually choose the handset accessory for a given VoIP call?
+
+Handset play is a useful downlink isolation experiment, but its success would not establish the
+8 kHz voice path or full-duplex operation.
+
+### 3.5 APF filename discrepancy
+
+- Central Repository: `handset_call.apf`.
+- `M3SAudioDevMgr.dll`: `/ifs/settings/acoustic/handsetcall.apf`.
+- M600 resources: `handset_call.apf`.
+
+Whether these are aliases, firmware-version differences, or separate fallback paths is unknown.
+Do not silently substitute one for the other in a Linux profile-load request.
+
+## 4. Symbian software paths
+
+### 4.1 Existing raw-record path
+
+```text
+mictest.exe (CMdaAudioInputStream, 8 kHz PCM16)
+  -> MMF / M3S audio framework
+  -> M3SAudioDevMgr.dll
+  -> OpaClient.dll proxies
+  -> CAIF channel 22 over UART3
+  -> modem IAudioDevice -> Vincenne/AB2010
+  (in parallel: dspcontrolldd.ldd / dspextension.dll configure the PNX DSP)
+```
+
+Strings in `M3SAudioDevMgr.dll` include:
+
+```text
+POWER_ON  HIFI_ALOOP  RXPGA1  TXPGA1
+/ifs/settings/acoustic/handheld.apf
+/ifs/settings/acoustic/handsetcall.apf
+/ifs/settings/acoustic/bt_call.apf
+/ifs/settings/acoustic/bt.apf
+/ifs/settings/acoustic/phf.apf
+/ifs/settings/acoustic/ohf.apf
+```
+
+`startuphandler.aps` also references `handheld.apf`. Treat role guesses based only on names
+(`phf` = portable handsfree, `ohf` = other handsfree, `bt*` = Bluetooth) as hypotheses unless
+the Central Repository confirms the combination.
+
+It also exposes `COpaCmd_LoadApf`, `COpaCmd_WriteApfParameter`,
+`COpaCmd_SetVincenneHifiAloop`, `COpaCmd_SetVincennePower`, `COpaCmd_SetupMpPcm`,
+`COpaCmd_OpenUplinkAudioChannel`, `COpaCmd_OpenDownlinkAudioChannel`, call-volume, trim, and
+uplink/downlink-mute classes.
+
+### 4.2 VoIP application path
+
+`/media/illantalex/WorkData/projects/p1/z_unpacked/SemcVoIPAudioApi.dll` imports
+`MediaClientAudioInputStream`, `MediaClientAudioStream`, `ETel`/`ETELMM`, and the SEMC telephony
+API. It does **not** import `OpaClient.dll`.
+
+In `CSemcVoIPAudioWrapper` start/init (file offsets refer to that DLL):
+
+- `0x000444`: construct the input stream, stored at wrapper `+0x4c`;
+- `0x000486`: construct the output stream, stored at `+0x50`;
+- `0x000524`: open/configure the input stream;
+- `0x000528..0x000532`: invoke output open/start;
+- stop at `0x0005c6` can delete the two objects independently.
+
+**Confirmed (binary):** capture and playback are opened in the same start sequence. This is
+strong application-level full-duplex evidence. The media API and physical route are separate
+layers: the M3S policy selects the accessory and acoustic profile. It is not evidence for a
+special userspace-to-modem OPA tunnel.
+
+## 5. OPA trace limitations and interface IDs
+
+Traces:
+
+- `~/projects/se/rom_dump/mic/opa_watch_mictest.txt`
+- `~/projects/se/rom_dump/mic/opa_watch_recorder.txt`
+
+`opawatch` prints a fixed 64 bytes after the method field, irrespective of the real argument
+length. Request PDUs also remain in freed/reused heap and CAIF buffers
+(`linux_handover/src/regprobe_app.cpp`). Therefore:
+
+1. bytes after the computed method payload are residue, not additional arguments;
+2. a header and a payload found in a reused buffer need not belong to the same operation;
+3. `base` entries have no reliable temporal order; `F` marks a CAIF transmit buffer;
+4. method 21's final fields are outside the captured window;
+5. method 35 followed by `POWER_ON`/`HIFI_ALOOP` is not a combined method.
+
+| IID | Interface |
+|---|---|
+| `7e23dfe6-7b7c-4610-bc46-9c3f1aaa5c3d` | `IAudioDevice` |
+| `b509b5f7-e2f9-44a5-973b-2edb78f5bbb3` | `IAudioDeviceManager` |
+| `70aad5d5-eadb-4cfe-bead-167a17f85d95` | `IAudioChannel` |
+| `308edc8d-0dbc-444e-9d14-06fb963b7090` | `ICBAudioChannel` |
+| `e37e7127-a299-4624-8b75-be3c8b25dd6c` | `ICBAudioDevice` |
+| `0b1eb81c-997f-4c1a-bf51-1cfc17932923` | `IAudioPlayer` |
+
+All method signatures in section 6 were established from the **P1i** binaries, not inferred
+from M600 method numbers.
+
+## 6. Confirmed P1i OPA method signatures
+
+OPA packs arguments without alignment padding: `u32` = 4 bytes, `u16` = 2, `u8` = 1.
+
+### 6.1 `IAudioDevice` method 21: acoustic-profile request
+
+P1i `CIAudioDeviceE` vtable is at VA `0xF80EEB68`; method-21 slot is `0xF80A051F`, with the
+method ID loaded at `0xF80A0552`. The proxy serializes:
+
+```text
+u32 interface/virtual-getter-derived value from argument 1
+u16 argument 2
+u32 argument 3
+u32 path_character_count
+u16 path[path_character_count]     // terminating NUL appended/count included
+u8 argument 5
+u32 argument 6
+```
+
+The observed request starts:
+
+```text
+18 a1 13 28  00 00  00 00 00 00  24 00 00 00  2f 00 69 00 ...
+```
+
+`0x24 = 36`, matching `/ifs/settings/acoustic/handheld.apf` including NUL. The other possible
+filenames have different lengths. The complete observed request would be about **91 argument
+bytes**, so the 64-byte watch missed the final `u8 + u32` and part of the path.
+
+`COpaCmd_LoadApf` supports the profile-load interpretation. Do not replay this request yet:
+its first value is object/interface-derived, the last five bytes are unseen, and Symbian's
+profile/load ordering is not captured.
+
+### 6.2 `IAudioDevice` method 22: named value
+
+Method-22 slot is `0xF80A069D`; method ID is loaded at `0xF80A06D0`. The proxy layout is:
+
+```text
+u32 name_count
+u16 name[name_count]
+u32 value_count
+u16 value[value_count]
+u32 trailing_argument
+```
+
+The second descriptor writer is reached through `0xF809CDF8`; no extra NUL is forced after the
+value. Observed setting requests have one value element and trailing word `1`.
+
+| Request | Value | Argument bytes |
+|---|---:|---:|
+| `POWER_ON` | 0 or 1 | 32 |
+| `HIFI_ALOOP` | 1 | 36 |
+| `RXPGA1` | 4 or 7 in method-shaped trace data | 28 |
+| `TXPGA1` | 0 in method-shaped trace data | 28 |
+
+For example, this is the complete observed `HIFI_ALOOP=1` argument area:
+
+```text
+0b 00 00 00
+48 00 49 00 46 00 49 00 5f 00 41 00 4c 00 4f 00 4f 00 50 00 00 00
+01 00 00 00  01 00  01 00 00 00
+```
+
+`RXPGA1 = 7` appears in a valid method-22 layout in a CAIF-marked buffer
+(`opa_watch_recorder.txt:134`), which strongly confirms that the second descriptor carries the
+setting value. The recorded POWER_ON 0/1 requests are also valid method-22 layouts.
+
+Caveats:
+
+- `TXPGA1=0` occurs under a captured method-5 header and `RXPGA1=4` under method 15
+  (`opa_watch_recorder.txt:131,133`). Their payload shape is useful, but those method IDs are
+  not reliable because the buffers were reused.
+- The meaning of the trailing `u32 = 1` is unknown.
+- No valid range is established for `POWER_ON`, `TXPGA1`, or `RXPGA1` beyond the public APF
+  labels and observed values.
+- `rootfs/root/opa.sh` only takes scalar arguments, but they are enough: `u32:` for the counts
+  and the trailing word and one `u16:` per character give the exact layout (verbose; a wrapper
+  that spells the strings out is easier to check).
+
+### 6.3 `IAudioDevice` method 34: `COpaCmd_SetupMpPcm`
+
+Direct binary chain:
+
+- `M3SAudioDevMgr.dll` dispatch at file offset `0x00d14c`, request wrapper at `0x00d78e`,
+  operation at `0x00f6d4`, virtual call at `0x00f6f8`;
+- `OpaClient.dll` secondary implementation at file offset `0x008ed0` (primary equivalent
+  `0x008e2a`), with method ID `0x22` loaded at `0x008e9c`;
+- serializers at `0x008e74`/`0x008e76` (four-byte) and `0x008eac`/`0x008eae` (one-byte).
+
+Payload:
+
+```text
+u32 0
+u8 mode
+```
+
+Total: **5 bytes**. The constructor initializes the mode field to zero; configuration can later
+change it. The M3S wrapper sign-extends its low byte before the call, but the wire value is one
+byte. The semantic name, valid values, and relationship to rate/framing/clocking are unknown.
+
+### 6.4 `IAudioDevice` method 35: one byte, not a named setting
+
+Method-35 slot is `0xF80A0BA9`, method ID is loaded at `0xF80A0BDA`, and at `0xF80A0BE4` the
+proxy enters the one-byte scalar writer.
+
+```text
+u8 value                 // values 0 and 1 observed
+```
+
+Total: **1 byte**. The operation's semantic name remains unknown. Any setting name following it
+in an `opawatch` dump is residue. This resolves the old "22 or 35?" question: they are distinct
+operations, not proxy-side/stub-side encodings of the same named setting.
+
+### 6.5 `IAudioChannel` method 19: open uplink/downlink
+
+Both `COpaCmd_OpenUplinkAudioChannel` and `COpaCmd_OpenDownlinkAudioChannel` resolve to method
+`0x13`, not to separate method numbers.
+
+`OpaClient.dll` secondary implementation is file offset `0x0087f8`; primary equivalent is
+`0x008710`. The M3S downlink main routine is at `0x00ea28` and uplink at `0x00ec70`.
+
+Nine fields are serialized:
+
+```text
+u32 interface/helper-derived value
+u16 0
+u32 0
+u8 direction_constant_1
+u8 direction_constant_2
+u8 operation_byte_6        // constructed default 0
+u32 operation_word_7       // constructed default 1
+u32 operation_word_8       // constructed default 4
+u8 operation_byte_9        // constructed default 0
+```
+
+Total: **22 bytes**.
+
+| Direction | Argument 4 | Argument 5 |
+|---|---:|---:|
+| Downlink | `0xff` | `0xfe` |
+| Uplink | `0xfd` | `0xff` |
+
+Completion/status arguments are not serialized. The response reader is initialized for two
+32-bit fields. The public names/meanings of the direction bytes and most other fields are not
+known, and the first argument depends on object/helper context. Consequently this is not yet a
+standalone request template for `opa.sh`.
+
+The two open operations have independent operation/state objects and set their respective
+channel-state word on asynchronous completion. No application-side mutual-exclusion lock or
+required downlink-before-uplink ordering was found. **Medium-confidence inference:** concurrent
+channel lifetime is intended. **Not proven:** the modem accepts both opens concurrently; no
+successful method-19 open pair is present in the current traces.
+
+## 7. M600 modem/APF evidence and its limits
+
+Primary M600 files:
+
+- `/media/illantalex/WorkData/projects/p1/m600fw/CCPU_Signaling_SW_R9F011_prgCXC162037_R6A15_RED49.babe`
+- `/media/illantalex/WorkData/projects/p1/m600fw/BT_SW_R3A_RED49.babe`
+
+The P1i raw IIDs are also present in the M600 image (`IAudioChannel` at `0x5a0154`,
+`IAudioDevice` at `0x5a017c`, `IAudioDeviceManager` at `0x5a01b8`). A different GUID beside a
+`CStub_*` name is therefore not, on its own, evidence of an incompatible interface revision;
+it may be a class/type ID. Nevertheless, P1i proxy analysis is authoritative for P1i requests.
+
+The compact six-entry block beside `CStub_IAudioDevice_const.c` is **not** a usable OPA method
+vtable. Other interfaces have the same six-entry shape and addresses point into shared
+marshalling functions. Earlier tentative method mappings from that block and from the
+`CAudioDevice_imp.c` lifecycle table should not be used.
+
+### 7.1 Settings represented in firmware
+
+The M600 CCPU string inventory includes `HIFI_ALOOP`, `POWER_ON`, `TXPGA1/2`, `RXPGA1/2`,
+`MIC1_TXGAIN`, `AUXI1/2/3_TXGAIN`, `BEARP/N_GAIN`, `BEARP/N_INSEL`, `BEARP/N_RXSEL`, line/AUX
+routing, `PCMJITTER`, `PCM_LSBVALID`, `PCMO_TRISTATE`, `PCM_SWAP`, `PCM_LOOP`, and `PCMDELAY`.
+It also contains echo/noise-reduction and filter-data names and the source identifiers
+`apf.c`, `ac_apfmngr.c`, `ac_vincenne2.c`, `CAudioDevice_imp.c`, `CAudioChannel_imp.c`, and
+`r_auc_audioctl.c`.
+
+`bps` registration strings define `MPPCM0` and `MPPCM1` driver instances. This demonstrates a
+rich modem audio graph, not a public Linux VoIP abstraction.
+
+### 7.2 APF bodies really are embedded in `BT_SW_R3A_RED49.babe`
+
+The image contains a `DL_FS4.00` filesystem, filename records (including `handheld.apf`,
+`handset_call.apf`, `handset_play.apf`, `phf_*_call.apf`, Bluetooth profiles, and others), and
+actual APF bodies. Complete records observed have:
+
+```text
+41 50 46 00  01 03  0d be
+"APF\0"      version payload size
+Total record size = 8 + 0x0dbe = 0x0dc6 bytes
+```
+
+Examples of APF headers are at `0x828`, `0x10830`, `0x11630`, `0x12630`, `0x31040`, etc. The
+`DL_FS4.00` block-chain-to-filename mapping has not been decoded, so a body must not be assigned
+to `handset_call.apf` merely because it follows a filename table. The last signature at
+`0x80060` is truncated by the end of the image and was excluded from field cross-checks.
+
+### 7.3 Candidate APF field layout
+
+A public SE APF template lists 17 initial feature bytes, filter data, 48-byte DRC blocks, 32
+bytes of enhanced-echo data, 12 bytes of noise-reduction data, and 53 one-byte analogue/routing
+fields. Applied to every complete APF record in this image, it gives plausible bounded values
+(e.g. gains, `PCMDELAY=16`, receive selectors); one body has `HIFI_ALOOP=1`.
+
+The candidate routing-field base is APF-relative `0x0aed`:
+
+| Field | APF-relative offset |
+|---|---:|
+| `HIFI_ALOOP` | `0x0af2` |
+| `MIC1_TXGAIN` | `0x0afa` |
+| `PCMJITTER` | `0x0b03` |
+| `PCM_LSBVALID` | `0x0b04` |
+| `PCMO_TRISTATE` | `0x0b05` |
+| `PCM_SWAP` | `0x0b06` |
+| `PCM_LOOP` | `0x0b07` |
+| `PCMDELAY` | `0x0b08` |
+| `BEARP_RXSEL` | `0x0b0d` |
+| `BEARN_RXSEL` | `0x0b0e` |
+| `BEARP_INSEL` | `0x0b0f` |
+| `BEARN_INSEL` | `0x0b10` |
+| `BEARP_GAIN` | `0x0b1d` |
+| `BEARN_GAIN` | `0x0b1e` |
+| `POWER_ON` | `0x0b21` |
+
+The 53 fields end at `0x0b22`; remaining record data was not decoded. This layout is
+**well-supported by the external template and cross-record sanity checks**, but is not yet an
+independently disassembled CCPU parser specification or a P1i APF ABI. Gain and route values are
+M600 calibration examples and must not be copied into a P1i configuration. Numeric meanings of
+`BEARP_*` selectors and PCM flags remain unknown.
+
+No standalone extracted `.apf` files were found under the inspected P1 project roots.
+
+## 8. Linux OPA/CAIF transport and safety
+
+Existing working transport:
+
+- CAIF over UART3 (`0x40080000`, 115200 8N1), using the modem state left by Symbian.
+  A break on TX may put the modem to sleep; clearing it wakes the modem (CTS = GPI_05).
+- Frame = little-endian `u16` length, payload, PPP FCS-16. OPA is on CAIF channel 22 (`0x16`),
+  followed by segment flag and PSM PDU, split into at most 256-byte segments.
+- Invoke words: `8, session, request id, stub address, 0, method`, followed by packed arguments.
+- Reply: `9, status, request id, length, results`; status 0 = done, 4 = unknown session,
+  2 = not a stub. Notifications use `[12][object id][length][method][arguments]`.
+- Session/stub are captured from the current Symbian BServer into `D:\other\opa.txt` before
+  handover. A stale stub from another boot is unsafe.
+- Working examples: `IBatteryDevice`, `IVibratorDevice`, `ILedControlDevice`, and
+  `IUsbChargingControl`; see `rootfs/root/opa.sh`, `p1ibat.c`, and `p1imodem.c`.
+
+**Danger:** OPA invocation has no independent argument-length field. The modem consumes what
+the method expects; malformed requests have previously hung it. Do not send guessed mode bytes,
+borrow stale object-derived words, treat residue as arguments, or reuse stubs from another boot.
+No new audio OPA call was made during this investigation.
+
+Method 22 is now a fully understood wire layout and permits an exact descriptor implementation,
+but this does not establish safe ordering (`LoadApf` versus `POWER_ON` versus `HIFI_ALOOP`) or
+the trailing word's semantics. Method 19 still lacks its object context and lifecycle; method
+34 lacks mode semantics; method 35 lacks even an operation name.
+
+The M600 PSM type-8 handler at `0x20303bb6` was used for transport analysis. P1i's own modem
+packages remain encrypted (`CrYpTv12`).
+
+## 9. PNX4008/DSP transport: capability versus recipe
+
+See `NOTES-dsp.md`, `linux/sound/arm/pnx4008-dsp.c`, and
+`~/projects/se/private/102030fe/suzifev.h` for the underlying maps.
+
+### 9.1 Existing raw-capture baseline
+
+**Confirmed (trace/report), previously obtained:**
+
+- message 31 with input-gain block at shared `+0x83c`:
+  `0, 0x5f1, 0x3fff4000, 0x7fff`;
+- message 8 `(0, 2)`;
+- codec writes `0x400e8048..5c` = `3, 1, 0x80, 0x1c0000, 0x1000, 0`, and
+  `0x400e807c = 0x0b0f0600`;
+- message 83 `(0x2e00, 0x100)`;
+- FEV `0020 0800 6400 0000 0000 0000`;
+- samples at shared `+0x2e00`, 40-sample halves, 8 kHz mono, DSP->ARM semaphore 6
+  (about 200 notifications/s in the working inherited state);
+- `arecord -D hw:0,0 -f S16_LE -r 8000 -c 1` works after a `micstream.txt` handover with
+  Symbian's capture and modem loop still active.
+
+Without Symbian's loop the input is silent (reported RMS about 1). On an inherited FM-state DSP,
+capture delivered only about 36 halves/s; after Linux standby/resume it did not start.
+
+**Tested, not the cause (2026-12-13):** message 7 `0x0408` (slot 2 = line in) sent by hand
+before the capture start did not make the capture start on a resumed DSP, and the driver's PCM
+source setup (`pnx4008_dsp_set_source`) already sends it on every wake-up. The capture-start
+problem after standby remains open; it is independent of the modem `HIFI_ALOOP` dependency.
+
+### 9.2 FEV combinations that exist
+
+FEV definitions include:
+
+- H0 `0x0020`: `ARM_PCM1_uplink`;
+- H1 `0x0100`: `ARM_PCM1` playback;
+- H1 `0x0200`: `ARM_PCM2` playback;
+- H1 `0x1000`: `MP_PCM1_Downlink`;
+- H1 `0x2000`/`0x4000`: named `MP_PCM2_Slot0`/`Slot2` in `suzifev.h`;
+- H1 `0x8000`: `MP_PCM_uplink`.
+
+Rows 186-189 explicitly combine Vincenne-to-Marita uplink with `MPPCM1_Rx` voice playback. For
+example, the primary-path row is:
+
+```text
+0000 B000 0280 4F88 13CC 01E0
+```
+
+This supports a simultaneous PCM1 RX/Vincenne/PCM1 TX architecture. It does not prove that the
+source is the built-in microphone in a handset route, that primary speaker means earpiece, or
+that Linux supplies/consumes samples through shared SRAM.
+
+The Central Repository separately says `MP_PCM2_Slot1` for Vincenne. Do not equate its slot
+number with the FEV bit label or with message-7 arguments without a trace.
+
+No table row was found for the complete handset-VoIP combination of host playback, Vincenne
+microphone input, and ARM uplink capture. **Do not OR standalone rows together.** Honour the
+complete six-word vector and `fev_ignore_bits`, `fev_dsp_modifiable_bits`, and
+`fev_host_exclusive_bits`; other fields change as well.
+
+### 9.3 ARM streaming and DSP-internal bridges
+
+Known ARM streaming is through directly mapped shared SRAM and APBP semaphores. Ordinary ARM
+playback uses shared `+0x1000` and semaphore 2; raw analogue capture uses `+0x2e00` and
+semaphore 6, so those two buffers do not themselves collide.
+
+The inspected PNX4008-specific code provides no documented ARM-visible PCM1/PCM2 FIFO, direct
+PCM DMA binding, or Linux driver for direct PCM streaming. APBP registers are at `0x400c0000`,
+generic audio/clock control at `0x400e8000`; no separate PCM register specification was found.
+**Unknown:** whether silicon permits direct ARM PCM streaming. **Confirmed:** only the
+DSP-mediated route is implemented and understood in current Linux.
+
+Some FEV rows describe a hostless `MP_PCM2 -> uplink -> MP_PCM1 TX` path. FM operation is an
+implemented analogue example of configuring a DSP path and then requiring no ARM sample feed.
+Such a DSP-internal bridge must not be confused with VoIP, where Linux needs to inject and
+consume samples. The voice ARM buffer/semaphore ABI, if any, remains unknown.
+
+## 10. Current ALSA/tool limitations relevant to voice
+
+Source: `linux/sound/arm/pnx4008-dsp.c` in the inspected tree.
+
+1. **Explicit exclusion:** playback rejects open while `capture_live` is set (about lines
+   498-510); capture rejects open during playback (about lines 1258-1269). This is a current
+   software constraint, not proof of half-duplex hardware.
+2. **Whole-state rewrites:** normal PCM source setup replaces FEV H1; raw capture replaces the
+   complete FEV with `0020 0800 6400 0000 0000 0000`. Route helpers also clear H0/H4/H5 and
+   transition H2/H3. These operations can destroy an adopted PCM/voice mode even when buffers
+   are distinct.
+3. **Slot uncertainty:** normal playback sends slot type/path messages and capture sends other
+   slot-path values. Their exact interaction with an active PCM1/PCM2 voice topology is unknown.
+4. **Semaphores:** the polling loop acknowledges every pending SEM bit, then handles only the
+   known playback/capture cases. An unknown voice semaphore could be discarded.
+5. **Standby/probe:** standby clears outputs/FEV/clocks; wake-up installs ordinary PCM setup.
+   Probe can clear area-0 playback halves, classify the inherited state, and run idle setup.
+   The present driver is therefore unsafe for passive adoption of an unknown active voice mode.
+6. **Capture close:** Linux-started capture sets `capture_live` after setup and the first
+   semaphore 6; probe can inherit it. Capture close clears `dsp->capture` and removes QoS but
+   does not clear `capture_live`, `cap_running`, semaphore 6, or capture FEV and sends no
+   capture-stop message. `cap_running` is cleared by trigger STOP/PAUSE/SUSPEND. There is no
+   runtime `capture_live` reset, and it continues to inhibit standby after close.
+7. **Tool ownership:** current `dsptool.c` has improved reply-status checking, stalled-playback
+   failure, bounds checks, read-only semaphore watching by default, and narrower semaphore/PMASK
+   preservation than the baseline described in the first `NOTES-dsp.md` draft. It still has no
+   locking/coordination with ALSA and its FEV command can write arbitrary vectors. Only one DSP
+   owner should be active, and status 0 must never be treated as audible proof.
+8. **Current driver changes:** resume-first work in `pnx4008-dsp.c` must not be described as a
+   validated voice or cold-start solution.
+
+## 11. Answered questions versus remaining gaps
+
+| Topic | Established | Still missing |
+|---|---|---|
+| Named setting API | Method 22 and exact packed layout/lengths | trailing-word meaning, ordering, gain ranges, dynamic replies |
+| Method 35 | Separate one-byte method; following names are residue | operation name and semantics |
+| Profile loading | Method 21 structure and path interpretation | last five captured bytes, object-derived first argument, full ordering |
+| MP-PCM setup | Method 34, `u32 0 + u8 mode` | valid modes and actual clock/rate/frame/slot meaning |
+| Channel open | Method 19 and direction-specific argument layout | first helper value, replies/notifications, concurrency on server, close sequence |
+| Analogue mic | Symbian-inherited HIFI_ALOOP route works | clean Linux initialization and capture start after cold/standby states |
+| Handset VoIP mic | Central Repository selects Vincenne PCM2 slot 1, uplink loopback, recording source 8 | runtime messages/FEV, buffer/semaphore ABI, actual active route |
+| Earpiece downlink | Handset play/VoIP use `DACSelect=5`; no analogue SoC route is visible | DAC enum, default source, physical PCM output and Vincenne `BEARP` selection |
+| Full-duplex streams | VoIP wrapper opens input and output together | proof of continuous valid samples at mic and earpiece on Linux |
+| APF | M600 bodies and coherent candidate layout; route fields identified | body-to-name mapping, parser confirmation, P1i contents and selector semantics |
+| PCM hardware | PCM1/Marita and PCM2/Vincenne wiring, shared clock/sync | master, rate, width, alignment, edges, slot timing, direct-ARM capability |
+
+## 12. Validation plan
+
+### 12.1 Evidence to collect before writing experimental voice state
+
+1. Extend or supplement `opawatch` so the full method-21 request (at least 91 argument bytes)
+   and complete method-19 replies/notifications are captured. Do not infer missing bytes from
+   buffer residue.
+2. Trace handset **play** through start, active output, route change, and stop. Capture APBP
+   messages/replies, all six FEV words, slot state, PMASK/SEM/PSEM, clock/audio registers, and
+   relevant shared memory. This isolates the earpiece downlink better than a GSM call.
+3. Trace handset **VoIP** with the input/output streams active simultaneously. Confirm the
+   selected accessory and record setup, steady duplex, each direction's mute/restart if
+   available, and teardown.
+4. Trace a farfield GSM call as the PCM1 positive control. Compare it with a handset GSM call;
+   do not require the latter to involve PNX if the configuration says it is modem-internal.
+5. Existing regprobe triggers are separate: `opawatch.txt` captures OPA for 90 s and wins over
+   `dsptrace.txt`; `dsptrace.txt` captures DSP state for 180 s. Use separate runs or enhance the
+   instrumentation if synchronized captures are needed.
+
+### 12.2 Independent analogue microphone A/B test
+
+Keep this experiment separate from PCM voice adoption:
+
+1. Start from a documented retained Symbian profile or first recover the complete profile-load
+   sequence; do not use a truncated method-21 request.
+2. Implement method 22 descriptor encoding exactly, with current-session stub validation and
+   reply logging. Do not invoke method 35 for `HIFI_ALOOP`.
+3. Establish `POWER_ON`/`HIFI_ALOOP` ordering from a fresh ordered trace where possible.
+4. With the modem route set, verify sample cadence and speech content of the DSP capture, not
+   merely a status-0 reply (message 7 `0x0408` was already ruled out, see 9.1).
+5. Restore through a controlled documented path. A semaphore or nonempty buffer alone is not
+   success.
+
+### 12.3 Adopt and validate the digital directions
+
+1. Keep the current ALSA driver unbound for initial passive adoption so probe cannot clear or
+   reclassify the state. Disable standby and all competing `aplay`/`arecord`/`dsptool` owners.
+2. Initially observe without acknowledging unknown SEM bits, changing PMASK, resetting modules,
+   loading firmware, or restoring stale descriptor ranges.
+3. **Downlink first:** adopt/restart the observed handset-play state with uplink silent. Verify a
+   known pattern at the ARM/DSP boundary and audible output at the earpiece. Then establish the
+   8 kHz call downlink separately.
+4. **Uplink second:** retain the known downlink baseline and enable the observed Vincenne PCM2 /
+   uplink-loopback state. Verify meaningful recorded speech and stream cadence.
+5. **Combined:** use only the observed combined VoIP transition. Prove downlink continues when
+   uplink starts/stops, uplink continues when downlink is muted/restarted, and both carry valid
+   content for a sustained interval.
+6. Progress from adopted active state -> observed stop/restart -> retained Symbian idle ->
+   Linux-restarted DSP -> standby/resume -> cold boot. Cold-start calibration and module loading
+   are separate requirements; `dspcold.sh` is not a validated voice baseline.
+7. Prefer controlled full DSP/phone restart after a failed experiment over blind restoration of
+   stale live state.
+
+### 12.4 End-to-end success matrix
+
+| Capability | Minimum acceptance evidence | What does not count |
+|---|---|---|
+| Analogue mic | sustained 8 kHz capture with intelligible new speech after Linux setup | semaphore 6, nonzero noise, status 0 |
+| Earpiece downlink | known playback content heard at `BEARP/N`, with the expected route | ordinary rear-speaker playback or request success alone |
+| VoIP uplink | Vincenne-sourced speech recorded through the observed loopback path | inherited `HIFI_ALOOP` samples mislabeled as PCM2 |
+| Full duplex | simultaneous valid playback and capture, each surviving the other's start/mute/stop transitions | two sequential one-direction tests or presence of two FEV bits |
+| Lifecycle | repeated open/close, no stale `capture_live`, no unknown SEM loss, no route corruption | one successful inherited session |
+| Resume/cold start | route and calibration restored, sustained duplex after the transition | successful ordinary PCM playback resume |
+
+## 13. File map
+
+| Path | Relevance |
+|---|---|
+| `~/projects/se/rom_dump/mic/opa_watch_mictest.txt`, `opa_watch_recorder.txt` | OPA traces, including named settings and reused-buffer caveats |
+| `~/projects/se/rom_dump/mic/dsptrace_*.log` | Existing raw-capture DSP traces |
+| `~/projects/se/rom_dump/mic/opaiids.py`, `opaiids.txt` | IID-to-interface mapping from `OpaClient.dll` |
+| `~/projects/se/rom_dump/mic/mic.wav`, `mic_linux.wav` | Reported Symbian/Linux analogue microphone recordings |
+| `~/projects/se/p1/z/Sys/Bin/OpaClient.dll` | Authoritative P1i OPA proxy signatures |
+| `~/projects/se/p1/z/Sys/Bin/M3SAudioDevMgr.dll` | Audio command implementations and profile paths |
+| `/media/illantalex/WorkData/projects/p1/z_unpacked/SemcVoIPAudioApi.dll` | Full-duplex application media-stream creation |
+| `~/projects/se/private/10202be9/1020867A.txt` | Acoustic combinations, including handset VoIP and farfield GSM routes |
+| `~/projects/se/private/10200B19/AATFiles/handset_call.aat`, `u_handset.aat` | 8 kHz primary/uplink configuration |
+| `~/projects/se/private/102030fe/suzifev.h` | Generated DSP FEV capabilities and row qualification |
+| `~/projects/se/p1/P1_schematics/BCT1E0.pdf` | Analogue endpoints and PCM1/PCM2 wiring |
+| `/media/illantalex/WorkData/projects/p1/m600fw/` | Supporting M600 CCPU/APF evidence |
+| `/media/illantalex/WorkData/projects/p1/linux_handover/` | regprobe, handover, mictest and trace tooling |
+| `p1i_kernel/rootfs/root/opa.sh`, `p1ibat.c`, `p1imodem.c` | Existing Linux OPA/CAIF tools |
+| `p1i_kernel/linux/sound/arm/pnx4008-dsp.c` | Current ALSA/DSP ownership and capture/playback restrictions |
+| `p1i_kernel/dsptool.c`, `NOTES-dsp.md` | DSP tooling and shared-memory/message background |
