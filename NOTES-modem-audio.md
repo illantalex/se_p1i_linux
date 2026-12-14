@@ -798,6 +798,51 @@ setup (method 34) or an open audio channel (`IAudioChannel` method 19). Next evi
 an ordered, complete trace of Symbian's raw recording (12.1 item 1), with the request
 header's session/stub so the object is known.
 
+## 12.6 Trace 2026-12-14 (`rom_dump/mic/opa_watch_mictest3.txt`) and the codec input
+
+regprobe's watch now logs 128 argument bytes and each request's session and stub. `mictest`
+again ran during the watch's first pass, so its requests are "base" (order unknown), but
+complete:
+
+- **Method 21** (object session `6a501dc0`): `a1 18a11328, u16 0, u32 0, count 36,
+  "/ifs/settings/acoustic/handheld.apf\0", u8 0, u32 0x2710`. The same request id
+  (`6a502568`) as in the first trace from another boot: a load at Symbian start-up, not one
+  done for the recording. `handheld.apf` is loaded when Linux takes over.
+- **Method 22** on object session `6a5071c0`, stub `28148ae8`: `POWER_ON = 0`, trailing 1 (the
+  state after the recording; the `HIFI_ALOOP` request used the same heap cell and request id).
+  In the previous boot's `opa.txt` the object with the matching session was the second one.
+- **Method 35** `u8 0` on a third object (session `6a502ca8`); method 36 on the settings object.
+
+The 12.5 test listened through the wrong codec input: Audio Source FM sets `0x400e807c` to
+`0x010f0100` (the FM tuner), while Symbian's capture uses `0x0b0f0600` (the modem's line). So
+12.5 says nothing about whether method 22 worked. Next: repeat it with the codec input at
+`0x0b0f0600` after selecting FM.
+
+## 12.7 Test 2026-12-14: the microphone loop set from Linux works
+
+Handover without FM or `micstream` (DSP restarted by Linux at probe). `opa.txt`'s second
+`IAudioDevice` object (`807ebedc`, session `6a5071c0`, stub `28148ae8`) is the one in the
+trace. Steps:
+
+1. Tuner off; Audio Source FM (line in -> DSP -> rear speaker), route Speaker, volume 40.
+2. Codec input `0x400e807c` from FM's `0x010f0100` to the modem line's `0x0b0f0600`.
+3. `opa-setting.sh POWER_ON 1`, then `opa-setting.sh HIFI_ALOOP 1` on that object: status 0.
+
+Result: **the voice from the built-in microphone is heard from the speaker.** Linux switched
+the modem's microphone loop itself, without Symbian or `micstream.txt`. So 12.5 failed only
+because of the codec input, and two method-22 requests on the right object are all it takes.
+
+The sound is distorted ("robotic"). Not the cause: acoustic feedback (same at volume 12),
+codec register `0x54` (`0x1c0a0a` in the FM path, `0x1c0000` in Symbian's capture: no change),
+line-in acquisition at 8 kHz (message 80 `(0, 1)`: no change). Open: the FM monitor path
+(message 80 line in, stereo, 48 kHz) versus the modem's differential line on `LINE_P_L` /
+`LINE_N_R`, or the modem's gains (`TXPGA1`/`RXPGA1`, not set here). A recording (DSP raw
+capture, message 83, which gave clean speech after `micstream`) would show which; it does not
+start on a DSP Linux restarted or resumed yet (9.1).
+
+Restored afterwards: `HIFI_ALOOP 0`, `POWER_ON 0` (status 0), Audio Source PCM, codec input
+`0x010f0100`.
+
 ## 13. File map
 
 | Path | Relevance |
