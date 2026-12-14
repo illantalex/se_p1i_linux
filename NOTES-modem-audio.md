@@ -873,6 +873,39 @@ the loop off, `POWER_ON 1` + `HIFI_ALOOP 1` (status 0), 8 s while speaking.
 So the robotic voice of 12.7 can only be recorded from outside for now (another device at the
 speaker), on a handover where Linux restarts the DSP and no capture is started first.
 
+## 12.9 Tests 2026-12-14: what the loop needs, and why it sounds robotic
+
+**It needs Symbian's recording set-up from earlier in the same modem session.** Two more
+handovers without FM (DSP restarted by Linux), the same monitor path and requests:
+
+- Without anything before the handover: no microphone, on any of the four objects (all
+  `POWER_ON 1` + `HIFI_ALOOP 1`, status 0). `POWER_ON 0` on the second object again
+  triggered the modem notification `[12][object 4][12][method 8]`.
+- With `mictest.exe` run in Symbian before the handover: the voice is back (robotic), on the
+  second object (session `6a5071c8` that boot; the first success, 12.7, also followed a
+  `mictest` run, during the regprobe trace).
+
+So Symbian's raw recording leaves set-up in the modem that `POWER_ON`/`HIFI_ALOOP` rely on;
+at its end Symbian only switches `POWER_ON` off. Candidates: method 34 (`SetupMpPcm`), method
+35, `TXPGA1`/`RXPGA1`, `IAudioChannel` method 19 opens, a profile load. These are the
+requests Linux still has to learn, and what to look for in the modem firmware.
+
+**The robotic sound is an 8 kHz signal without reconstruction filtering.** A recording of the
+speaker made with another device (`rom_dump/mic/rec/`, 5.8 s silent, 17.7 s talking; decoded
+`rec1.wav`, `rec2.wav`):
+
+- The voice's pitch varies naturally (84-123 Hz): not a fixed chop.
+- The 0-4 kHz spectrum is mirrored around 8 kHz and 16 kHz (shape correlation 0.74 with
+  `8 kHz + f`, 0.68 with `16 kHz - f`, control 0.27), with a notch at 3.9-4.1 kHz and
+  substantial energy at 4-8 kHz: images of 8 kHz sampling.
+- The FM radio sounds clean through the same DSP path, so the 8 kHz stage is most likely the
+  modem's loop itself (the analog chip's voice-band converter). The faint distorted sound
+  with no voice is that converter's noise.
+- For 8 kHz recording and calls this does not matter: the DSP's 8 kHz capture removes the
+  images (the `micstream` recordings through this loop sounded clean).
+
+The silent recording's 10 ms envelope period is room-level (rms 0.0002), probably mains hum.
+
 ## 13. File map
 
 | Path | Relevance |
@@ -880,6 +913,7 @@ speaker), on a handover where Linux restarts the DSP and no capture is started f
 | `~/projects/se/rom_dump/mic/opa_watch_mictest.txt`, `opa_watch_recorder.txt` | OPA traces, including named settings and reused-buffer caveats |
 | `~/projects/se/rom_dump/mic/dsptrace_*.log` | Existing raw-capture DSP traces |
 | `~/projects/se/rom_dump/mic/opaiids.py`, `opaiids.txt` | IID-to-interface mapping from `OpaClient.dll` |
+| `~/projects/se/rom_dump/mic/rec/` | External recordings of the loop monitor (12.9) |
 | `~/projects/se/rom_dump/mic/mic.wav`, `mic_linux.wav` | Reported Symbian/Linux analogue microphone recordings |
 | `~/projects/se/p1/z/Sys/Bin/OpaClient.dll` | Authoritative P1i OPA proxy signatures |
 | `~/projects/se/p1/z/Sys/Bin/M3SAudioDevMgr.dll` | Audio command implementations and profile paths |
