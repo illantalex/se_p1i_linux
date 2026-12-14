@@ -906,6 +906,28 @@ speaker made with another device (`rom_dump/mic/rec/`, 5.8 s silent, 17.7 s talk
 
 The silent recording's 10 ms envelope period is room-level (rms 0.0002), probably mains hum.
 
+## 12.10 Trace 2026-12-14 22:05: the recording's requests in order
+
+regprobe with a 180 s watch (linux_handover `ab77c4e`), `mictest.exe` started about 75 s in:
+its requests are timed (`rom_dump/mic/opa_watch_mictest4.txt`). Settings object: session
+`6a5071c0`, stub `281ae6f8` (the second `IAudioDevice` in `opa.txt`). All requests reuse one
+heap cell (request id `6a5076f0`) and a watch round takes 119 ms, so requests sent in quick
+succession overwrite each other (`POWER_ON = 1` was lost that way).
+
+| ms | Request |
+|---:|---|
+| 17615 | method 21 on the settings object: `a1 0x281398e8, u16 0, u32 0, count 43, "/ifs/settings/acoustic/farfield_hq_rec.apf\0", u8 0, u32 0` |
+| 17615 | method 22 `TXPGA1 = 4` |
+| 17872 | method 22 `HIFI_ALOOP = 1`; method 35 `u8 0` on the third object (session `6a502ca8`) |
+| 28094 | method 22 `HIFI_ALOOP = 0`, then `POWER_ON = 0` |
+
+So the recording loads its own acoustic profile, `farfield_hq_rec.apf`, and leaves it loaded:
+the set-up that 12.9's `POWER_ON`/`HIFI_ALOOP` relied on. The start-up load
+(`handheld.apf`, object 1, `a1 0x2813a118`, `u32 0x2710`) had the same request id and `a1` in
+two boots: these `a1` values are modem-side objects created early at boot, at fixed
+addresses (inference; `0x281398e8` lies below `0x2813a118`, so it probably exists without a
+recording too).
+
 ## 13. File map
 
 | Path | Relevance |
