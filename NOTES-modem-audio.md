@@ -979,6 +979,30 @@ the input. Next test to tell them apart: a `micstream` handover (Symbian's captu
 `POWER_ON 0`): if the pace drops to about 35 per second, it comes from the modem side; if it
 stays at 200 with silence, the missing piece is inside the DSP.
 
+## 12.13 Test 2026-12-15: the capture's pace comes from the modem
+
+`micstream.txt` handover (Symbian's capture running, `PMASK bfbc`), then from Linux on the
+settings object, 3 s of `miccap` per step (scratchpad `loopoff.sh`):
+
+| Step | Halves per second |
+|---|---|
+| as Symbian left it | 201, 200, 200 |
+| `HIFI_ALOOP 0` | 199, 200, 200 |
+| `POWER_ON 0` too | 196, 177, 59 |
+| `POWER_ON 1`, `TXPGA1 4`, `HIFI_ALOOP 1` again | 199, 200, 66 |
+
+So semaphore 6's 200 per second depends on the analog chip's `POWER_ON` (the modem side
+clocks the capture input). `POWER_ON` alone is not enough: on Linux's own DSP (12.12) it ran
+at 35 per second with `POWER_ON 1`; Symbian's input stream sets up something more, most
+likely the uplink audio channel (`IAudioChannel` method 19).
+
+Unlike on 2026-12-13, every sample was 0 here, in all four steps: the DSP writes zeros into
+`+0x2e00` at full pace (nothing in the shared buffer changed within a second), with the codec
+input, FEV and mixer as in Symbian's capture. A `mictest` run in Symbian right after
+(`rom_dump/mic/mic5.raw`) has speech, so the modem was not changed by the experiments. Open;
+one difference: the 2026-12-13 reads came right after the handover, this one about 90 s
+later (does the modem end Symbian's recording session once Symbian stops talking to it?).
+
 ## 13. File map
 
 | Path | Relevance |
