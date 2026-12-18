@@ -1025,6 +1025,23 @@ driver had restarted at probe (Symbian had left them in standby); the restart lo
 Symbian's boot-time DSP set-up. Next test: a normal handover (DSP adopted, only resumed after
 standby by patch 0092), modem set up from Linux, then `arecord`.
 
+## 12.15 Test 2026-12-18: the capture on Symbian's adopted DSP
+
+Normal handover (`nostream`/`micstream` renamed `.off`): the driver adopted Symbian's audio
+stream, so the DSP was never reset; after its standby the capture open woke it with the
+resume (patch 0092, no warning). Modem set up from Linux on the settings object
+(`farfield_hq_rec.apf`, `POWER_ON 1`, `TXPGA1 4`, `RXPGA1 3`, `HIFI_ALOOP 1`, all status 0).
+
+- `arecord`: "the DSP does not capture" (no semaphore 6 within 100 ms), three times: right
+  after the wake-up, again with the DSP awake, and after Audio Source FM -> PCM (line in
+  started).
+
+So the restart is not what stops the capture: on this never-reset DSP it does not start at
+all, while on the restarted DSP of 12.12 it ran at 35 per second. What 12.12 and the
+2026-12-14 boot (capture started once, zeros) had in common is still open. Open questions
+for the DSP: what Symbian's capture needs that a fresh capture start by Linux lacks; whether
+a repeated message 83 (capture already started once) fails differently.
+
 ## 13. File map
 
 | Path | Relevance |
