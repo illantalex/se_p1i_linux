@@ -1003,6 +1003,28 @@ input, FEV and mixer as in Symbian's capture. A `mictest` run in Symbian right a
 one difference: the 2026-12-13 reads came right after the handover, this one about 90 s
 later (does the modem end Symbian's recording session once Symbian stops talking to it?).
 
+## 12.14 Trace 2026-12-18: no audio channel; the recording's modem requests are complete
+
+regprobe's watch now also logs requests to objects made during it, and lists such objects at
+its end (linux_handover `daff43d`). `mictest` under the 180 s watch
+(`rom_dump/mic/opa_watch_mictest5.txt`): no unknown requests and no new objects (174 proxies
+before and after); BServer has no `IAudioChannel` object at all (`IAudioDeviceManager` x4,
+`IAudioPlayer` x1). So the recording opens no audio channel; its modem requests, all on the
+settings object, are:
+
+- start: method 21 `farfield_hq_rec.apf` (`a1 0x28139a38` this boot, `0x281398e8` in 12.10:
+  not fixed, and 12.11 worked with the other value, so the modem does not depend on it),
+  `RXPGA1 = 3` (12.10 had `TXPGA1 = 4` at this point; both are probably set), `POWER_ON = 1`
+  (overwritten in the trace), `HIFI_ALOOP = 1`; method 35 `u8 0` on the third object;
+- end: `HIFI_ALOOP = 0`, `POWER_ON = 0`.
+
+Requests with request id 0 (methods 109, 32, 36, 30, 5) are other structures in reused
+memory. With the modem side replicated (12.11/12.12, `RXPGA1` aside), the remaining
+difference for the capture's pace is on the DSP side: Linux's capture failed on DSPs the
+driver had restarted at probe (Symbian had left them in standby); the restart loses
+Symbian's boot-time DSP set-up. Next test: a normal handover (DSP adopted, only resumed after
+standby by patch 0092), modem set up from Linux, then `arecord`.
+
 ## 13. File map
 
 | Path | Relevance |
