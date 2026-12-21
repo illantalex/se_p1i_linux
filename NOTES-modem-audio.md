@@ -1083,6 +1083,26 @@ Handover with `nostream.txt` (DSP restarted at probe), scratchpad `msg1test.sh`:
   `a1` from another boot**; the profile load needs this boot's value (from a trace in the
   same modem session, or found in the modem's data).
 
+## 12.18 Comparison 2026-12-21: our capture start leaves the DSP's stream status on playback
+
+Snapshots (scratchpad `snap.sh`: host port, audio block, the shared buffer twice 1 s apart,
+`miccap`) of Linux's capture start on a DSP the driver restarted (no modem requests) and of
+Symbian's running capture after a `micstream` handover (89 s after boot):
+
+- Symbian's capture: 200 halves/s but rms 0 again; nothing in the whole shared buffer changes
+  within a second, in either state (the DSP writes zeros at `+0x2e00`).
+- Audio block: only `0x3c` (speaker route mute) and `0x54` (low bytes) differ, as in 12.12.
+- **The DSP's status block at `+0x440`** (halfwords): ours `0001 0000 0000 0064 0000 0001 ...`
+  followed by values of the PCM playback stream the driver sets up at boot (`005c 0060 1cc0
+  0e60 0e60`); Symbian's `0100 0000 0000 008a 0000 ...` with those zero and a second block at
+  `+0x480`: `0001 0000 0000 008a 0000 2b20 0000 008a 0000 2b20`. Symbian's trace shows `+0x440`
+  going from `0001` to `0100` when its capture starts; ours stays `0001`.
+
+Hypothesis: halfword 0 marks the active stream (bit 0 playback in area 0, bit 8 the capture in
+area 4), and the DSP does not activate the capture while our PCM playback stream is active.
+Test (scratchpad `cap2.sh`): stop the PCM stream (message 70 `(0, 1)`, empty FEV) before the
+capture start.
+
 ## 13. File map
 
 | Path | Relevance |
