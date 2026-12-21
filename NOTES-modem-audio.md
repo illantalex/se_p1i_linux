@@ -1066,6 +1066,23 @@ semaphores cannot be seen from outside (with PMASK bfbc Symbian's interrupt clea
 microseconds). Next test: Linux's capture start, then message 1 (0, 0), on a DSP where the
 capture starts (12.12: restarted at probe), with the modem set up from Linux.
 
+## 12.17 Test 2026-12-21: message 1 is a query; a replayed profile load hung the modem
+
+Handover with `nostream.txt` (DSP restarted at probe), scratchpad `msg1test.sh`:
+
+- DSP message 1 `(0, 0)` replies `REP0 0001 REP1 9015 REP2 0838`: it returns data (a version
+  or status), so it is a query Symbian makes during a recording, not a capture start. Our
+  capture start gave no semaphore 6 at all, before or after it.
+- **The modem hung.** Method 21 with `a1 0x28139a38` (from another boot's trace,
+  `farfield_hq_rec.apf`) was answered, `POWER_ON 1` after an unusual 1.4 s, and from then on
+  nothing: no reply to `TXPGA1`, `RXPGA1`, `HIFI_ALOOP`, to the battery record
+  (`IBatteryDevice` 7) or to CAIF control's enumerate (`00 03 01`). Neither `0x28139a38` nor
+  `0x281398e8` is a stub in this boot's `opa.txt`, but both lie among the modem's stub
+  objects: `a1` is most likely a modem-side object made at run time, at an address that
+  differs between boots. 12.11 working with another boot's value was luck. **Do not replay
+  `a1` from another boot**; the profile load needs this boot's value (from a trace in the
+  same modem session, or found in the modem's data).
+
 ## 13. File map
 
 | Path | Relevance |

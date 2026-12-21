@@ -2,7 +2,9 @@
 # opa-profile.sh A1 PATH [U8 U32] -- EXPERIMENT: load one of the modem's acoustic profiles
 # (IAudioDevice method 21, as Symbian's M3SAudioDevMgr does; NOTES-modem-audio.md 6.1,
 # 12.10), through opa.sh. Packed without padding:
-#   u32 A1 (a modem-side object, from a trace: 0x281398e8 for the recording's load),
+#   u32 A1 (a modem-side object made at run time: its address differs between boots, and
+#   a value from another boot's trace hung the modem once (NOTES-modem-audio.md 12.17);
+#   take it from a trace in the same modem session),
 #   u16 0, u32 0, u32 path length in characters with the NUL, UTF-16 path with the NUL,
 #   u8 U8, u32 U32 (default 0 0, as the recording's load; the start-up load has 0 10000)
 # Symbian's raw recording: opa-profile.sh 0x281398e8 /ifs/settings/acoustic/farfield_hq_rec.apf
