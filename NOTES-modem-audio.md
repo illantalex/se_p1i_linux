@@ -1042,6 +1042,30 @@ all, while on the restarted DSP of 12.12 it ran at 35 per second. What 12.12 and
 for the DSP: what Symbian's capture needs that a fresh capture start by Linux lacks; whether
 a repeated message 83 (capture already started once) fails differently.
 
+## 12.16 DSP trace 2026-12-21: Symbian's recording sends one more message, 1 (0, 0)
+
+regprobe's DSP trace now polls the host port in regprobe.ldd (1 ms bursts, every change with
+its time) and walks `dspextension`'s message queue (linux_handover `8064073`; the semaphore
+values fixed in `819953c`). `mictest` under it (`rom_dump/mic/dsptrace_host_mictest6.txt`):
+
+| ms | message |
+|---:|---|
+| 6741 | 3 (2), resume |
+| 7225 | 31 (7, 0x83c); PMASK bfbc |
+| 7236 | 8 (0, 2) |
+| 7238 | 83 (0x2e00, 0x100) |
+| 7240 | 6 (FEV) |
+| 9742 | **1 (0, 0)** |
+| 17276-17473 | 70 (0, 1), 6, 3 (1) |
+
+No message was seen waiting in the queue (each one sent at once and answered within 1 ms),
+and none between these. So Symbian's raw recording is exactly our capture start plus message
+1 (0, 0), about 2.5 s after the FEV (also in both older traces: 11723 ms and 8933 ms). Linux
+never sends message 1 (initialization/reset-related in the firmware's registry). The capture
+semaphores cannot be seen from outside (with PMASK bfbc Symbian's interrupt clears them within
+microseconds). Next test: Linux's capture start, then message 1 (0, 0), on a DSP where the
+capture starts (12.12: restarted at probe), with the modem set up from Linux.
+
 ## 13. File map
 
 | Path | Relevance |
