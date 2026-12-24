@@ -1103,6 +1103,23 @@ area 4), and the DSP does not activate the capture while our PCM playback stream
 Test (scratchpad `cap2.sh`): stop the PCM stream (message 70 `(0, 1)`, empty FEV) before the
 capture start.
 
+## 12.19 Test 2026-12-24: neither the PCM stream nor pending semaphores block the capture
+
+Handover with `nostream.txt` (DSP restarted at probe), scratchpad `cap2.sh`/`cap3.sh`; status
+word `+0x440` halfword 0 and `+0x446` read after each step:
+
+- after the driver's wake-up: `0001`, `0009`; SEM `0006` (semaphores 1, 2 pending);
+- our capture start: unchanged, no semaphore 6;
+- PCM stream stopped (message 70 `(0, 1)`, empty FEV), capture start again: unchanged;
+- pending semaphores acknowledged (PCLEAR, SEM `0000`), capture start: unchanged.
+
+So `+0x440`'s `0001` is not cleared by stopping the outputs, and neither the PCM stream nor the
+pending semaphores keep the DSP from taking the capture. Left as a difference: every DSP on
+which our capture failed had first received the driver's set-up (boot-time PCM stream:
+message 52, slot types and paths, rates; route messages 16, 17, 70, gains), Symbian's had not.
+A test needs the capture start on an adopted DSP before the driver's first standby, i.e. a
+kernel that holds off the standby or that set-up (boot-time module parameter).
+
 ## 13. File map
 
 | Path | Relevance |
