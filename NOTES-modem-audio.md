@@ -1214,11 +1214,34 @@ Symbian has recorded or played the radio.
 
 Driver (kernel #196): start = outputs stopped, codec input, 7, 80, 31, 8, 83, FEV; message 18
 in the restart; closing the capture stops it and puts the PCM stream and route back, so
-playback works again and the DSP can go into standby. Playback and capture exclude each other
-(`EBUSY`). Tested through kexec: a capture taken over from Symbian, restarted by Linux, after
+playback works again and the DSP can go into standby. Playback and capture excluded each other
+(`EBUSY`) until 12.23. Tested through kexec: a capture taken over from Symbian, restarted by Linux, after
 playback, after standby, after Audio Source FM and back, and on a restarted DSP; speech recorded
 with `arecord` on #196 is clear by ear. Still needed
 from outside: the modem's loop (12.11), i.e. the profile from a recording in Symbian.
+
+## 12.23 Test 2026-12-24: playback and capture at the same time
+
+Symbian's `suzifev.h` has rows for it ("ARM_PCM1 playback ... + ARM_PCM1_Uplink recording").
+The capture is added to the PCM stream and route instead of replacing them: 7 `(0x0408, 0)`,
+80 `(0, 1)`, 31 with the volume's block (fourth word `7fff`), 8 `(0x0001, 2)` (slot 1 on the
+music path, slot 2 on the recording path), 83, FEV `0020 0900`, the route's halfwords with
+`0x6400` added to the first (speaker `64ce 8034`, headphones `6480 48b4`). End: the FEV without
+`0x0020`, `0x0800` and `0x6400`, then 8 `(0x0201, 0)`.
+
+- **Message 7 is needed before every start:** when the FEV drops line in, the DSP forgets slot
+  2's type. Without it every second capture failed, and one started during playback stopped the
+  playback too, until the next standby (`duptest7.sh` compares six ways to stop).
+- Driver (kernel #199), tones from the speaker measured in the recording (`duptest5.sh`,
+  `tones.py`): playback started during a capture, captures started and stopped during a
+  playback, both after a standby, on a DSP Linux restarted. The tone keeps a steady level, and
+  playback its speed.
+- Route changes during both: on Headphones the tone is gone from the recording (rms 60), back
+  on Speaker it returns (rms 1500 at volume 4). So the microphone hears it through the air: a
+  loudspeaker call needs echo cancellation.
+- 20 ms periods and 100 ms buffers in both directions: no dropouts in 8 s, about 10 % CPU. Some
+  over- and underruns of 150 ms in the first two minutes after the boot.
+- Not together with the FM radio, which needs line in.
 
 ## 13. File map
 
