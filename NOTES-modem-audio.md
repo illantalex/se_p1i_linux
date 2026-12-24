@@ -1131,10 +1131,12 @@ capture open sends only 3 (2), 31, 8, 83, 6. `mictest` run in the same Symbian s
 loaded), then from Linux `POWER_ON 1`, `TXPGA1 4`, `RXPGA1 3`, `HIFI_ALOOP 1`, all answered.
 
 - No semaphore 6. So neither the restart nor any set-up of our driver is the cause.
-- `+0x446` is the DSP's count of captured halves: 2011 (`07db`) left by `mictest` (10 s at 200
-  per second); in Symbian's traces it restarts at 1 about 5 ms after the FEV. Here it stays at
-  2011 after every start. `+0x440 = 0100` was already there in standby: a leftover, not a sign
-  of a running capture (12.18's hypothesis is wrong).
+- **Correction (12.21): `+0x446` is no test for a running capture; it stood still while real
+  sound came in.** What was read here: `+0x446` is the DSP's count of captured halves: 2011
+  (`07db`) left by `mictest` (10 s at 200 per second); in Symbian's traces it restarts at 1
+  about 5 ms after the FEV. Here it stays at 2011 after every start. `+0x440 = 0100` was
+  already there in standby: a leftover, not a sign of a running capture (12.18's hypothesis is
+  wrong).
 - 12.18's `micstream` snapshot had the count standing at 138 (about 0.7 s): that capture had
   stopped although semaphore 6 kept its pace, hence the zeros of 12.13 and 12.18.
 - The converter runs: the audio block's buffer positions `0x28`/`0x40` keep moving. The audio
@@ -1148,6 +1150,49 @@ Open: what else differs at the start. The one capture known to work in Linux is 
 `micstream` handover of 2026-12-13 (rms 431 at 200 halves/s); the same handover was silent on
 2026-12-15 and 2026-12-21 with a newer kernel (#192) and handover app. Repeating it with that
 kernel (`p1i_linux_184.bin`) would show whether something changed since.
+
+## 12.21 Test 2026-12-24: the microphone works; our volume message muted it
+
+`micstream` + `nostream` handover with kernel #184 (Symbian's capture left running): zeros at
+200 halves/s, as with #192. The last host message was 31 `(7, 0x81c)`, sent by our driver: the
+boot scripts restore the mixer (`alsactl`), and every "Playback Volume" change sends that block.
+
+- **Its fourth word (`+0x828`) is the input's gain**, as `+0x848` in the capture's own block
+  (`0x83c`), and it was 0. Message 31 `(7, 0x83c)` (fourth word `7fff`) brought the sound back at
+  once. Repeated: `0x81c` exact zeros, `0x83c` sound; one step of "Playback Volume" mutes again.
+- With `+0x828 = 0x7fff` volume changes leave the microphone alone: 10 s of speech, rms up to
+  1264, peak 9530, no clipping (`rom_dump/mic/mic_184_speech.wav`).
+- So the zeros of 12.13 and 12.18 need no other explanation, neither the kernel version nor the
+  handover app. (That the 2026-12-13 recording came before any volume change is likely, not
+  verified.) Fixed in `pnx4008_dsp_set_gain`: the word is `7fff` while a capture is live.
+  Checked with kernel #194 (patch 0093) after a new `micstream` handover: `arecord` records
+  speech after the boot scripts' mixer restore, and again after two volume changes.
+- `+0x446` stood at 336 throughout, so it does not show whether a capture runs. Semaphore 6
+  together with samples that are not 0 does.
+
+Then the capture was stopped and started from Linux on the same DSP, which had not slept:
+
+- The capture's FEV sent again: still captures. An empty FEV stops semaphore 6. The FEV again,
+  83 + FEV, or 31, 8, 83, FEV: no semaphore 6. **So standby is not what breaks our start.**
+- Not the cause: the modem's `POWER_ON`/`HIFI_ALOOP` switched off and on, before or after the
+  start; PSEM bit 6 (clock request held) before, during or after it; pending semaphores; other
+  slot paths first (message 8 `(0, 0)`, `(0, 1)`, `(0, 3)`); the module images in SDRAM (equal
+  to the firmware files, byte for byte).
+- **The DSP itself writes the converter registers `0x400e8048`-`0x58`**: neither
+  `dspcontrolldd` nor `dspextension`, the only Symbian drivers with the block's address, writes
+  below `0x60`. In Symbian's traces they change to `3, 1, 0x80, 0x1c0000, 0x1000` in the sample
+  that shows message 8 `(0, 2)`. Here the DSP answers message 8 with status 0 and leaves
+  `0x48`-`0x50` at 0 and `0x58` at `0xf11`; only `0x54` followed the FEV. Our driver and test
+  tools wrote these registers by hand, which hid the failure ("the audio registers all equal
+  Symbian's", 12.20). Test for a start: `0x48` becomes 3 without the ARM writing it.
+- A standby and resume in between (clocks first, `wake2.c`) changes nothing. After the resume
+  with 3 (2) first the DSP no longer followed the FEV with `0x54` either, so the last tests
+  (message 7 `(0x0408, 0)`, message 80 `(0, 1)` and `(8, 1)` before the start) are inconclusive.
+
+Open: why the DSP answers but does not apply the message. In Linux's FM path it does set these
+registers (`rom_dump/fm_linux/audio.txt`), and the driver does not write them there. Next: on a
+fresh handover, watch `0x48`-`0x58` while Audio Source goes to FM, then switch to the capture
+from there.
 
 ## 13. File map
 

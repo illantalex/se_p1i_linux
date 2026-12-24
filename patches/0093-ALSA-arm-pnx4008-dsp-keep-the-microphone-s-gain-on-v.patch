@@ -1,0 +1,44 @@
+From 6bbf4d2cffed204038fc1519b329102ad89af829 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Thu, 24 Dec 2026 14:35:07 +0100
+Subject: [PATCH] ALSA: arm: pnx4008-dsp: keep the microphone's gain on volume
+ changes
+
+Message 31's block at 0x81c carries the output gains and, in its fourth
+word, the input's gain, as the capture's own block at 0x83c does. The
+driver left that word at 0, so any Playback Volume change (alsactl's
+restore at boot makes one) silenced a running capture: semaphore 6 kept
+its pace and every sample was 0.
+
+Set the word to full gain while a capture is live. arecord after a
+micstream handover now records speech after the mixer restore and
+after further volume changes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sound/arm/pnx4008-dsp.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/sound/arm/pnx4008-dsp.c b/sound/arm/pnx4008-dsp.c
+index 39eefda77..bb4c14793 100644
+--- a/sound/arm/pnx4008-dsp.c
++++ b/sound/arm/pnx4008-dsp.c
+@@ -854,12 +854,14 @@ static void pnx4008_dsp_shared32(struct pnx4008_dsp *dsp, unsigned int off, u32
+ 
+ /*
+  * The route's output gain (Q15: 0x81c headphones, 0x820 speaker; Symbian uses 0x312c and
+- * 0x27dc) from the volume, applied with message 31.
++ * 0x27dc) from the volume, applied with message 31. The block's fourth word is the input's
++ * gain, as in the capture's own block (0x848): 0 there silences a running capture.
+  */
+ static int pnx4008_dsp_set_gain(struct pnx4008_dsp *dsp)
+ {
+ 	bool hp = dsp->route == ROUTE_HEADPHONES;
+ 
++	pnx4008_dsp_shared32(dsp, GAIN_SHARED + 12, dsp->capture_live ? 0x7fff : 0);
+ 	pnx4008_dsp_shared32(dsp, hp ? 0x81c : 0x820, 0x7fff * dsp->volume / VOLUME_MAX);
+ 	return pnx4008_dsp_msg(dsp, MSG_GAIN, 7, GAIN_SHARED);
+ }
+-- 
+2.53.0
+
