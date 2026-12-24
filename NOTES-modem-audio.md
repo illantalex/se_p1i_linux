@@ -1103,7 +1103,11 @@ area 4), and the DSP does not activate the capture while our PCM playback stream
 Test (scratchpad `cap2.sh`): stop the PCM stream (message 70 `(0, 1)`, empty FEV) before the
 capture start.
 
-## 12.19 Test 2026-12-24: neither the PCM stream nor pending semaphores block the capture
+## 12.19 Test 2026-12-24: PCM stream stopped, semaphores acknowledged (inconclusive)
+
+**Correction:** the modem's `POWER_ON` was off in this test (and in 12.18's snapshot of our
+capture start), and the capture's pace depends on it (12.13). So it does not show that neither
+blocks the capture; 12.20 rules both out with the modem on.
 
 Handover with `nostream.txt` (DSP restarted at probe), scratchpad `cap2.sh`/`cap3.sh`; status
 word `+0x440` halfword 0 and `+0x446` read after each step:
@@ -1113,12 +1117,37 @@ word `+0x440` halfword 0 and `+0x446` read after each step:
 - PCM stream stopped (message 70 `(0, 1)`, empty FEV), capture start again: unchanged;
 - pending semaphores acknowledged (PCLEAR, SEM `0000`), capture start: unchanged.
 
-So `+0x440`'s `0001` is not cleared by stopping the outputs, and neither the PCM stream nor the
-pending semaphores keep the DSP from taking the capture. Left as a difference: every DSP on
+So `+0x440`'s `0001` is not cleared by stopping the outputs. Left as a difference: every DSP on
 which our capture failed had first received the driver's set-up (boot-time PCM stream:
 message 52, slot types and paths, rates; route messages 16, 17, 70, gains), Symbian's had not.
 A test needs the capture start on an adopted DSP before the driver's first standby, i.e. a
 kernel that holds off the standby or that set-up (boot-time module parameter).
+
+## 12.20 Test 2026-12-24: Symbian's exact sequence on its untouched DSP does not capture
+
+Test kernel #193 (`hands_off`, `rom_dump/mic/hands_off.patch`, not committed): a DSP Symbian
+left in standby is not restarted and gets no set-up (no PCM stream, route, gain); the first
+capture open sends only 3 (2), 31, 8, 83, 6. `mictest` run in the same Symbian session (profile
+loaded), then from Linux `POWER_ON 1`, `TXPGA1 4`, `RXPGA1 3`, `HIFI_ALOOP 1`, all answered.
+
+- No semaphore 6. So neither the restart nor any set-up of our driver is the cause.
+- `+0x446` is the DSP's count of captured halves: 2011 (`07db`) left by `mictest` (10 s at 200
+  per second); in Symbian's traces it restarts at 1 about 5 ms after the FEV. Here it stays at
+  2011 after every start. `+0x440 = 0100` was already there in standby: a leftover, not a sign
+  of a running capture (12.18's hypothesis is wrong).
+- 12.18's `micstream` snapshot had the count standing at 138 (about 0.7 s): that capture had
+  stopped although semaphore 6 kept its pace, hence the zeros of 12.13 and 12.18.
+- The converter runs: the audio block's buffer positions `0x28`/`0x40` keep moving. The audio
+  registers all equal Symbian's. The DSP does not take the data.
+- Not the cause: the 13 MHz idle bus (CPU latency request held); the order of the resume
+  (`wake.c`: 3 (2) before or after the clocks, after a standby with Symbian's steps, codec
+  registers zeroed, audio PLL on after message 31). With 3 (2) first the DSP does not answer
+  it but answers message 31.
+
+Open: what else differs at the start. The one capture known to work in Linux is the
+`micstream` handover of 2026-12-13 (rms 431 at 200 halves/s); the same handover was silent on
+2026-12-15 and 2026-12-21 with a newer kernel (#192) and handover app. Repeating it with that
+kernel (`p1i_linux_184.bin`) would show whether something changed since.
 
 ## 13. File map
 
