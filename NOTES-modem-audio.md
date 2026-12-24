@@ -944,6 +944,9 @@ Result: **the microphone is heard**, robotic as in 12.9 (8 kHz imaging, harmless
 recording). The modem stayed healthy. So the `a1` value `0x281398e8` from another boot's
 trace is valid after a cold boot too: a fixed modem-side object, as inferred in 12.10.
 
+**Do not reuse this `a1`:** it differs between boots and another boot's value hung the modem
+(12.17). `mic-loop.sh on` sends this sequence with the boot's own value (12.24).
+
 Linux's sequence for the microphone loop (on the settings object, `OBJ=<opa.txt address>`):
 
 ```text
@@ -1243,6 +1246,83 @@ music path, slot 2 on the recording path), 83, FEV `0020 0900`, the route's half
   over- and underruns of 150 ms in the first two minutes after the boot.
 - Not together with the FM radio, which needs line in.
 
+## 12.24 Where the profile load's `a1` comes from (binaries and the October RAM dump)
+
+Method 21's first field is the modem's address for the caller's `ICBAudioDevice` callback. The
+proxy (`0xF80A051E` in `OpaClient.dll`) calls the third virtual method of its first argument
+(`0xF80E7AE6` for `CICBAudioDevice`), which returns the object's word at `+0x64`.
+
+- The caller is `CCcpuApfControl` in `ccpustorage.dll` (exports 4 = new, 5 = load a profile,
+  3 = named setting), not `M3SAudioDevMgr.dll` itself. Its constructor makes the `IAudioDevice`
+  (`+0x28`) and the callback (`+0x2c`) together; the profile load and the named settings
+  (method 22) use this one device.
+- `M3SAudioDevMgr.dll` makes one in its OPA control's constructor, so **the callback exists
+  without a recording**, from the audio server's start on. `startuphandler.aps` has another
+  one, for the `handheld.apf` load at boot (`a1 0x2813a118` in the traces).
+- In the October dump (no recording running) both are there, and every link holds:
+
+| | audio server | startuphandler |
+|---|---|---|
+| control object (vtable `0xF81386B0`) | `80daa958` | `8075df00` |
+| its device's object in BServer (`+0x64`) = proxy `+0x24` | `6a50d298` | `6a504138` |
+| line in `opa.txt` | `807dd2b4`, the second `IAudioDevice` | `807d4154`, the first |
+| last method called (`+0x28`) | 22 (setting) | 21 (profile load) |
+| callback (vtable `0xF80EF888`), `+0x64` | `2813eb38` | `281395f8` |
+
+`linuxhandover` and `regprobe` now follow these links in the scan that writes `opa.txt` and
+write `D:\other\opa_apf.txt`: `<opa.txt address> <session> <stub> <callback> <last method>`, only
+for a loader that exactly one device and one callback fit. In Linux `opa-apf.sh` checks the
+file against `opa.txt`, `opa-profile.sh auto PATH` uses it, and `mic-loop.sh on|off` sends the
+whole recording set-up, stopping at the first request the modem does not answer with status 0.
+With 12.10's values its method 21 is byte-identical to Symbian's (105 bytes).
+
+The start-up load is the proof that the field is what is sent: in the October dump its request
+(method 21, `handheld.apf`) is still in RAM with `281395f8`, the startuphandler callback's word.
+
+First run, 2026-12-24 (`rom_dump/mic/opa_watch_mictest7.txt`, `opa_mictest7.txt`; the recording's
+`a1` was `0x28139a38`, the start-up load's `0x2813a118` as in every trace): `opa_apf.txt` was
+empty, because the scan met the proxies' copies in its own buffers, so each loader fitted twice.
+A proxy lies at its own BServer address (`+0x24`) + `0x1c` (172 of 172 in the dump), which the
+scan now checks. The real `opascan.cpp`, compiled on the PC with its heap visible to the scan,
+reproduces the empty file before the change and finds both loaders after it.
+
+The start-up loader's line is a live check: it must read `2813a118`.
+
+The same handover (`micstream.txt`) also tested kernel #199 (patch 0095) taking over Symbian's
+running capture: two recordings, a 700 Hz tone played during a third (found in it only while it
+played), and a fourth, all without errors.
+
+## 12.25 Test 2026-12-24: the microphone without a recording in Symbian
+
+Fresh boot, handover without `micstream.txt`, no recording, regprobe or radio before it.
+`opa_apf.txt` had `2813a118` for the start-up loader, as in every trace, and `28139a38` for the
+audio server (`807dd2d4`, the second `IAudioDevice`). `mic-loop.sh on`: the profile load (reply
+after 200 ms) and the four settings all status 0, and the modem still answers minutes later,
+after `off` and `on` again too. No call of the callback was seen.
+
+With the loop on, the background noise in the recording is 55-60 rms; with `mic-loop.sh off`
+12. So **the modem's microphone path works from Linux alone**.
+
+The driver was not ready for such a handover (kernel #199):
+
+- **No audio at all:** the DSP restart failed at message 18 (reply `0312`). `0xadc` holds the line
+  input's table only after a recording or the FM radio; else Symbian has another table there
+  (`002c 2002 ...`), which passed the driver's test for a nonzero word.
+- The table is the "uplink AAT" of Symbian's `.aat` files, word for word (56 halfwords, the last
+  one `0x4012`). Halfword 2 is `AcousticAccessTypeGain` (512 = 1): 512 in `fmradio_hq_rec.aat`,
+  **9105 (17.8) in `farfield_hq_rec_8000.aat`**; halfword 51 `ADCGain`: `0x0a0a` and 0. With the FM
+  gains the microphone is about 8 times too quiet.
+- The driver now writes the table itself, without the recording's filter, and sends message 18
+  before each start of line in, with the gains for the microphone or the FM radio.
+- `ADCGain` goes to the converter (`0x400e8054`, `001c0a0a`) only when line in starts from
+  stopped. After Audio Source FM it still ran, so the first capture kept the radio's gain: a
+  700 Hz tone at 600 instead of 1370, the noise doubled. The capture now stops line in first.
+
+Kernel #202 (patch 0096; `rom_dump/mic/t202.sh`, `tn.py`): the tone from the speaker is 1370 to 1376 in the
+recording on a fresh DSP, after FM, in a second capture and after FM and a standby. Speech
+recorded with `arecord` is clear by ear (`mic_202_linux_only.wav`). The FM radio itself was not
+listened to on #202.
+
 ## 13. File map
 
 | Path | Relevance |
@@ -1261,6 +1341,8 @@ music path, slot 2 on the recording path), 83, FEV `0020 0900`, the route's half
 | `~/projects/se/p1/P1_schematics/BCT1E0.pdf` | Analogue endpoints and PCM1/PCM2 wiring |
 | `/media/illantalex/WorkData/projects/p1/m600fw/` | Supporting M600 CCPU/APF evidence |
 | `/media/illantalex/WorkData/projects/p1/linux_handover/` | regprobe, handover, mictest and trace tooling |
+| `~/projects/se/p1/z/Sys/Bin/ccpustorage.dll` | `CCcpuApfControl`: profile loads and named settings (12.24) |
 | `p1i_kernel/rootfs/root/opa.sh`, `p1ibat.c`, `p1imodem.c` | Existing Linux OPA/CAIF tools |
+| `p1i_kernel/rootfs/root/mic-loop.sh`, `opa-apf.sh`, `opa-profile.sh` | Microphone loop from Linux with this boot's callback (12.24) |
 | `p1i_kernel/linux/sound/arm/pnx4008-dsp.c` | Current ALSA/DSP ownership and capture/playback restrictions |
 | `p1i_kernel/dsptool.c`, `NOTES-dsp.md` | DSP tooling and shared-memory/message background |

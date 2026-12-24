@@ -1,0 +1,144 @@
+From 33b2270a1c2849c2a2f7478bbd7bd55a1386f0a1 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Thu, 24 Dec 2026 16:25:36 +0100
+Subject: [PATCH] ALSA: arm: pnx4008-dsp: own line input parameters for
+ microphone and FM
+
+After a handover without a recording or the FM radio in Symbian there was
+no audio at all: the shared buffer holds the line input's parameters
+(message 18) only after one of those, otherwise another table that passed
+the check for a nonzero word. The DSP refused it, which failed the DSP
+restart.
+
+Write the table in the driver, with no filtering, and send it before each
+start of line in, with the gains for the microphone or the FM radio. With
+the radio's gain the microphone is about 8 times too quiet.
+
+The DSP sets the converter's gain only when line in starts from stopped.
+It still ran after Audio Source FM, so the next capture kept the radio's
+gain: stop it first.
+
+Tested after such a handover: speech recorded with arecord, a tone from
+the speaker recorded at the same level on a fresh DSP, after FM, in a
+second capture and after a standby.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sound/arm/pnx4008-dsp.c | 69 ++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 61 insertions(+), 8 deletions(-)
+
+diff --git a/sound/arm/pnx4008-dsp.c b/sound/arm/pnx4008-dsp.c
+index d3512204a..49193fe19 100644
+--- a/sound/arm/pnx4008-dsp.c
++++ b/sound/arm/pnx4008-dsp.c
+@@ -142,8 +142,13 @@
+ #define FILTER_B_SHARED	0x99c
+ #define FILTER_BYTES	0x78
+ #define MSG_LINE_IN_TABLE	18	/* line input parameters; without them it is silent */
+-#define LINE_IN_SHARED	0xadc	/* there once Symbian has recorded or played the FM radio */
+-#define LINE_IN_BYTES	0x70	/* sent as a count of halfwords */
++#define LINE_IN_SHARED	0xadc	/* Symbian keeps other tables there too */
++#define LINE_IN_WORDS	0x38
++#define LINE_IN_GAIN	2	/* in line_in_table: AcousticAccessTypeGain, 512 = 1 */
++#define LINE_IN_GAIN_MIC	9105
++#define LINE_IN_GAIN_FM	512
++#define LINE_IN_ADC	51	/* ADCGain */
++#define LINE_IN_ADC_FM	0x0a0a
+ 
+ /* Standby as Symbian's after silence, and the routes (pnx4008_dsp_standby, _set_route) */
+ #define MSG_STATE	3	/* 1: standby (the DSP's PMU shuts its modules down) */
+@@ -628,6 +633,47 @@ static int pnx4008_dsp_fev_source(struct pnx4008_dsp *dsp, u16 src)
+ 	return pnx4008_dsp_msg(dsp, MSG_FEV, FEV_WORDS, FEV_SHARED_OFF);
+ }
+ 
++/*
++ * The line input's parameters (Symbian's "uplink AAT"; the names are from its .aat files):
++ * no filtering, the gains filled in by pnx4008_dsp_line_in_params
++ */
++static const u16 line_in_table[LINE_IN_WORDS] = {
++	[0] = 0x8001,		/* functions (UplinkAatFEV) */
++	[1] = 8192,		/* CalibrationGain, 1 */
++	[4] = 0xfffb,		/* LimiterDecayExp */
++	[6] = 0x7fff,		/* MaximumOutputMagnitude */
++	[9] = 0x7fff,		/* NavNoiseRef */
++	[10] = 0xffff,		/* NavTestNoise */
++	[11] = 0xffff,		/* DelayMatchSizeMinus1 */
++	[12] = 8192,		/* AecChanGainInit, 1 */
++	[13] = 119,		/* AnlpForceStabilityHost */
++	[14] = 3072,		/* AnlpCrestFactor */
++	[15] = 2048,		/* AnlpSemiDGoal */
++	[16] = 6,		/* AnlpFullDTestShift */
++	[17] = 6,		/* AnlpFullDGoalShift */
++	[18] = 16384,		/* IIRu_b1, 0.5 with the shift IIRu_g1: no filter */
++	[26] = 1,		/* IIRu_g1 */
++	[52] = 512,		/* AnlpCrestFactorNonEchoMode */
++	[55] = 0x4012,		/* CommandValidationCode: message 18 */
++};
++
++/*
++ * Give the DSP the line input's parameters, before each start (during one it is too late).
++ * Without them the DSP records silence, and at the microphone's level the FM radio's gain
++ * is too low.
++ */
++static int pnx4008_dsp_line_in_params(struct pnx4008_dsp *dsp, u16 gain, u16 adc)
++{
++	void __iomem *table = dsp->params + LINE_IN_SHARED - PARAMS_OFF;
++	int i;
++
++	for (i = 0; i < LINE_IN_WORDS; i++)
++		writew(line_in_table[i], table + 2 * i);
++	writew(gain, table + 2 * LINE_IN_GAIN);
++	writew(adc, table + 2 * LINE_IN_ADC);
++	return pnx4008_dsp_msg(dsp, MSG_LINE_IN_TABLE, LINE_IN_WORDS, LINE_IN_SHARED);
++}
++
+ /*
+  * Put slot 1 (ARM PCM) or slot 2 (line in) on the music path, as found on the phone after a
+  * handover with Symbian's FM radio playing. PCM: slot 1 = PCM, slot 2 = line in; PCM only
+@@ -654,7 +700,9 @@ static int pnx4008_dsp_set_source(struct pnx4008_dsp *dsp, unsigned int source)
+ 		if (!ret)
+ 			apbp_wr(dsp, APBP_PMASK, apbp_rd(dsp, APBP_PMASK) & ~STREAM_SEM);
+ 	} else {
+-		ret = pnx4008_dsp_msg(dsp, MSG_SLOT_TYPE, SLOT_TYPES_FM, 0);
++		ret = pnx4008_dsp_line_in_params(dsp, LINE_IN_GAIN_FM, LINE_IN_ADC_FM);
++		if (!ret)
++			ret = pnx4008_dsp_msg(dsp, MSG_SLOT_TYPE, SLOT_TYPES_FM, 0);
+ 		if (!ret && dsp->codec_input)
+ 			writel(CODEC_INPUT_FM, dsp->codec_input);
+ 		if (!ret)
+@@ -818,8 +866,6 @@ static int pnx4008_dsp_restart(struct pnx4008_dsp *dsp)
+ 		ret = pnx4008_dsp_msg(dsp, MSG_FILTER_A, FILTER_BYTES, FILTER_A_SHARED);
+ 	if (!ret)
+ 		ret = pnx4008_dsp_msg(dsp, MSG_FILTER_B, FILTER_BYTES, FILTER_B_SHARED);
+-	if (!ret && readl(dsp->params + LINE_IN_SHARED - PARAMS_OFF))
+-		ret = pnx4008_dsp_msg(dsp, MSG_LINE_IN_TABLE, LINE_IN_BYTES / 2, LINE_IN_SHARED);
+ 	return ret;
+ }
+ 
+@@ -1257,13 +1303,20 @@ static int pnx4008_dsp_capture_start(struct pnx4008_dsp *dsp)
+ 
+ 	if (!dsp->params || !dsp->audio || !dsp->codec_input)
+ 		return -ENODEV;
+-	if (!readl(dsp->params + LINE_IN_SHARED - PARAMS_OFF))
+-		dev_warn(dsp->dev, "no line input parameters from Symbian (record once there before the handover): silence\n");
++	/* Line in still running from the FM radio would keep the radio's converter gain */
++	if (dsp->line_in) {
++		ret = pnx4008_dsp_fev_source(dsp, FEV_SRC_PCM_ONLY);
++		if (ret)
++			return ret;
++		dsp->line_in = false;
++	}
+ 	apbp_wr(dsp, APBP_PCLEAR, CAPTURE_SEM);
+ 	apbp_wr(dsp, APBP_PMASK, apbp_rd(dsp, APBP_PMASK) & ~CAPTURE_SEM);
+ 	writel(CODEC_INPUT_MIC, dsp->codec_input);
+ 	dsp->capture_live = true;	/* the gain block and the FEV include the capture */
+-	ret = pnx4008_dsp_msg(dsp, MSG_SLOT_TYPE, 0x0408, 0);
++	ret = pnx4008_dsp_line_in_params(dsp, LINE_IN_GAIN_MIC, 0);
++	if (!ret)
++		ret = pnx4008_dsp_msg(dsp, MSG_SLOT_TYPE, 0x0408, 0);
+ 	if (!ret)
+ 		ret = pnx4008_dsp_msg(dsp, MSG_LINE_IN, 0, 1);
+ 	if (!ret)
+-- 
+2.53.0
+
