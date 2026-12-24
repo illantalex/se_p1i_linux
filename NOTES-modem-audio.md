@@ -1189,10 +1189,36 @@ Then the capture was stopped and started from Linux on the same DSP, which had n
   with 3 (2) first the DSP no longer followed the FEV with `0x54` either, so the last tests
   (message 7 `(0x0408, 0)`, message 80 `(0, 1)` and `(8, 1)` before the start) are inconclusive.
 
-Open: why the DSP answers but does not apply the message. In Linux's FM path it does set these
-registers (`rom_dump/fm_linux/audio.txt`), and the driver does not write them there. Next: on a
-fresh handover, watch `0x48`-`0x58` while Audio Source goes to FM, then switch to the capture
-from there.
+Solved in 12.22.
+
+## 12.22 Test 2026-12-24: the capture starts from Linux (messages 7, 80 and 18)
+
+On the `micstream` DSP after a stop, registers never written by hand (`rom_dump/mic/re8.sh` to
+`re10.sh`): **message 80 is what has the DSP set up the line input** (`0x400e8048` becomes 3).
+
+| Start | Semaphore 6 | Samples |
+|---|---|---|
+| 31, 8, 83, FEV (Symbian's trace) | none | - |
+| 80 `(0, 1)` first, without message 7 | none | - |
+| 7 `(0x0408, 0)`, 80 `(8, 1)` first (rate index 8, as FM) | 35 per second | sound |
+| **7 `(0x0408, 0)`, 80 `(0, 1)` first (index 0 = 8 kHz)** | **200 per second** | **sound** |
+| the same after a standby and resume | 200 per second | sound |
+
+So 12.8's and 12.12's 35 per second was the FM input's rate. Symbian sends neither message
+during a recording; presumably its DSP has them from earlier (not traced).
+
+A DSP that Linux **restarted** then ran at 200 per second with exact zeros: the restart loses
+the line input's parameters, **message 18 `(0x38, 0xadc)`**. Sent before the start it gives
+sound (sent during a capture it does nothing). The table stays in the shared buffer once
+Symbian has recorded or played the radio.
+
+Driver (kernel #196): start = outputs stopped, codec input, 7, 80, 31, 8, 83, FEV; message 18
+in the restart; closing the capture stops it and puts the PCM stream and route back, so
+playback works again and the DSP can go into standby. Playback and capture exclude each other
+(`EBUSY`). Tested through kexec: a capture taken over from Symbian, restarted by Linux, after
+playback, after standby, after Audio Source FM and back, and on a restarted DSP; speech recorded
+with `arecord` on #196 is clear by ear. Still needed
+from outside: the modem's loop (12.11), i.e. the profile from a recording in Symbian.
 
 ## 13. File map
 
