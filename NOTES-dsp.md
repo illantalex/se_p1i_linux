@@ -98,69 +98,66 @@ For reference, the Linux ALSA driver does the correct check in
 
 ## 4. Initial firmware message registry
 
-`DspStartupData.bin` has three-word entries beginning at word `0x451`:
+`DspStartupData.bin` has three-word entries beginning at word `0x452`:
 
 ```text
-initial handler PC, message ID, initial argument (zero in this image)
+message ID, initial argument (zero in this image), initial handler PC
 ```
+
+(Corrected 2026-12-25: an earlier version of this table took the PC in front of an ID for its
+handler, so every PC stood one entry too low. Checked by running the image, see
+`NOTES-modem-audio.md` 12.35.)
 
 The following is the complete non-null run ending in message 127. Observed purposes in the
 last column are inferred from later experiments; they are not firmware symbol names.
 
 | ID (decimal / hex) | Initial PC | Current interpretation or experimental use |
 |---|---:|---|
-| 1 / `0x01` | `0x26b1` | Initialization/reset-related message in reconstructed sequences |
-| 2 / `0x02` | `0x26bd` | State/control message |
-| 3 / `0x03` | `0x3596` | Standby/resume; initially just the common acknowledgment path |
-| 4 / `0x04` | `0x26d5` | Control/debug message |
-| 5 / `0x05` | `0x3596` | Initially just the common acknowledgment path |
-| 6 / `0x06` | `0x2712` | Function Enable Vector, six halfwords at shared `+0x810` |
-| 7 / `0x07` | `0x27a4` | Stream/source slot types |
-| 8 / `0x08` | `0x280a` | Slot-to-path assignment |
-| 11 / `0x0b` | `0x284b` | Physical shared-buffer address |
-| 12 / `0x0c` | `0x2987` | Codec-module and SRC addresses via block at `+0x800` |
-| 16 / `0x10` | `0x2998` | Parameter/filter block A (`+0x85c` in current setup) |
-| 17 / `0x11` | `0x2a83` | Parameter/filter block B (`+0x99c` in current setup) |
-| 18 / `0x12` | `0x2b02` | FM/line-in parameter table (`+0xadc` in experiments) |
-| 31 / `0x1f` | `0x2b81` | Gain blocks |
-| 13 / `0x0d` | `0x2c25` | Output/control block |
-| 14 / `0x0e` | `0x2ca9` | State/control message |
-| 44 / `0x2c` | `0x2cb8` | Control message |
-| 45 / `0x2d` | `0x3596` | Initially just the common acknowledgment path |
-| 46 / `0x2e` | `0x3596` | Initially just the common acknowledgment path; later used for stream rate/format |
-| 47 / `0x2f` | `0x2cd8` | Stream/control configuration |
-| 48 / `0x30` | `0x2d40` | Stream/control configuration |
-| 49 / `0x31` | `0x2dd9` | SRC filter-table selection |
-| 50 / `0x32` | `0x2e76` | Stream/control configuration |
-| 52 / `0x34` | `0x2ebf` | 16-halfword block at `+0xba4` |
-| 53 / `0x35` | `0x2f13` | Parameter/control configuration |
-| 60 / `0x3c` | `0x2f89` | State/control message |
-| 63 / `0x3f` | `0x2de4` | State/control message |
-| 70 / `0x46` | `0x2fc9` | Output type/start-stop configuration |
-| 72 / `0x48` | `0x3009` | Parameter/control configuration |
-| 79 / `0x4f` | `0x3058` | Parameter/control configuration |
-| 80 / `0x50` | `0x30be` | Start internal codec line-in path |
-| 81 / `0x51` | `0x3106` | Stream/control configuration |
-| 82 / `0x52` | `0x3149` | Stream/control configuration |
-| 84 / `0x54` | `0x31dd` | Stream/control configuration |
-| 117 / `0x75` | `0x322d` | Stream/control configuration |
-| 83 / `0x53` | `0x3298` | Raw DSP-to-ARM capture, used for microphone samples |
-| 85 / `0x55` | `0x3526` | Stream/control configuration |
-| 127 / `0x7f` | `0x2cc9` | State/control message |
+| 1 / `0x01` | `0x26bd` | Initialization/reset-related message in reconstructed sequences |
+| 2 / `0x02` | `0x3596` | Just the common acknowledgment |
+| 3 / `0x03` | `0x26d5` | Standby/resume |
+| 4 / `0x04` | `0x3596` | Just the common acknowledgment |
+| 5 / `0x05` | `0x2712` | Control message, unknown |
+| 6 / `0x06` | `0x27a4` | Function Enable Vector, six halfwords at shared `+0x810` |
+| 7 / `0x07` | `0x280a` | Stream/source slot types |
+| 8 / `0x08` | `0x284b` | Slot-to-path assignment |
+| 11 / `0x0b` | `0x2987` | Physical shared-buffer address |
+| 12 / `0x0c` | `0x2998` | Codec-module and SRC addresses via block at `+0x800` |
+| 16 / `0x10` | `0x2a83` | Parameter/filter block A (`+0x85c` in current setup) |
+| 17 / `0x11` | `0x2b02` | Parameter/filter block B (`+0x99c` in current setup) |
+| 18 / `0x12` | `0x2b81` | FM/line-in parameter table (`+0xadc` in experiments) |
+| 31 / `0x1f` | `0x2c25` | Gain blocks |
+| 13 / `0x0d` | `0x2ca9` | Output/control block |
+| 14 / `0x0e` | `0x2cb8` | State/control message |
+| 44 / `0x2c` | `0x3596` | Just the common acknowledgment |
+| 45 / `0x2d` | `0x3596` | Just the common acknowledgment |
+| 46 / `0x2e` | `0x2cd8` | Stream rate/format |
+| 47 / `0x2f` | `0x2d40` | Stream/control configuration |
+| 48 / `0x30` | `0x2dd9` | Stream/control configuration |
+| 49 / `0x31` | `0x2e76` | SRC filter-table selection |
+| 50 / `0x32` | `0x2ebf` | Stream/control configuration |
+| 52 / `0x34` | `0x2f13` | 16-halfword block at `+0xba4` |
+| 53 / `0x35` | `0x2f89` | Parameter/control configuration |
+| 60 / `0x3c` | `0x2de4` | State/control message |
+| 63 / `0x3f` | `0x2fc9` | State/control message |
+| 70 / `0x46` | `0x3009` | Output type/start-stop configuration |
+| 72 / `0x48` | `0x3058` | Parameter/control configuration |
+| 79 / `0x4f` | `0x30be` | Parameter/control configuration |
+| 80 / `0x50` | `0x3106` | Start internal codec line-in path |
+| 81 / `0x51` | `0x3149` | Start the input from the modem's digital link (microphone, `NOTES-modem-audio.md` 12.36) |
+| 82 / `0x52` | `0x31dd` | Stream/control configuration |
+| 84 / `0x54` | `0x322d` | Stream/control configuration |
+| 117 / `0x75` | `0x3298` | Stream/control configuration |
+| 83 / `0x53` | `0x3526` | Raw DSP-to-ARM capture, used for microphone samples |
+| 85 / `0x55` | `0x2cc9` | Uplink mute (1 = muted) |
+| 127 / `0x7f` | none | Ends the table, no handler |
 
 ### This is not the complete runtime interface
 
 The initial table has no entries for decimal messages **32, 34 or 38**, used by early MP3
 and PCM-start experiments. That absence alone does not prove those IDs unsupported.
 
-There are two reasons to be cautious:
-
-* Startup handlers call into routines supplied by `DspCodecModule.bin`.
-* Message 46 initially points to `0x3596`, a routine that only performs the common reply,
-  yet later working setups use message 46 for PCM stream/rate configuration.
-
-Thus runtime replacement, registration or a different runtime dispatch path has to be
-considered. A scan of only `DspStartupData.bin` cannot establish the final capabilities of a
+Startup handlers also call into routines supplied by `DspCodecModule.bin`, so a scan of only `DspStartupData.bin` cannot establish the final capabilities of a
 running DSP. The correct wording is **“not present in the initial registry”**, not
 **“unsupported by the firmware”**.
 

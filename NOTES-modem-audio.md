@@ -1588,6 +1588,61 @@ To tell them apart: compare with another clock (the PC's over ssh; HSTIM is gate
 "underrun occurred" from the player while ssh logins kept the CPU busy (a login takes up to 10 s
 then): the player starved, not the DSP. For calls, with small buffers, this will matter more.
 
+## 12.34 Trace 2026-12-25: Symbian's microphone in a VoIP call
+
+`eartest.exe` again (12.29), with a `regprobe` that also logs the message slots of `dspcontrolldd`
+(`dsptrace_host.txt`, "message slots"): nothing sent in quick succession is lost any more.
+Log: `rom_dump/mic/dsptrace_host_eartest3.txt`. The microphone's part, in order:
+
+| Message | Meaning |
+|---|---|
+| 85 `(1,0)` | uplink muted |
+| 7 `(0x0800,6)` | slot 2 = 8 (the uplink's loopback), slot 3 = 6 (the microphone on the link); a 0 leaves a slot as it is |
+| 81 `(0x1001,0)` | start the link's input |
+| 18 `(0x38,0xadc)` | the uplink's parameters (56 words), another table than line in's |
+| 8 `(..,0x0302)` | slot 3 on the uplink path, its result (slot 2) on the recording path |
+| 83 `(0x2e00,0x100)` | recording buffer, as for the analogue microphone; semaphore 6 |
+| 60 `(0x0300,2)` | as for the voice stream, for slot 3 |
+| FEV | `0020 2100 0680 4988 0 05f0` with playback |
+| 85 `(0,0)` | not muted |
+
+The source types are in `private/10202be9/1020867A.txt` (4 line in, 6 and 7 the link's slots 1 and 0,
+8 the uplink's loopback). Message 81 needs a slot of type 6 or 7 and sets that slot's rate to 8 kHz;
+message 8 refuses the recording path (status 4) while the slot has another rate. During a call Symbian
+also locks the audio PLL to the modem's clock (`0x400e8068` to `70`). Linux leaves it free running, which
+works; over long calls the two clocks may drift apart.
+
+## 12.35 The DSP's firmware runs on the PC (2026-12-25)
+
+The DSP core is a Teak. `teakra` (github.com/wwylele/teakra) disassembles `DspStartupCode.bin` and also runs
+it: with the register block as plain memory it boots to its main loop. A small harness
+(`rom_dump/dsp_emu/`) then calls the message handlers directly and prints the replies, so settings can be
+tried there before the phone.
+
+It was needed for a mistake of ours. All hand tests of the uplink ended with status 4 or 5 to message 6 and
+a hung DSP, whatever the order of messages, slots or clocks. The emulated firmware accepted the same
+settings. **`dsptool fev` read numbers without `0x` as decimal**: `2100` went out as `0x0834`, and with the
+values really sent the emulator gave the phone's reply in all seven cases compared. `dsptool` now always
+reads the six words as hex. Conclusions from those tests are void.
+
+Do not read the DSP's memory through the host port (`PCFG` bit 4): it wedges the port, every later access
+aborts (clearing and setting `DSPCLKCTRL` bits `0x1020` helps), and once the whole phone froze.
+
+## 12.36 Microphone and earpiece together from Linux (kernel #213, 2026-12-25)
+
+Capture on the driver's `Earpiece` route now does what 12.34 shows (patch 0099); the modem's side stays
+`ear-path.sh on`, without `HIFI_ALOOP`. Before, messages 7 and 18 were missing. Tested with
+`rom_dump/mic/uplink.sh`, no errors and no repeated data: recording alone, during playback, during a volume
+change, after a standby. Then 20 s of the user talking, with quiet beeps (volume 4) in the earpiece in the
+second half: the voice is fine (the user), the beeps hardly measurable, silence at an rms of 12 to 20
+of 32768, 15 samples at the limit (`rom_dump/mic/rec213/earpiece_talk.wav`).
+
+The 0.64 s gaps of 12.33 are explained: the Memory Stick driver asked a card that was finishing a write
+for its state in a loop, without letting anything else run. It sleeps in between now (patch 0098), and the
+gaps are gone.
+
+Open: echo cancellation has not been tested with a loud earpiece; small buffers under CPU load.
+
 ## 13. File map
 
 | Path | Relevance |

@@ -173,7 +173,11 @@ playing or recording meanwhile; needs `other/opa_apf.txt` from this start's hand
     mpg123 -m -r 8000 -e s16 -o alsa -a plughw:0,0 song.mp3
     /root/mic/ear-path.sh off                             # back to the route before
 
-The microphone and the FM radio are refused while `Earpiece` is selected.
+The microphone works there too, also while playing (8 kHz mono only):
+
+    arecord -D hw:0,0 -f S16_LE -r 8000 -c 1 -d 10 me.wav
+
+The FM radio is refused while `Earpiece` is selected.
 
 ## Wi-Fi
 

@@ -1,0 +1,293 @@
+From 290793266946a9ee839fefe16f072642fb3ef6b9 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Fri, 25 Dec 2026 12:26:35 +0100
+Subject: [PATCH] ALSA: arm: pnx4008-dsp: the microphone on the earpiece route
+
+A call needs the microphone while the earpiece plays. On that route the
+microphone does not come over line in but digitally, over the same link to
+the modem's analog chip. Capture on the route therefore starts the DSP's
+uplink as Symbian does in a VoIP call: slot 3 = the microphone on the link,
+its input started, Symbian's uplink parameters for the earpiece, and the
+result recorded into the buffer the line-in capture uses too. Closing it
+leaves the playback running.
+
+The route is no longer set up again when it is chosen a second time, which
+would end a running capture. The FM radio stays refused on this route.
+
+Tested on the phone: clear speech recorded while beeps played in the
+earpiece, and recordings alone, during playback, during a volume change and
+after a standby, all at the full rate.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sound/arm/pnx4008-dsp.c | 148 ++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 134 insertions(+), 14 deletions(-)
+
+diff --git a/sound/arm/pnx4008-dsp.c b/sound/arm/pnx4008-dsp.c
+index 4cb3dad7a..f4b7dfa1d 100644
+--- a/sound/arm/pnx4008-dsp.c
++++ b/sound/arm/pnx4008-dsp.c
+@@ -69,8 +69,10 @@
+  * does for a VoIP call. That stream is 8 kHz mono in halves of 40 samples, so the PCM device
+  * has that format while the route is chosen, and the route only changes while it is closed.
+  * The modem has to be set up for it by user space first (profile, PCM link, POWER_ON): it
+- * clocks the link, and without that clock the stream stops. Not together with the capture or
+- * the FM radio yet: both need line in and other settings in the modem.
++ * clocks the link, and without that clock the stream stops. Not together with the FM radio,
++ * which needs line in. The capture takes the microphone from the same link there, digitally
++ * (slot 3, the uplink), not from line in; it writes the same halves at 0x2e00, so only its
++ * start and stop differ, and HIFI_ALOOP is not needed.
+  */
+ 
+ #include <linux/delay.h>
+@@ -131,6 +133,16 @@
+ #define VOICE_BUFFER_MAX (32 * 1024)	/* 2 s */
+ #define OUTPUT_EARPIECE	0x1500	/* message 70: output type 5, the link to the modem */
+ #define GAIN_VOICE_SHARED 0x82c	/* slot 1's gain block for message 31 */
++/* The uplink (the microphone over the same link), slot 3 */
++#define MSG_UPLINK_MUTE	85	/* 1: muted */
++#define MSG_PCM_IN	81	/* start the input from the modem's link (as 80 for line in) */
++#define PCM_IN_SLOT1	0x1001	/* the link's slot 1, as Symbian */
++#define SLOT_TYPES_UPLINK 0x0800	/* message 7: slot 1 unchanged, slot 2 = 8, the uplink's loopback */
++#define SLOT3_MIC	6	/* message 7: slot 3 = the link's slot 1, the microphone */
++#define SLOT_UPLINK	0x0300	/* slot 3 in the high byte */
++#define PATH_UPLINK	0x0302	/* message 8, second halfword: as Symbian's */
++#define GAIN_UPLINK_SHARED 0x84c	/* slot 3's gain block */
++#define GAIN_UPLINK	0x16c70000	/* its gain, as Symbian's in a VoIP call */
+ 
+ /* Symbian's DSP modules in SDRAM, offsets in the reserved area at 0x81050000 */
+ #define FW_CODEC	"p1i-dsp/DspCodecModule.bin"
+@@ -217,6 +229,10 @@
+ /* The raw capture, along with the source and the route (rows of Symbian's suzifev.h) */
+ #define FEV0_CAPTURE	0x0020	/* halfword 0: ARM_PCM1 uplink */
+ #define FEV2_CAPTURE	0x6400	/* halfword 2: as in Symbian's own capture */
++/* The same from the link to the modem, along with the voice stream */
++#define FEV_SRC_UPLINK	0x2000	/* halfword 1: the modem's PCM2 */
++#define FEV2_UPLINK	0x0400
++#define FEV5_UPLINK	0x05f0
+ #define HALF_BYTES	1008
+ #define POLL_NS		(1 * NSEC_PER_MSEC)
+ /*
+@@ -728,6 +744,26 @@ static int pnx4008_dsp_line_in_params(struct pnx4008_dsp *dsp, u16 gain, u16 adc
+ 	return pnx4008_dsp_msg(dsp, MSG_LINE_IN_TABLE, LINE_IN_WORDS, LINE_IN_SHARED);
+ }
+ 
++/* The same table as Symbian has it for the uplink in a VoIP call (its earpiece tuning) */
++static const u16 uplink_table[LINE_IN_WORDS] = {
++	0x7fff, 0x2000, 0x0e29, 0x0001, 0xfffb, 0x6000, 0x7fff, 0x0000,
++	0x0000, 0x0248, 0xffff, 0x0066, 0x0064, 0x0011, 0x0df4, 0x0800,
++	0x0006, 0x0006, 0x4000,
++	[26] = 0x0001,
++	[52] = 0x0200,
++	[55] = 0x4012,
++};
++
++static int pnx4008_dsp_uplink_params(struct pnx4008_dsp *dsp)
++{
++	void __iomem *table = dsp->params + LINE_IN_SHARED - PARAMS_OFF;
++	int i;
++
++	for (i = 0; i < LINE_IN_WORDS; i++)
++		writew(uplink_table[i], table + 2 * i);
++	return pnx4008_dsp_msg(dsp, MSG_LINE_IN_TABLE, LINE_IN_WORDS, LINE_IN_SHARED);
++}
++
+ /*
+  * Put slot 1 (ARM PCM) or slot 2 (line in) on the music path, as found on the phone after a
+  * handover with Symbian's FM radio playing. PCM: slot 1 = PCM, slot 2 = line in; PCM only
+@@ -957,7 +993,7 @@ static void pnx4008_dsp_amps(struct pnx4008_dsp *dsp, int dac, int spk, int hp)
+ /* The route's amplifier on, unless only the microphone is in use */
+ static void pnx4008_dsp_amps_on(struct pnx4008_dsp *dsp)
+ {
+-	bool on = !dsp->capture || dsp->substream;
++	bool on = !dsp->capture || dsp->substream || dsp->voice;
+ 
+ 	pnx4008_dsp_amps(dsp, on, on && dsp->route == ROUTE_SPEAKER,
+ 			 on && dsp->route == ROUTE_HEADPHONES);
+@@ -967,23 +1003,26 @@ static void pnx4008_dsp_amps_on(struct pnx4008_dsp *dsp)
+ static int pnx4008_dsp_fev_route(struct pnx4008_dsp *dsp, u16 h2, u16 h3)
+ {
+ 	void __iomem *fev = dsp->params + FEV_OFF;
++	bool uplink = dsp->capture_live && dsp->voice;
+ 
+ 	if (dsp->capture_live) {
+ 		writew(FEV0_CAPTURE, fev);
+-		h2 |= FEV2_CAPTURE;
++		h2 |= uplink ? FEV2_UPLINK : FEV2_CAPTURE;
+ 	} else {
+ 		writew(0, fev);
+ 	}
+ 	writew(h2, fev + 4);
+ 	writew(h3, fev + 6);
+ 	writew(0, fev + 8);
+-	writew(0, fev + 10);
++	writew(uplink ? FEV5_UPLINK : 0, fev + 10);
+ 	return pnx4008_dsp_msg(dsp, MSG_FEV, FEV_WORDS, FEV_SHARED_OFF);
+ }
+ 
+ /* Message 6 with a route's outputs enabled */
+ static int pnx4008_dsp_fev_outputs(struct pnx4008_dsp *dsp, unsigned int route)
+ {
++	if (route == ROUTE_EARPIECE)
++		return pnx4008_dsp_fev_route(dsp, 0x0280, 0x4988);
+ 	return route == ROUTE_HEADPHONES ? pnx4008_dsp_fev_route(dsp, 0x0080, 0x48b4) :
+ 					   pnx4008_dsp_fev_route(dsp, 0x00ce, 0x8034);
+ }
+@@ -1030,8 +1069,8 @@ static int pnx4008_dsp_fev_clear(struct pnx4008_dsp *dsp)
+ 
+ /*
+  * Slot 1 from the music path to the voice stream and the link to the modem, as Symbian plays
+- * in a VoIP call (its uplink left out). The order matters: message 8 is refused unless
+- * message 7 has taken line in off slot 2, and the DSP takes no data in stereo.
++ * in a VoIP call (its uplink comes with the capture). The order matters: message 8 is refused
++ * unless message 7 has taken line in off slot 2, and the DSP takes no data in stereo.
+  */
+ static int pnx4008_dsp_voice_start(struct pnx4008_dsp *dsp)
+ {
+@@ -1055,7 +1094,7 @@ static int pnx4008_dsp_voice_start(struct pnx4008_dsp *dsp)
+ 		ret = pnx4008_dsp_msg(dsp, MSG_OUTPUTS, OUTPUT_EARPIECE, 0x0001);
+ 	writew(FEV_SRC_PCM_ONLY, dsp->params + FEV_OFF + 2);
+ 	if (!ret)
+-		ret = pnx4008_dsp_fev_route(dsp, 0x0280, 0x4988);
++		ret = pnx4008_dsp_fev_outputs(dsp, ROUTE_EARPIECE);
+ 	return ret;
+ }
+ 
+@@ -1348,6 +1387,8 @@ static int pnx4008_dsp_route_put(struct snd_kcontrol *kctl, struct snd_ctl_elem_
+ 	} else if (dsp->asleep) {
+ 		WRITE_ONCE(dsp->route, route);
+ 		ret = pnx4008_dsp_wake(dsp);
++	} else if (route == ROUTE_EARPIECE && dsp->voice) {
++		/* set already: doing it again would end a running uplink */
+ 	} else {
+ 		ret = pnx4008_dsp_set_route(dsp, route);
+ 		if (!ret)
+@@ -1502,6 +1543,84 @@ static int pnx4008_dsp_mic_left_stop(struct pnx4008_dsp *dsp)
+ 	return ret;
+ }
+ 
++/*
++ * Start the capture from the link to the modem along with the voice stream, as Symbian does in
++ * a VoIP call: the uplink muted (message 85), slot 3 = the microphone on the link and slot 2 =
++ * the uplink's loopback (message 7), the link's input started (message 81: it needs slot 3's
++ * type, and sets the slot's rate, without which message 8 is refused), the uplink's parameters
++ * (18), message 83 with the same area as for line in, slot 3 on the uplink path and its result
++ * on the recording path (message 8, with the PCM slot kept on the voice path), its gain block,
++ * the FEV with the uplink's bits, unmuted. The modem clocks this too: without its PCM link on
++ * there is no data.
++ */
++static int pnx4008_dsp_uplink_start(struct pnx4008_dsp *dsp)
++{
++	int ret;
++
++	if (!dsp->params)
++		return -ENODEV;
++	apbp_wr(dsp, APBP_PCLEAR, CAPTURE_SEM);
++	apbp_wr(dsp, APBP_PMASK, apbp_rd(dsp, APBP_PMASK) & ~CAPTURE_SEM);
++	dsp->capture_live = true;	/* the FEV includes the uplink */
++	pnx4008_dsp_shared32(dsp, GAIN_UPLINK_SHARED, GAIN_UPLINK);
++	pnx4008_dsp_shared32(dsp, GAIN_UPLINK_SHARED + 4, 0x05f1);
++	pnx4008_dsp_shared32(dsp, GAIN_UPLINK_SHARED + 8, 0x3fff4000);
++	pnx4008_dsp_shared32(dsp, GAIN_UPLINK_SHARED + 12, 0);
++	ret = pnx4008_dsp_msg(dsp, MSG_UPLINK_MUTE, 1, 0);
++	if (!ret)
++		ret = pnx4008_dsp_msg(dsp, MSG_SLOT_TYPE, SLOT_TYPES_UPLINK, SLOT3_MIC);
++	if (!ret)
++		ret = pnx4008_dsp_msg(dsp, MSG_PCM_IN, PCM_IN_SLOT1, 0);
++	if (!ret)
++		ret = pnx4008_dsp_uplink_params(dsp);
++	if (!ret)
++		ret = pnx4008_dsp_msg(dsp, MSG_CAPTURE, CAPTURE_AREA, CAPTURE_FORMAT);
++	if (!ret)
++		ret = pnx4008_dsp_msg(dsp, MSG_SLOT_PATH, SLOT_VOICE, PATH_UPLINK);
++	if (!ret)
++		ret = pnx4008_dsp_msg(dsp, MSG_VOICE60, SLOT_UPLINK, 2);
++	if (!ret)
++		ret = pnx4008_dsp_msg(dsp, MSG_GAIN, 7, GAIN_UPLINK_SHARED);
++	writew(FEV_SRC_PCM_ONLY | FEV_SRC_UPLINK, dsp->params + FEV_OFF + 2);
++	if (!ret)
++		ret = pnx4008_dsp_fev_outputs(dsp, ROUTE_EARPIECE);
++	if (!ret)
++		ret = pnx4008_dsp_msg(dsp, MSG_UPLINK_MUTE, 0, 0);
++	return ret;
++}
++
++/* End it (the FEV without the uplink), the voice stream goes on */
++static void pnx4008_dsp_uplink_stop(struct pnx4008_dsp *dsp)
++{
++	int ret;
++
++	dsp->capture_live = false;
++	writew(FEV_SRC_PCM_ONLY, dsp->params + FEV_OFF + 2);
++	ret = pnx4008_dsp_fev_outputs(dsp, ROUTE_EARPIECE);
++	if (!ret)
++		ret = pnx4008_dsp_msg(dsp, MSG_VOICE60, SLOT_UPLINK, 0);
++	if (!ret)
++		ret = pnx4008_dsp_msg(dsp, MSG_SLOT_PATH, SLOT_VOICE, 0);
++	apbp_wr(dsp, APBP_PMASK, apbp_rd(dsp, APBP_PMASK) | CAPTURE_SEM);
++	apbp_wr(dsp, APBP_PCLEAR, CAPTURE_SEM);
++	if (ret)
++		dev_warn(dsp->dev, "cannot stop the uplink (%d)\n", ret);
++}
++
++/* The route is fixed while a capture is open, so both see the same dsp->voice */
++static int pnx4008_dsp_mic_start(struct pnx4008_dsp *dsp)
++{
++	return dsp->voice ? pnx4008_dsp_uplink_start(dsp) : pnx4008_dsp_capture_start(dsp);
++}
++
++static void pnx4008_dsp_mic_stop(struct pnx4008_dsp *dsp)
++{
++	if (dsp->voice)
++		pnx4008_dsp_uplink_stop(dsp);
++	else
++		pnx4008_dsp_capture_stop(dsp);
++}
++
+ static const struct snd_pcm_hardware pnx4008_dsp_capture_hw = {
+ 	.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
+ 		SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER,
+@@ -1525,7 +1644,7 @@ static int pnx4008_dsp_capture_close(struct snd_pcm_substream *substream)
+ 	pnx4008_dsp_timer_sync(dsp);
+ 	mutex_lock(&dsp->power_lock);
+ 	dsp->capture = NULL;
+-	pnx4008_dsp_capture_stop(dsp);
++	pnx4008_dsp_mic_stop(dsp);
+ 	pnx4008_dsp_amps_on(dsp);
+ 	mutex_unlock(&dsp->power_lock);
+ 	cpu_latency_qos_remove_request(&dsp->cap_qos);
+@@ -1544,8 +1663,8 @@ static int pnx4008_dsp_capture_open(struct snd_pcm_substream *substream)
+ 		return -ENODEV;
+ 	cancel_delayed_work_sync(&dsp->standby_work);
+ 	mutex_lock(&dsp->power_lock);
+-	if (dsp->source != SOURCE_PCM || dsp->route == ROUTE_EARPIECE) {
+-		ret = -EBUSY;		/* line in is the FM radio's, or off for the earpiece */
++	if (dsp->source != SOURCE_PCM) {
++		ret = -EBUSY;		/* line in is the FM radio's */
+ 		goto unlock;
+ 	}
+ 	dsp->capture = substream;	/* amplifiers off if nothing plays */
+@@ -1556,16 +1675,17 @@ static int pnx4008_dsp_capture_open(struct snd_pcm_substream *substream)
+ 	else
+ 		pnx4008_dsp_amps_on(dsp);
+ 	if (!ret) {
+-		ret = pnx4008_dsp_capture_start(dsp);
++		ret = pnx4008_dsp_mic_start(dsp);
+ 		/* while playing, the poll timer acknowledges the semaphore: no check then */
+ 		if (!ret && !READ_ONCE(dsp->running) &&
+ 		    readw_poll_timeout(dsp->apbp + APBP_SEM, v, v & CAPTURE_SEM, 1000, 100000) &&
+ 		    !READ_ONCE(dsp->running)) {
+-			dev_warn(dsp->dev, "the DSP does not capture\n");
++			dev_warn(dsp->dev, "the DSP does not capture%s\n",
++				 dsp->voice ? " (is the modem's PCM link on?)" : "");
+ 			ret = -EIO;
+ 		}
+ 		if (ret)
+-			pnx4008_dsp_capture_stop(dsp);
++			pnx4008_dsp_mic_stop(dsp);
+ 		else
+ 			msleep(20);	/* the input's switch-on click is in the first halves */
+ 	}
+-- 
+2.53.0
+

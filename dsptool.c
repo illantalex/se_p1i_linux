@@ -700,7 +700,7 @@ int main(int argc, char **argv)
 		int i;
 
 		for (i = 0; i < 6; i++)
-			h[i] = strtoul(argv[3 + i], NULL, 0);
+			h[i] = strtoul(argv[3 + i], NULL, 16);	/* hex, with or without 0x */
 		return fev(map_shared(fd, strtoul(argv[2], NULL, 0)), h,
 			   argc > 9 && !strcmp(argv[9], "swap")) ? 1 : 0;
 	} else if (!strcmp(argv[1], "sem") && (argc == 3 || argc == 4)) {
