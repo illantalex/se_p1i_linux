@@ -1693,6 +1693,26 @@ The voice gets through at both volumes, weaker than without beeps. How much of t
 be told from this run: the user counted fast, had reached 24 when volume 20 began, paused and then went on.
 One run, with steady 1000 Hz beeps; not tested: speech from the other side, and the phone at the ear.
 
+**With the phone at the ear** (`rom_dump/mic/speech.sh`, `rec213/speech_rec.wav`; a computer voice in the
+earpiece, peak 14000): the user followed its prompts at volumes 2, 4 and 6. While it talked and the user
+listened, the recording stayed at the noise floor (rms 13): no echo. The user's answers are clear.
+
+The user also paused where both were to talk, so that part says nothing.
+
+**Both sides at once** (`rom_dump/mic/near.sh`, `rec213/near_rec.wav`): the PC's loudspeaker played the same
+12 s of speech four times, 20 to 30 cm from the phone on the table, processing on.
+
+| Round | Earpiece | Speech in the recording, rms | Against round 1 |
+|---|---|---|---|
+| 1 | silent | 1053 | |
+| 2 | other voice, volume 6 | 1072 | +0.2 dB |
+| 3 | silent | 1010 | -0.4 dB |
+| 4 | other voice, volume 2 | 1014 | -0.3 dB |
+
+The processing does not lower the near voice while the other side talks, and in the speech's pauses the
+other voice does not show up either (rms 11 to 14). Not tested: louder than volume 6, and at the ear, where
+more of the earpiece's sound may reach the microphone.
+
 Open: small buffers under CPU load.
 
 ## 12.38 The earpiece setup in 3.6 s, and how the modem's line has to be handled (2026-12-25)
