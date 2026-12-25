@@ -1713,8 +1713,6 @@ The processing does not lower the near voice while the other side talks, and in 
 other voice does not show up either (rms 11 to 14). Not tested: louder than volume 6, and at the ear, where
 more of the earpiece's sound may reach the microphone.
 
-Open: small buffers under CPU load.
-
 ## 12.38 The earpiece setup in 3.6 s, and how the modem's line has to be handled (2026-12-25)
 
 `ear-path.sh on` took 36 s: `p1imodem raw` listened a fixed 4 s after each of the six requests, and the
@@ -1740,6 +1738,26 @@ a wake-up. The 65 ms and more in older logs were `p1imodem`'s own 50 ms with the
 
 `p1ibat` does not wait for CTS high either, it only leaves 0.3 s between frames; `p1imodem raw`, so also
 `mic-loop.sh`, is unchanged.
+
+## 12.39 Small buffers for calls (kernel #216, 2026-12-25)
+
+Recording and playback at once on the `Earpiece` route, blocks of 5 ms (40 samples), silence played.
+`rom_dump/mic/callbuf.c` works like a call: it reads a block, writes a block, and logs the driver's sample
+counters. Load for 10 of the 20 s: a busy loop, steady card writes and an ssh login from the PC.
+
+| Buffer | Dropouts | Longest time between two blocks |
+|---|---|---|
+| 20 ms | none in 4001 rounds | 9.7 ms before the load, 12.5 ms during it |
+| 10 ms | 3 while recording, 1 at the start of the playback | 9.8 ms before the load, 9.0 ms during it |
+
+- **20 ms is enough, at normal priority.** `aplay` with `arecord` had no dropout either at 20 to 160 ms, with
+  the same load (3 s each) or an ssh login (14 s). At real-time priority single dropouts came in runs where
+  the second program was started meanwhile; not looked into, as it is not needed.
+- The driver loses nothing itself: with 20 ms its counters stay within 5 samples of the clock over the load
+  (a lost 5 ms block would be 40), at 8000.0 samples a second in both directions.
+- The dropouts with music (12.33) were the player's: it decoded on the same CPU and fed a pipe.
+
+Not tested: a program that also encodes and decodes speech, and the network.
 
 ## 13. File map
 
