@@ -1759,6 +1759,24 @@ counters. Load for 10 of the 20 s: a busy loop, steady card writes and an ssh lo
 
 Not tested: a program that also encodes and decodes speech, and the network.
 
+## 12.40 CPU time of the Opus codec (2026-12-25)
+
+`rom_dump/mic/opusbench.c`: 8 s of synthetic speech encoded and decoded on the phone (ARM926, no audio
+running), CPU time as a share of real time, 20 ms frames:
+
+| Rate, bit rate | Complexity | Encode | Decode | Sum | Longest encode |
+|---|---|---|---|---|---|
+| 8 kHz, 12 kbit/s | 0 | 12.9% | 2.3% | 15.2% | 3.2 ms |
+| 8 kHz, 12 kbit/s | 5 | 24.6% | 2.4% | 27.0% | 5.6 ms |
+| 8 kHz, 12 kbit/s | 9 | 35.3% | 2.4% | 37.7% | 9.3 ms |
+| 16 kHz, 20 kbit/s | 0 | 20.9% | 3.8% | 24.7% | 6.3 ms |
+| 16 kHz, 20 kbit/s | 5 | 44.2% | 4.1% | 48.3% | 11.2 ms |
+| 48 kHz, 24 kbit/s | 0 | 32.4% | 11.9% | 44.3% | 8.5 ms |
+
+The earpiece and the microphone work at 8 kHz, so the first rows are the ones that count. Debian's `libopus`
+(0.10.1, on the phone already) is as fast as a fixed-point build of 1.5.2 for the ARM926. Not measured:
+encryption, the network and the audio at the same time.
+
 ## 13. File map
 
 | Path | Relevance |
