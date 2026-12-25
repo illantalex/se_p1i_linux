@@ -36,7 +36,7 @@ panel itself, so it relies on starting from Symbian.
 
 | Path | What |
 |---|---|
-| `patches/` | The kernel changes, 92 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
+| `patches/` | The kernel changes, 97 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
 | `p1i.config` | Kernel config fragment, applied with `KCONFIG_ALLCONFIG` on top of `allnoconfig` |
 | `dts/pnx4008-p1i.dts` | Board device tree (the copy to edit; `build.sh` syncs it into `linux/`) |
 | `dts/pnx4008-p1i-host.dts` | The same with the Fast-Port as USB host only (no switching) |
@@ -164,6 +164,16 @@ standby first; it stays awake while `FM` is selected.
     amixer -c 0 cset name='Audio Source' PCM              # before playing music again
 
 Playback is refused while `FM` is selected.
+
+The earpiece hangs on the modem's chip, so the modem is set up along with the route (nothing may be
+playing or recording meanwhile; needs `other/opa_apf.txt` from this start's handover):
+
+    /root/mic/ear-path.sh on
+    aplay -D plughw:0,0 speech.wav                        # 8 kHz mono, converted by plughw
+    mpg123 -m -r 8000 -e s16 -o alsa -a plughw:0,0 song.mp3
+    /root/mic/ear-path.sh off                             # back to the route before
+
+The microphone and the FM radio are refused while `Earpiece` is selected.
 
 ## Wi-Fi
 

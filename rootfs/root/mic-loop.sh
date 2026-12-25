@@ -17,6 +17,17 @@ set_() { req ./opa-setting.sh "$1" "$2"; }
 LINE=$(./opa-apf.sh) || exit 1
 OBJ=${LINE%% *}
 export OBJ
+# p1ibat stopped around all the requests
+. ./modem-line.sh
+case $1 in
+on|off)
+	if [ "$DRY" != 1 ]; then
+		trap line_give EXIT
+		trap 'exit 1' INT TERM
+		line_take || exit 1
+	fi
+	;;
+esac
 case $1 in
 on)
 	req ./opa-profile.sh auto /ifs/settings/acoustic/farfield_hq_rec.apf

@@ -87,7 +87,7 @@ if [ "$DRY" = 1 ]; then
 	exit 0
 fi
 
-BAT=$(pidof p1ibat)
-[ -n "$BAT" ] && kill $BAT && sleep 0.5
+. "$(dirname "$0")/modem-line.sh"
+line_take || exit 1
 p1imodem raw 16 00 $PDU
-if [ -n "$BAT" ]; then p1ibat; fi
+line_give

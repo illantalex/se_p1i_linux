@@ -1320,8 +1320,273 @@ The driver was not ready for such a handover (kernel #199):
 
 Kernel #202 (patch 0096; `rom_dump/mic/t202.sh`, `tn.py`): the tone from the speaker is 1370 to 1376 in the
 recording on a fresh DSP, after FM, in a second capture and after FM and a standby. Speech
-recorded with `arecord` is clear by ear (`mic_202_linux_only.wav`). The FM radio itself was not
-listened to on #202.
+recorded with `arecord` is clear by ear (`mic_202_linux_only.wav`). The FM radio sounds
+fine on #202 with the headphones and with the speaker.
+
+## 12.26 The earpiece path in Symbian's binaries (2026-12-24)
+
+`M3SAudioDevMgr.dll` has a class per DSP and modem command; its DSP commands are numbered
+requests to `dspcontrolldd.ldd` (request switch at `0xf83740e0`), which builds the messages.
+
+**DSP side.** `CDspCmd_SetDacControl` is request 13: the Central Repository's DACSelect and a
+flag for the second output, made into message 70 at `0xf8373e10`:
+
+| DACSelect | first halfword | output |
+|---:|---:|---|
+| 2 | `0x0201` | headphones (as in the traces and our driver) |
+| 3 | `0x0200` | |
+| 4 | `0x0500` | |
+| 5 | **`0x1500`** | **handset** |
+| 6 | `0x2500` | |
+
+The second halfword is `0x0001`, or `0x0101` with the second output (the rear speaker). So the
+earpiece is output type 5, slot 1: answers question 1 of 3.4 as far as the DSP goes. The FEV is
+the primary path's, as for the headphones. That type 5 is the PCM2 link is inferred: Bluetooth
+(slot 0 in the repository's enum) is the only other user.
+
+**Modem side.** The audio manager's common set-up (`M3SAudioDevMgr.dll` `0x2a10`) is, in order:
+profile load, trims, mutes, call volume, `SetupMpPcm`, `POWER_ON`, `HIFI_ALOOP`, then the
+downlink and uplink channels. Each step asks the power manager first whether its state changes:
+
+- `SetupMpPcm`, method 34: the `u8` is 1 = on, 0 = off (6.3's unknown mode). Needed when the
+  route's field at `+0x278` is 2; `POWER_ON` too, or for a recording from line in.
+- `HIFI_ALOOP` only for a recording from source 4, line in: as in the microphone traces, which
+  also have no method 34.
+- The channels (method 19) only for two ranges of client types; not needed for playback as such.
+- Method 34 goes to the audio manager's own `IAudioDevice`, the one method 35 is seen on:
+  session `6a502ca8` in all traces. Profiles and named settings go to the loader's (12.24).
+
+**DSP half tested** (#202, `rom_dump/mic/ear1.sh`, nothing sent to the modem): during a tone on the
+headphones route, message 6 with the outputs off, 70 `(0x1500, 1)` and 6 `(0x0080, 0x48b4)` are all
+answered with status 0, and the playback stops at once (`aplay`'s file position stands still); back
+on the speaker route it goes on at the normal pace. So type 5 has no clock of its own: it probably
+waits for the modem's PCM clock.
+
+**Modem half, first test:** `handset_play.apf`, method 34 `(0, 1)` and `POWER_ON 1` are answered
+with status 0, and then the DSP's type 5 output runs at the normal pace (off again: method 34
+`(0, 0)`, also status 0). So **method 34 starts the clock of that link**. But the user heard
+nothing at the earpiece (700 Hz, Playback Volume 4).
+
+What was left out: after each profile load Symbian also sends `SetApfUplinkMute` and
+`SetApfDownlinkMute`, **methods 27 and 28**, one `u8` each (`OpaClient.dll` `0xf80a080f`,
+`0xf80a0899`); the microphone traces have both with 0 = not muted, on session `6a502ca8`.
+`SetCallVolume` belongs to the call manager, the trims do not apply to `handset_play`.
+`rootfs/root/ear-path.sh on|off` sends the modem's side, now with the mutes off;
+`rom_dump/mic/ear2.sh` is the listening test.
+
+**Second test (`ear2.sh`):** with the mutes off, then with the FEV of `suzifev.h` (`0x4f94`), then
+with `RXPGA1` 7: every request status 0, normal pace, and still nothing the user could make out
+at volume 4.
+
+**Third test (`ear3.sh`):** the same with Playback Volume 4, 12, 25 and 50: silent at all four, so
+it is not the level; something in the set-up is missing or wrong, on either side of the link.
+
+## 12.27 Trace 2026-12-24: the service menu's earpiece tune is the modem's own
+
+`opawatch` while the service menu's hardware test played its tune, heard by the user
+(`rom_dump/mic/opa_watch_eartune.txt`, condensed by `watchdec.py`; the menu entry plays the loud
+speaker first, so the two may be mixed, but the profile is the handset's):
+
+| step | request |
+|---|---|
+| profile | `IAudioDevice` 21 `/ifs/settings/acoustic/handset_call.apf` (loader's session `6a5071c0`) |
+| downlink channel | `IAudioDevice` **19** (session `6a502ca8`), seen again every few tones |
+| each tone | `IToneManager` (`f7bf6bba`) 8 start, 9 stop; frequency in the `u16` at byte 6 (300 to 1000 Hz) |
+| end | method 35 `0`, `POWER_ON 0` |
+
+- No method 34: the tones are made in the modem, and neither the DSP nor its PCM link takes part.
+  So a DSP trace of this test would show nothing, and the trace does not say what Symbian's own
+  sound needs on the earpiece.
+- Method 19 on the wire, 22 bytes: `68791428 0000 00000000 ff fe 00 01000000 04000000 f4` (6.5's
+  downlink constants; the last byte is `0xf4`, not 0). The first word comes from the same callback
+  getter as method 21's `a1` (12.24), so it belongs to one boot: **do not replay it**.
+- Linux's failed tests (12.26) opened no downlink channel and used `handset_play.apf`. Whether
+  sound from the DSP needs the channel too is open.
+
+## 12.28 Test 2026-12-24: the modem's tone in the earpiece, from Linux
+
+`linuxhandover` now also writes `other/opa_chan.txt`: the audio manager's requesters for method 19
+(`M3SAudioDevMgr.dll`, vtables at page offsets `0x69c` downlink, `0x608` uplink), each with this
+boot's `ICBAudioChannel` callback (`+0x30`, its `+0x64`). On the October dump the rules give
+exactly one of each, both on the device with session `6a502ca8`.
+
+Method 19 needs one more message than the others:
+
+| dir | channel | message |
+|---|---|---|
+| tx | 22 | 8, session, id, stub, 0, 19, the 22 bytes of 12.27 with this boot's callback |
+| rx | 21 | **4**, session, the modem's id, 0, IID `70aad5d5...` (`IAudioChannel`), its stub |
+| tx | 21 | **5**, 0, the modem's id, a handle of this side's choice (Symbian: the proxy's address) |
+| rx | 22 | 9, 0, id, 8, 0, the handle |
+
+Then `IToneManager` 8 `(u32 handle, u16 0, u16 Hz, u16 0)` starts a tone and 9 stops it. With
+`handset_call.apf` and `POWER_ON 1` **the user heard the steady 500 Hz tone in the earpiece**.
+`ear-path.sh on` opens the channel this way.
+
+Closing (from `BServer.dll` `0xf8188050` and the October dump, tested): channel 21, type
+**10** `(session, request id = session, handle, stub)`, 20 bytes; the modem answers with type 11
+`(0, id, handle, stub, 0)`. `ear-path.sh close` does it. Type 15 closes a whole session: never for the audio manager's.
+
+The DSP's sound is still missing. In the same test (`rom_dump/mic/ear5.sh`) its type 5 output had
+no clock with the channel open; before, without a channel, it had the clock but was silent.
+Method 34 and `POWER_ON` once more with the channel open (`ear6.sh`, all status 0): still no clock.
+Then, in the same boot, the channel closed and `ear6.sh` again: 46494 frames/s with the link on, 0
+after switching it off. So **the open downlink channel keeps the link's clock off**, and the
+DSP's sound cannot go along with it: its silence has another cause.
+
+## 12.29 A Symbian app for the earpiece: `eartest.exe` (2026-12-24)
+
+`SemcVoIPAudioApi.dll` (4.2) has no route of its own: it opens a `CMdaAudioInputStream` and a
+`CMdaAudioOutputStream` with `SetPriority(0xe2b, 0)`, the audio manager's client type for VoIP
+(compared in `AudioResourceCtrl.dll`, `ZebraMMFDevSoundPlugin.dll` and `M3SAudioFramework.dll`).
+The handset's VoIP row has DACSelect 5 and `handset_call.apf` (3.4).
+
+**First run**, the same two streams opened directly: refused with -21 (`KErrAccessDenied`) and not
+one audio request to the modem (`rom_dump/mic/eartest1.log`, `opa_watch_eartest1.txt`). The library
+does more: it registers a VoIP call (`SemcEtel3rdPartyTelephonyApi.dll` 12, custom request
+`0xf4290`) and then the application's `SecureId` with it (7, `0xf4294`). Presumably the audio
+server checks for that.
+
+So `eartest.exe` (`linux_handover`) now goes through the library, whose interface was read off the
+binary. Export 1 is `NewL(input callback, output callback)`; the virtual functions after
+`CBase`'s:
+
+| offset | function |
+|---|---|
+| `0x0c` | version (1.1.16) |
+| `0x10`, `0x14` | register the call, release it |
+| `0x18` | start (input settings, output settings: rate, channels, FourCC) |
+| `0x1c` | open the streams (returns both pointers); each time only after a start |
+| `0x20` | close them (input, output) |
+| `0x24`, `0x28` | resume, stop (input, output) |
+
+It plays 500 Hz, then 900 Hz on and off, 5 s each. **Heard correctly in the earpiece** by the user.
+
+## 12.30 Trace 2026-12-24: Symbian's own sound on the earpiece
+
+`eartest.exe` through the library, once with `opawatch`, once with `dsptrace`
+(`rom_dump/mic/opa_watch_eartest2.txt`, `dsptrace_host_eartest2.txt`,
+`regprobe_dsptrace_eartest2.log`, `eartest2.log`). A reference for both sides.
+
+**Modem.** The watch only sees the last request in each reused buffer, but the remains date the rest:
+`handset_call.apf` loaded, method 34 `(0, 1)`, `POWER_ON 1`, **method 35 `u8 1`**, then mutes off
+(28 `0`). At the end `POWER_ON 0` and 34 `(0, 0)`. No method 19: no channel, as 12.28 found.
+
+**DSP** (message, p0, p1), in order; the FEV is written as six halfwords:
+
+| message | meaning |
+|---|---|
+| 3 `(2, 0)`, probably (seen: 3 `(1, 0)` before and after) | wake |
+| 85 `(1, 0)` | probably `CDspCmd_UplinkMute`: on |
+| 8 `(0, 0x0302)` | slot 3 (and 2) for the uplink |
+| 60 `(0x0300, 2)` | slot 3; probably `CDspCmd_SetDcAndS2M` (stereo to mono) |
+| 6, FEV `0020 2000 0400 0000 0000 05b0` | ARM_PCM1 uplink from the modem's PCM2 |
+| 31 `(7, 0x82c)` | gain block |
+| 8 `(0x0100, 0)` | **slot 1 on path B, the voice stream** (music has it on path A: `0x0201`) |
+| 60 `(0x0100, 2)`, 50 `(0x0100, 0)` | slot 1 |
+| 31 `(7, 0x84c)`, 70 `(0x1500, 1)` | gain; output type 5 as in 12.26 |
+| 6, FEV `0020 2100 0680 4988 0000 05f0` | ARM_PCM1 on the voice stream, primary path, with the uplink |
+| 31 `(7, 0x82c)`, 85 `(0, 0)` | gain, uplink mute off |
+
+The gain blocks lie 16 bytes apart, `0x81c` + `0x10` per slot: `0x82c` slot 1 (gain `0x1ca8` here),
+`0x83c` slot 2 (line in), `0x84c` slot 3. The microphone comes in digitally on PCM2 (FEV halfword 1
+bit `0x2000`), not over line in.
+
+So Linux's silent attempts (12.26) differ in the profile, method 35, the music path instead of the
+voice path, and messages 50 and 60. `rom_dump/mic/ear7.sh` adds them one after the other.
+
+## 12.31 The earpiece plays from Linux (2026-12-24)
+
+`rom_dump/mic/ear8.sh`: groups of three beeps heard. The modem as Symbian's (12.30, by
+`rootfs/root/ear-path.sh on`, no channel), the DSP's voice stream, volume 22 % as Symbian's.
+`ear7.sh` had failed for two reasons, both in what the DSP expects of the voice stream:
+
+- **Message 7 `(0x0008, 0)` first.** After the driver's 7 `(0x0408, 0)` (line in on slot 2) the DSP
+  refuses 8 `(0x0100, 0)` with status 4, whatever the FEV; after 7 `(0x0008, 0)` it accepts it.
+- **8 kHz mono**, message 46 `(0x1000, 0x100)`. In stereo the DSP takes nothing. In mono it takes
+  halves of 40 samples (80 bytes, 5 ms, as the raw capture's), at area + 0 and + 80: 200 a second,
+  with and without the modem's clock. The driver's 1008-byte halves are wrong there; the test files
+  were laid out around that (600 Hz repeats every 10 ms, so both halves stay the same).
+
+The order that worked, with the stream running and the outputs off (FEV all zero): 7 `(8, 0)`,
+46 `(0x1000, 0x100)`, 8 `(0x100, 0)`, gain block at `0x82c` = `1ca80000 000005f1 3fff4000 00000000`
+(32-bit words), 60 `(0x100, 2)`, 50 `(0x100, 0)`, 70 `(0x1500, 1)`, FEV
+`0 0100 0280 4988 0 0`, 31 `(7, 0x82c)`. Without the gain block, 60, 50 and 31 there was only a
+pop; which of them matters was not tested apart.
+Back to music: FEV zero, 60 `(0x100, 0)`, 7 `(0x408, 0)`, 46 `(0x1000, rate)`, 8 `(0x201, 0)`,
+70 and the FEV of the route.
+
+## 12.32 The driver's Earpiece route (kernel #203), and a modem hang (2026-12-24)
+
+"Playback Route" has a third value, Earpiece: the driver does 12.31's sequence itself, the PCM
+device is 8 kHz mono there (halves of 80 bytes; `plughw:0,0` converts), "Playback Volume" goes to
+the voice block (`0x82c`). The route only changes from or to it while nothing is open; capture and
+the FM radio are refused on it (both need line in and another modem profile).
+`ear-path.sh on` / `off` sets the modem up and then the route, and back.
+
+Tested through kexec without the modem: the route both ways, the refusals, playback on headphones
+and speaker afterwards at 48 and 44.1 kHz. **In the same modem session the modem hung** in the
+first `ear-path.sh on` after the kexec: the profile, 27 and 28 answered (28 after 0.65 s, usually
+0.2 s), method 34 not, and nothing since, not even the LED count. The requests and their values were
+the same as in the three runs earlier in this modem session. Cause unknown; candidates: the fourth
+profile load in one modem session, the kexec in between, or the output to the link switched on and
+off without the modem's clock just before (`voice2.sh` had done that without harm).
+
+After a fresh Symbian boot and a plain handover to #203 all of it works with the modem
+(`rom_dump/mic/ear9.sh`, `ear10.sh`): `ear-path.sh on` and `off` all status 0, 4 s of sound in 4.1 s,
+the same after a standby, the route refused while playing, headphones and speaker normal afterwards.
+**Beeps played with plain `aplay` heard in the earpiece** (volume 22, file peak 8000). About when the
+modem is switched on there is one pop. Still open: the hang's cause, and the microphone at the
+same time (digital over PCM2, 12.30).
+
+## 12.33 The modem hangs during ear-path.sh on: probably frames sent before it is awake (2026-12-25)
+
+A second hang, on the third `ear-path.sh on` after a plain handover, without a kexec (so 12.32's kexec
+is not the cause, nor a fixed number of profile loads: it was the fourth the first time). Both logs
+have the same sign: one request goes out after 0.62 to 0.65 s instead of 0.20 s, its reply is slow,
+and the next one gets none.
+
+`opa.sh` stopped p1ibat for each request, waited a fixed 0.5 s and started it again. After every start
+p1ibat sends three frames of its own (battery record, both LEDs off) and only quits between them:
+measured up to 0.63 s right after a start, more when the modem is slow to wake up (up to 0.5 s per
+frame), as after a profile load. So p1ibat could still be sending when `p1imodem` started. Two frames
+a few ms apart are known to hang the modem's frame handling (`p1ibat.c`, 2026-11-03). It fits, but is not
+proven; the hang of 12.17 had the same sign (1.4 s) and may not have been the old `a1`'s fault. The rule
+about `a1` stays.
+
+Fix: `rootfs/root/modem-line.sh`: p1ibat stopped once around a whole sequence (`ear-path.sh`,
+`mic-loop.sh`), going on only once it is gone, plus 0.5 s. To confirm: `ear-path.sh on` / `off` many times in
+one modem session.
+
+**That was not it, or not all:** in the next session the first `on` hung with p1ibat stopped
+(`rom_dump/mic/earhang3.log`): profile sent at 0.624 s, answered after 1.3 s, then method 27 unanswered,
+but `02 00 00` on channel 0 = CAIF control LINK_ERR: the modem complains about the link. Found with it hung:
+
+- The modem still sends: a notification (object 4, method 8) comes after our frames. It
+  answers no request and no CAIF enumerate, so it no longer takes in what we send. 80 more LED
+  requests (2.7 KB) did not bring it back.
+- Not STOP mode (`pnx4008_idle` stops = 0, USB in) and not a frozen program: `stall.c` found no gap over
+  20 ms with card writes and p1ibat restarts. So the extra 0.42 s was either bytes from the modem without
+  a pause, which `p1imodem` dropped silently, or something that only happens during the sequence.
+- `p1imodem` sent 0.2 s after lifting the break without looking at CTS; p1ibat waits for it. A modem
+  too busy to wake up in time would miss the start of a frame. Changed: it waits for CTS (up to 3 s,
+  else sends nothing), and prints dropped bytes, line errors, freezes and late wake-ups.
+
+**With that `p1imodem`, six rounds on / off in one session all passed** (`earcycle.sh 6`, 7.5 min, logs
+`rom_dump/mic/cycles4/`), and the modem still answered. Before, 3 of 8 `on` hung it. Good evidence,
+not proof.
+
+The freeze monitor saw six gaps of 628 to 643 ms in that session (uptime 116 to 134 s and 498 s), at
+real-time priority too, one inside a request, without harm there. The late sends of all three hangs
+(0.621, 0.624, 0.649 s) fit one such gap right at the start of the 0.2 s wait. Not known: whether the phone
+stands still or its clock jumps ahead. With a jump the 0.2 s were hardly any time, and the frame went out
+before the modem was awake, which is what the CTS wait prevents. A standstill in the middle of a frame
+is not prevented. Not the cause: uncached card reads (50 ms at most), an idle phone (no gap in 52 s).
+To tell them apart: compare with another clock (the PC's over ssh; HSTIM is gated off) during `earcycle.sh`.
+
+**Music in the earpiece** (user, the same day): clean with `mpg123` at 8 kHz mono. Dropouts came with
+"underrun occurred" from the player while ssh logins kept the CPU busy (a login takes up to 10 s
+then): the player starved, not the DSP. For calls, with small buffers, this will matter more.
 
 ## 13. File map
 

@@ -116,12 +116,42 @@ static void handle_payload(const uint8_t *p, int n)
 		setup_reply = p[1] & 0x10 ? -2 : p[n - 1];
 }
 
+/*
+ * Bytes that belong to no valid frame, for the experiments' logs: their number, the line status
+ * bits seen with them (0x02 overrun, 0x04 parity, 0x08 framing, 0x10 break) and the first ones.
+ */
+static unsigned int rx_bytes, junk_bytes, lsr_seen;
+static uint8_t junk[256];
+
+static void report_junk(void)
+{
+	unsigned int i;
+
+	if (!junk_bytes && !(lsr_seen & 0x1e))
+		return;
+	printf("%8.3f %u bytes received, %u in no valid frame, line status %02x:", now(), rx_bytes,
+	       junk_bytes, lsr_seen);
+	for (i = 0; i < junk_bytes && i < sizeof(junk); i++)
+		printf(" %02x", junk[i]);
+	printf("\n");
+	rx_bytes = junk_bytes = lsr_seen = 0;
+}
+
+static int rx_ready(void)
+{
+	uint32_t lsr = u3[U16_LSR / 4];
+
+	lsr_seen |= lsr & 0x1e;
+	return lsr & U16_LSR_DR;
+}
+
 static void handle_byte(uint8_t c)
 {
 	static uint8_t buf[600];
 	static int len;
 	int flen;
 
+	rx_bytes++;
 	buf[len++] = c;
 	for (;;) {
 		if (len < 2)
@@ -137,6 +167,9 @@ static void handle_byte(uint8_t c)
 				continue;
 			}
 		}
+		if (junk_bytes < sizeof(junk))
+			junk[junk_bytes] = buf[0];
+		junk_bytes++;
 		len--;
 		memmove(buf, buf + 1, len);
 	}
@@ -149,11 +182,15 @@ static void handle_byte(uint8_t c)
  */
 static void receive(double seconds, int stop_on_setup)
 {
-	double end = now() + seconds, woke = 0;
+	double end = now() + seconds, woke = 0, start, slept = now();
 
-	while (now() < end) {
-		while (u3[U16_LSR / 4] & U16_LSR_DR)
+	while ((start = now()) < end) {
+		if (start - slept > 0.05)
+			printf("%8.3f this program was held up for %.3f s\n", start, start - slept);
+		while (rx_ready())
 			handle_byte(u3[U16_RBR / 4]);
+		if (now() - start > 0.05)
+			printf("%8.3f %.3f s of bytes without a pause\n", now(), now() - start);
 		if ((u3[U16_LCR / 4] & U16_LCR_BREAK) && !(gpio[0] & (1 << 5)) &&
 		    now() - woke > 0.5) {
 			uint32_t lcr = u3[U16_LCR / 4];
@@ -162,14 +199,42 @@ static void receive(double seconds, int stop_on_setup)
 			woke = now();
 			u3[U16_LCR / 4] = lcr & ~U16_LCR_BREAK;
 			for (t = now(); now() - t < 0.02; )
-				while (u3[U16_LSR / 4] & U16_LSR_DR)
+				while (rx_ready())
 					handle_byte(u3[U16_RBR / 4]);
 			u3[U16_LCR / 4] = lcr;
 		}
 		if (stop_on_setup && setup_reply != -1)
-			return;
+			break;
+		slept = now();
 		usleep(500);
 	}
+	report_junk();
+}
+
+/*
+ * The break off, then wait until the modem is awake: it pulls CTS (GPI_05) low. A frame sent
+ * before that loses its beginning, and the modem may answer nothing any more. At least 0.2 s,
+ * as this program always waited; 3 s without CTS: nothing is sent.
+ */
+static int wake_modem(uint32_t lcr)
+{
+	double t = now(), low = -1;
+
+	u3[U16_LCR / 4] = lcr & ~U16_LCR_BREAK;
+	do {
+		receive(0.001, 0);
+		if (gpio[0] & (1 << 5))
+			low = -1;
+		else if (low < 0)
+			low = now() - t;
+	} while ((low < 0 || now() - t < 0.2) && now() - t < 3);
+	if (low > 0.05)
+		printf("%8.3f modem awake (CTS low) after %.3f s\n", now(), low);
+	if (low >= 0)
+		return 0;
+	u3[U16_LCR / 4] = lcr | U16_LCR_BREAK;
+	printf("%8.3f the modem does not wake up (no CTS): nothing sent\n", now());
+	return -1;
 }
 
 static void send_frame(const uint8_t *payload, int n)
@@ -292,8 +357,8 @@ int main(int argc, char **argv)
 			payload[n] = strtoul(argv[n + 2], NULL, 16);
 		/* restored at the end with the break on: the idle state (and replies need it) */
 		lcr = u3[U16_LCR / 4] | U16_LCR_BREAK;
-		u3[U16_LCR / 4] = lcr & ~U16_LCR_BREAK;
-		receive(0.2, 0);
+		if (wake_modem(lcr) < 0)
+			return 1;
 		send_frame(payload, n);
 		/* The modem answers control requests only once the break is back */
 		receive(0.05, 0);

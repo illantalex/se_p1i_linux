@@ -1,0 +1,418 @@
+From fa35d95c897fb76465c864dec3500cd6f25ec044 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Fri, 25 Dec 2026 10:02:55 +0100
+Subject: [PATCH] ALSA: arm: pnx4008-dsp: Earpiece as a third playback route
+
+The earpiece hangs on the modem's analog chip. Symbian plays to it, in a
+VoIP call, through the DSP's voice stream and a digital link to the modem.
+Do the same for a new value of Playback Route: slot 1 on the second path
+instead of the music path, output type 5 (message 70), and the volume in
+the voice stream's own gain block.
+
+The DSP takes that stream only in 8 kHz mono, in halves of 40 samples, so
+the PCM device has this format while the route is chosen, and the route
+changes from or to it only while no stream is open. It connects the slot
+only after message 7 has taken line in off slot 2, so the capture and the
+FM radio are refused on this route.
+
+User space sets the modem up first (rootfs/root/ear-path.sh in
+p1i_kernel): it clocks the link, without it playback there stops.
+
+Tested on the phone: beeps and music heard in the earpiece, 4 s of sound
+in 4.1 s, also after a standby; headphones and speaker unchanged
+afterwards at 44.1 and 48 kHz.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sound/arm/pnx4008-dsp.c | 190 ++++++++++++++++++++++++++++++++++------
+ 1 file changed, 162 insertions(+), 28 deletions(-)
+
+diff --git a/sound/arm/pnx4008-dsp.c b/sound/arm/pnx4008-dsp.c
+index 49193fe19..4cb3dad7a 100644
+--- a/sound/arm/pnx4008-dsp.c
++++ b/sound/arm/pnx4008-dsp.c
+@@ -63,6 +63,14 @@
+  * filled (the one that changed since the last; the other holds at most the first samples of
+  * the next). Playback and capture run together (not with the FM radio, which needs line in).
+  * The modem's loop is not set here: without it the capture runs and is silent.
++ *
++ * Earpiece: it hangs on the modem's analog chip as well. The third route plays through the
++ * DSP's voice stream (slot 1 on the second path) to its digital link to the modem, as Symbian
++ * does for a VoIP call. That stream is 8 kHz mono in halves of 40 samples, so the PCM device
++ * has that format while the route is chosen, and the route only changes while it is closed.
++ * The modem has to be set up for it by user space first (profile, PCM link, POWER_ON): it
++ * clocks the link, and without that clock the stream stops. Not together with the capture or
++ * the FM radio yet: both need line in and other settings in the modem.
+  */
+ 
+ #include <linux/delay.h>
+@@ -113,6 +121,16 @@
+ #define MSG_STREAM_RATE	46	/* area offset, rate index */
+ #define MSG_SRC_TABLE	49	/* resampling filter table, 0 */
+ #define STREAM_AREA	0x1000	/* shared buffer offset of area 0 */
++/* The voice stream (earpiece); names of 50 and 60 unknown, as Symbian sends them for slot 1 */
++#define MSG_VOICE50	50	/* slot in the high byte, 0 */
++#define MSG_VOICE60	60	/* slot in the high byte, 2 (0: off) */
++#define SLOT_VOICE	0x0100	/* slot 1 in the high byte: also its place on path B */
++#define SLOT_TYPES_VOICE 0x0008	/* message 7: only slot 1; with slot 2 = 4 message 8 fails */
++#define VOICE_FORMAT	0x100	/* message 46: 8 kHz mono */
++#define VOICE_HALF_BYTES 80	/* 40 samples, 5 ms */
++#define VOICE_BUFFER_MAX (32 * 1024)	/* 2 s */
++#define OUTPUT_EARPIECE	0x1500	/* message 70: output type 5, the link to the modem */
++#define GAIN_VOICE_SHARED 0x82c	/* slot 1's gain block for message 31 */
+ 
+ /* Symbian's DSP modules in SDRAM, offsets in the reserved area at 0x81050000 */
+ #define FW_CODEC	"p1i-dsp/DspCodecModule.bin"
+@@ -229,7 +247,9 @@ struct pnx4008_dsp {
+ 	struct hrtimer timer;
+ 	spinlock_t lock;
+ 	unsigned int half;		/* half the DSP takes next */
++	unsigned int half_bytes;	/* HALF_BYTES or VOICE_HALF_BYTES */
+ 	unsigned int pos;		/* bytes into the ALSA buffer */
++	unsigned int period;		/* bytes since the last period */
+ 	bool running;
+ 	struct mutex msg_lock;		/* command/reply registers */
+ 	unsigned int rate;		/* the stream's input rate on the DSP */
+@@ -241,7 +261,8 @@ struct pnx4008_dsp {
+ 	void __iomem *audio;		/* audio block codec registers, NULL if not mapped */
+ 	void __iomem *codec_input;	/* audio block +0x7c, NULL if not mapped */
+ 	struct gpio_desc *dac_gpio, *spk_gpio, *hp_gpio;	/* optional */
+-	unsigned int route;		/* ROUTE_SPEAKER or ROUTE_HEADPHONES */
++	unsigned int route;		/* ROUTE_SPEAKER, _HEADPHONES or _EARPIECE */
++	bool voice;			/* slot 1 is the voice stream (earpiece) */
+ 	unsigned int volume;		/* percent of the DSP's full output gain */
+ 	bool line_in;			/* line in runs (Symbian's FM radio, or ours) */
+ 	bool can_sleep;			/* the restart works: standby allowed */
+@@ -262,7 +283,7 @@ struct pnx4008_dsp {
+ };
+ 
+ enum { SOURCE_PCM, SOURCE_FM };
+-enum { ROUTE_SPEAKER, ROUTE_HEADPHONES };
++enum { ROUTE_SPEAKER, ROUTE_HEADPHONES, ROUTE_EARPIECE };
+ 
+ static unsigned int standby_delay = 10;
+ module_param(standby_delay, uint, 0644);
+@@ -414,13 +435,14 @@ static void pnx4008_dsp_load_modules(struct pnx4008_dsp *dsp)
+ 	}
+ }
+ 
+-/* Copy the next period of the ALSA buffer into the half the DSP takes next. */
++/* Copy the next half from the ALSA buffer into the half the DSP takes next. */
+ static void pnx4008_dsp_fill(struct pnx4008_dsp *dsp, struct snd_pcm_runtime *runtime)
+ {
+-	void __iomem *half = dsp->area + dsp->half * HALF_BYTES;
++	void __iomem *half = dsp->area + dsp->half * dsp->half_bytes;
+ 
+-	memcpy_toio(half, runtime->dma_area + dsp->pos, HALF_BYTES);
+-	dsp->pos += HALF_BYTES;
++	memcpy_toio(half, runtime->dma_area + dsp->pos, dsp->half_bytes);
++	dsp->pos += dsp->half_bytes;
++	dsp->period += dsp->half_bytes;
+ 	if (dsp->pos >= snd_pcm_lib_buffer_bytes(dsp->substream))
+ 		dsp->pos = 0;
+ 	dsp->half ^= 1;
+@@ -468,9 +490,15 @@ static enum hrtimer_restart pnx4008_dsp_poll(struct hrtimer *timer)
+ 	if (sem)
+ 		apbp_wr(dsp, APBP_PCLEAR, sem);	/* others are Symbian's notifications */
+ 	if (dsp->running && (sem & STREAM_SEM)) {
++		unsigned int period = frames_to_bytes(substream->runtime,
++						      substream->runtime->period_size);
++
+ 		pnx4008_dsp_fill(dsp, substream->runtime);
+ 		pnx4008_dsp_psem(dsp, STREAM_SEM);
+-		elapsed = true;
++		if (dsp->period >= period) {
++			dsp->period -= period;
++			elapsed = true;
++		}
+ 	}
+ 	if (dsp->cap_running && (sem & CAPTURE_SEM)) {
+ 		unsigned int period = frames_to_bytes(capture->runtime,
+@@ -516,9 +544,27 @@ static const struct snd_pcm_hardware pnx4008_dsp_hw = {
+ 	.periods_max = PERIODS_MAX,
+ };
+ 
++/* The voice stream's format, while the route is the earpiece */
++static const struct snd_pcm_hardware pnx4008_dsp_voice_hw = {
++	.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
++		SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER,
++	.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	.rates = SNDRV_PCM_RATE_8000,
++	.rate_min = 8000,
++	.rate_max = 8000,
++	.channels_min = 1,
++	.channels_max = 1,
++	.buffer_bytes_max = VOICE_BUFFER_MAX,
++	.period_bytes_min = VOICE_HALF_BYTES,
++	.period_bytes_max = VOICE_BUFFER_MAX / 2,
++	.periods_min = 2,
++	.periods_max = VOICE_BUFFER_MAX / VOICE_HALF_BYTES,
++};
++
+ static int pnx4008_dsp_open(struct snd_pcm_substream *substream)
+ {
+ 	struct pnx4008_dsp *dsp = snd_pcm_substream_chip(substream);
++	bool voice = false;
+ 	int ret = 0;
+ 
+ 	cancel_delayed_work_sync(&dsp->standby_work);
+@@ -529,13 +575,15 @@ static int pnx4008_dsp_open(struct snd_pcm_substream *substream)
+ 		ret = pnx4008_dsp_wake(dsp);
+ 	if (!ret) {
+ 		dsp->substream = substream;
++		voice = dsp->voice;	/* the route keeps the format from here on */
++		dsp->half_bytes = voice ? VOICE_HALF_BYTES : HALF_BYTES;
+ 		pnx4008_dsp_amps_on(dsp);	/* off while only the microphone was in use */
+ 	}
+ 	mutex_unlock(&dsp->power_lock);
+ 	if (ret)
+ 		return ret;
+ 
+-	substream->runtime->hw = pnx4008_dsp_hw;
++	substream->runtime->hw = voice ? pnx4008_dsp_voice_hw : pnx4008_dsp_hw;
+ 	/*
+ 	 * No direct run idle (13 MHz bus) while playing: the DSP's own reads of the stream
+ 	 * and its outputs crackle with the slow bus (pnx4008-idle checks the CPU latency
+@@ -543,14 +591,18 @@ static int pnx4008_dsp_open(struct snd_pcm_substream *substream)
+ 	 */
+ 	cpu_latency_qos_add_request(&dsp->qos, 0);
+ 	/*
+-	 * Whole periods only: the poll copies one period at a time and wraps at the buffer's
+-	 * end, so a buffer of e.g. 507.5 periods (aplay -B 2900000) had it read past the end
++	 * Whole periods, of whole halves: the poll copies one half at a time and wraps at the
++	 * buffer's end, so a buffer of e.g. 507.5 periods (aplay -B 2900000) had it read past the end
+ 	 * of the vmalloc buffer (a fault in the timer interrupt: panic).
+ 	 */
+ 	ret = snd_pcm_hw_constraint_integer(substream->runtime, SNDRV_PCM_HW_PARAM_PERIODS);
+ 	if (!ret)
+ 		ret = snd_pcm_hw_constraint_list(substream->runtime, 0, SNDRV_PCM_HW_PARAM_RATE,
+ 						 &pnx4008_dsp_rate_list);
++	if (ret >= 0 && voice)
++		ret = snd_pcm_hw_constraint_step(substream->runtime, 0,
++						 SNDRV_PCM_HW_PARAM_PERIOD_BYTES,
++						 VOICE_HALF_BYTES);
+ 	if (ret < 0) {
+ 		cpu_latency_qos_remove_request(&dsp->qos);
+ 		dsp->substream = NULL;
+@@ -579,7 +631,9 @@ static int pnx4008_dsp_prepare(struct snd_pcm_substream *substream)
+ 		return -EBUSY;
+ 	}
+ 	dsp->pos = 0;
+-	return pnx4008_dsp_set_rate(dsp, substream->runtime->rate);
++	dsp->period = 0;
++	/* the voice stream's format is set with the route */
++	return dsp->voice ? 0 : pnx4008_dsp_set_rate(dsp, substream->runtime->rate);
+ }
+ 
+ static int pnx4008_dsp_trigger(struct snd_pcm_substream *substream, int cmd)
+@@ -753,8 +807,8 @@ static int pnx4008_dsp_source_put(struct snd_kcontrol *kctl, struct snd_ctl_elem
+ 	/* a DSP in standby is restarted first (FM keeps it awake, PCM lets it sleep again) */
+ 	cancel_delayed_work_sync(&dsp->standby_work);
+ 	mutex_lock(&dsp->power_lock);
+-	if (dsp->capture)
+-		ret = -EBUSY;		/* line in is the microphone's */
++	if (dsp->capture || dsp->route == ROUTE_EARPIECE)
++		ret = -EBUSY;		/* line in is the microphone's, or has no way out */
+ 	else if (dsp->mic_left)
+ 		ret = pnx4008_dsp_mic_left_stop(dsp);
+ 	else
+@@ -903,10 +957,10 @@ static void pnx4008_dsp_amps(struct pnx4008_dsp *dsp, int dac, int spk, int hp)
+ /* The route's amplifier on, unless only the microphone is in use */
+ static void pnx4008_dsp_amps_on(struct pnx4008_dsp *dsp)
+ {
+-	bool hp = dsp->route == ROUTE_HEADPHONES;
+ 	bool on = !dsp->capture || dsp->substream;
+ 
+-	pnx4008_dsp_amps(dsp, on, on && !hp, on && hp);
++	pnx4008_dsp_amps(dsp, on, on && dsp->route == ROUTE_SPEAKER,
++			 on && dsp->route == ROUTE_HEADPHONES);
+ }
+ 
+ /* The FEV: the source halfword as it is, the route halfwords given; message 6. */
+@@ -949,26 +1003,97 @@ static int pnx4008_dsp_set_gain(struct pnx4008_dsp *dsp)
+ 	bool mic = dsp->capture_live || dsp->mic_left;
+ 	bool hp = dsp->route == ROUTE_HEADPHONES;
+ 
++	/* The voice stream's own block, as Symbian's; the gain is in its second halfword */
++	if (dsp->voice) {
++		pnx4008_dsp_shared32(dsp, GAIN_VOICE_SHARED,
++				     (0x7fff * dsp->volume / VOLUME_MAX) << 16);
++		pnx4008_dsp_shared32(dsp, GAIN_VOICE_SHARED + 4, 0x05f1);
++		pnx4008_dsp_shared32(dsp, GAIN_VOICE_SHARED + 8, 0x3fff4000);
++		pnx4008_dsp_shared32(dsp, GAIN_VOICE_SHARED + 12, 0);
++		return pnx4008_dsp_msg(dsp, MSG_GAIN, 7, GAIN_VOICE_SHARED);
++	}
+ 	pnx4008_dsp_shared32(dsp, GAIN_SHARED + 12, mic ? 0x7fff : 0);
+ 	pnx4008_dsp_shared32(dsp, hp ? 0x81c : 0x820, 0x7fff * dsp->volume / VOLUME_MAX);
+ 	return pnx4008_dsp_msg(dsp, MSG_GAIN, 7, GAIN_SHARED);
+ }
+ 
++/* All six halfwords of the FEV zero: no source, no outputs */
++static int pnx4008_dsp_fev_clear(struct pnx4008_dsp *dsp)
++{
++	void __iomem *fev = dsp->params + FEV_OFF;
++	unsigned int i;
++
++	for (i = 0; i < FEV_WORDS; i++)
++		writew(0, fev + 2 * i);
++	return pnx4008_dsp_msg(dsp, MSG_FEV, FEV_WORDS, FEV_SHARED_OFF);
++}
++
++/*
++ * Slot 1 from the music path to the voice stream and the link to the modem, as Symbian plays
++ * in a VoIP call (its uplink left out). The order matters: message 8 is refused unless
++ * message 7 has taken line in off slot 2, and the DSP takes no data in stereo.
++ */
++static int pnx4008_dsp_voice_start(struct pnx4008_dsp *dsp)
++{
++	int ret;
++
++	ret = pnx4008_dsp_fev_clear(dsp);
++	dsp->line_in = false;
++	dsp->rate = 0;
++	dsp->voice = true;
++	if (!ret)
++		ret = pnx4008_dsp_msg(dsp, MSG_SLOT_TYPE, SLOT_TYPES_VOICE, 0);
++	if (!ret)
++		ret = pnx4008_dsp_msg(dsp, MSG_STREAM_RATE, STREAM_AREA, VOICE_FORMAT);
++	if (!ret)
++		ret = pnx4008_dsp_msg(dsp, MSG_SLOT_PATH, SLOT_VOICE, 0);
++	if (!ret)
++		ret = pnx4008_dsp_msg(dsp, MSG_VOICE60, SLOT_VOICE, 2);
++	if (!ret)
++		ret = pnx4008_dsp_msg(dsp, MSG_VOICE50, SLOT_VOICE, 0);
++	if (!ret)
++		ret = pnx4008_dsp_msg(dsp, MSG_OUTPUTS, OUTPUT_EARPIECE, 0x0001);
++	writew(FEV_SRC_PCM_ONLY, dsp->params + FEV_OFF + 2);
++	if (!ret)
++		ret = pnx4008_dsp_fev_route(dsp, 0x0280, 0x4988);
++	return ret;
++}
++
++/* Slot 1 back on the music path, without outputs until the route sets them */
++static int pnx4008_dsp_voice_stop(struct pnx4008_dsp *dsp)
++{
++	int ret;
++
++	dsp->voice = false;
++	ret = pnx4008_dsp_fev_clear(dsp);
++	if (!ret)
++		ret = pnx4008_dsp_msg(dsp, MSG_VOICE60, SLOT_VOICE, 0);
++	if (!ret)
++		ret = pnx4008_dsp_set_source(dsp, SOURCE_PCM);
++	return ret;
++}
++
+ /*
+  * Speaker or headphones, the way Symbian switches during playback (regprobe trace
+  * 2026-10-18; it was audio-route.sh): amplifiers off, effect chain off, output muted, the
+  * output's filter coefficients (0x85c block, message 16) and 0x940, message 52, the
+  * outputs (message 70), the FEV of the route, unmuted, the output's gain (message 31),
+- * its amplifier on. DAC_ON stays on throughout.
++ * its amplifier on. DAC_ON stays on throughout. The earpiece as the headphones, but on the
++ * voice stream and with both amplifiers off.
+  */
+ static int pnx4008_dsp_set_route(struct pnx4008_dsp *dsp, unsigned int route)
+ {
+-	bool hp = route == ROUTE_HEADPHONES;
++	bool hp = route != ROUTE_SPEAKER;
+ 	int ret;
+ 
+ 	if (!dsp->audio)
+ 		return -ENODEV;
+ 	pnx4008_dsp_amps(dsp, 1, 0, 0);
++	if (dsp->voice) {
++		ret = pnx4008_dsp_voice_stop(dsp);
++		if (ret)
++			return ret;
++	}
+ 	ret = pnx4008_dsp_fev_route(dsp, 0, 0);
+ 	if (ret)
+ 		return ret;
+@@ -1004,7 +1129,10 @@ static int pnx4008_dsp_set_route(struct pnx4008_dsp *dsp, unsigned int route)
+ 	if (hp) {
+ 		writel(0x2020, dsp->audio + AUDIO_MUTE2);
+ 	}
+-	ret = pnx4008_dsp_fev_outputs(dsp, route);
++	if (route == ROUTE_EARPIECE)
++		ret = pnx4008_dsp_voice_start(dsp);
++	else
++		ret = pnx4008_dsp_fev_outputs(dsp, route);
+ 	if (ret)
+ 		return ret;
+ 	writel(0, dsp->audio + AUDIO_MUTE1);
+@@ -1018,15 +1146,16 @@ static int pnx4008_dsp_set_route(struct pnx4008_dsp *dsp, unsigned int route)
+ /* The outputs and inputs stopped: message 70 with no output, an empty FEV */
+ static int pnx4008_dsp_outputs_stop(struct pnx4008_dsp *dsp)
+ {
+-	void __iomem *fev = dsp->params + FEV_OFF;
+-	unsigned int i;
+ 	int ret;
+ 
+ 	ret = pnx4008_dsp_msg(dsp, MSG_OUTPUTS, 0, 0x0001);
+-	for (i = 0; i < FEV_WORDS; i++)
+-		writew(0, fev + 2 * i);
+ 	if (!ret)
+-		ret = pnx4008_dsp_msg(dsp, MSG_FEV, FEV_WORDS, FEV_SHARED_OFF);
++		ret = pnx4008_dsp_fev_clear(dsp);
++	/* the wake-up starts from the music path */
++	if (!ret && dsp->voice) {
++		dsp->voice = false;
++		ret = pnx4008_dsp_msg(dsp, MSG_VOICE60, SLOT_VOICE, 0);
++	}
+ 	return ret;
+ }
+ 
+@@ -1183,7 +1312,7 @@ static void pnx4008_dsp_schedule_standby(struct pnx4008_dsp *dsp)
+ 
+ static int pnx4008_dsp_route_info(struct snd_kcontrol *kctl, struct snd_ctl_elem_info *uinfo)
+ {
+-	static const char *const names[] = { "Speaker", "Headphones" };
++	static const char *const names[] = { "Speaker", "Headphones", "Earpiece" };
+ 
+ 	return snd_ctl_enum_info(uinfo, 1, ARRAY_SIZE(names), names);
+ }
+@@ -1202,7 +1331,7 @@ static int pnx4008_dsp_route_put(struct snd_kcontrol *kctl, struct snd_ctl_elem_
+ 	unsigned int route = uctl->value.enumerated.item[0];
+ 	int ret = 0;
+ 
+-	if (route > ROUTE_HEADPHONES)
++	if (route > ROUTE_EARPIECE)
+ 		return -EINVAL;
+ 	/*
+ 	 * A route change wakes a DSP in standby (the wake-up sets the route): the FM radio
+@@ -1210,7 +1339,10 @@ static int pnx4008_dsp_route_put(struct snd_kcontrol *kctl, struct snd_ctl_elem_
+ 	 */
+ 	cancel_delayed_work_sync(&dsp->standby_work);
+ 	mutex_lock(&dsp->power_lock);
+-	if (dsp->mic_left) {
++	if ((route == ROUTE_EARPIECE) != (dsp->route == ROUTE_EARPIECE) &&
++	    (dsp->substream || dsp->capture || dsp->source != SOURCE_PCM)) {
++		ret = -EBUSY;		/* the earpiece has a stream format of its own */
++	} else if (dsp->mic_left) {
+ 		/* the route's FEV would end Symbian's capture: only remembered (alsactl restore) */
+ 		WRITE_ONCE(dsp->route, route);
+ 	} else if (dsp->asleep) {
+@@ -1220,6 +1352,8 @@ static int pnx4008_dsp_route_put(struct snd_kcontrol *kctl, struct snd_ctl_elem_
+ 		ret = pnx4008_dsp_set_route(dsp, route);
+ 		if (!ret)
+ 			WRITE_ONCE(dsp->route, route);
++		else if (route == ROUTE_EARPIECE)
++			pnx4008_dsp_set_route(dsp, dsp->route);	/* playback as before */
+ 	}
+ 	mutex_unlock(&dsp->power_lock);
+ 	if (!READ_ONCE(dsp->substream))
+@@ -1410,8 +1544,8 @@ static int pnx4008_dsp_capture_open(struct snd_pcm_substream *substream)
+ 		return -ENODEV;
+ 	cancel_delayed_work_sync(&dsp->standby_work);
+ 	mutex_lock(&dsp->power_lock);
+-	if (dsp->source != SOURCE_PCM) {
+-		ret = -EBUSY;		/* line in is the FM radio's */
++	if (dsp->source != SOURCE_PCM || dsp->route == ROUTE_EARPIECE) {
++		ret = -EBUSY;		/* line in is the FM radio's, or off for the earpiece */
+ 		goto unlock;
+ 	}
+ 	dsp->capture = substream;	/* amplifiers off if nothing plays */
+-- 
+2.53.0
+
