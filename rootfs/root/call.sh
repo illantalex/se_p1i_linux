@@ -1,0 +1,36 @@
+#!/bin/sh
+# call.sh PEER_ADDRESS [VOLUME] [p1icall options...] -- a test call with a PC through the earpiece
+# and the microphone (p1icall.c): sets the earpiece up (ear-path.sh, about 4 s), calls until
+# Ctrl-C (over ssh: ssh -t) or for -d SECONDS, then puts the route and the volume back.
+# NOT ENCRYPTED: over USB only.
+# VOLUME: "Playback Volume" meanwhile, default 8 (4 to 12 are comfortable at the ear; Symbian's
+# calls are near 18). On the PC, with headphones: p1icall-pc -a pulse 192.168.7.2
+case $1 in
+[0-9]*) PEER=$1; shift ;;
+*) sed -n '2,7s/^# \{0,1\}//p' "$0"; exit 1 ;;
+esac
+VOL=8
+case $1 in [0-9]*) VOL=$1; shift ;; esac
+D=$(cd "$(dirname "$0")" && pwd)
+OLD=$(amixer -c0 cget name='Playback Volume' | sed -n 's/^ *: values=//p')
+vol() { amixer -q -c0 cset name='Playback Volume' "$1"; }
+ear() { "$D/ear-path.sh" "$1" > "/tmp/call-$1.log" 2>&1; }
+vol "$VOL"
+if ! ear on; then
+	echo "the earpiece setup failed:" >&2
+	tail -n 3 /tmp/call-on.log | cut -c1-100 >&2
+	vol "$OLD"
+	exit 1
+fi
+# Ctrl-C ends p1icall; the rest still has to run
+trap : INT TERM HUP
+p1icall -a alsa "$@" "$PEER" &
+CALL=$!
+wait $CALL
+R=$?
+kill -TERM $CALL 2>/dev/null
+wait $CALL 2>/dev/null
+vol "$OLD"
+ear off || { echo "the earpiece did not switch off cleanly: /tmp/call-off.log" >&2; exit 1; }
+# 128 and more: only the signal that ended the wait
+[ $R -ge 128 ] || exit $R

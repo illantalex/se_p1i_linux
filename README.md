@@ -181,6 +181,11 @@ The microphone works there too, also while playing (8 kHz mono only):
 
 The FM radio is refused while `Earpiece` is selected.
 
+A test call between the phone and the PC over USB (`p1icall.c`; not encrypted):
+
+    ./p1icall-pc -a pulse 192.168.7.2                     # on the PC, with headphones
+    /root/mic/call.sh 192.168.7.1                         # on the phone, at volume 8; Ctrl-C ends it
+
 ## Wi-Fi
 
 The WLAN module is a Philips BGW200 on SPI1, driven by `bgw200` (cfg80211, the module does

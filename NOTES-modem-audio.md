@@ -1777,6 +1777,33 @@ The earpiece and the microphone work at 8 kHz, so the first rows are the ones th
 (0.10.1, on the phone already) is as fast as a fixed-point build of 1.5.2 for the ARM926. Not measured:
 encryption, the network and the audio at the same time.
 
+## 12.41 A test call program: `p1icall` (2026-12-25)
+
+`p1icall.c`, one source for the phone and the PC: recording, Opus (8 kHz, 12 kbit/s, 20 ms packets), UDP,
+playback, both ways at once in one thread. On the phone it uses the sound card's kernel interface directly
+(5 ms blocks, 30 ms playback buffer, see below) and Debian's `libopus`; on the PC `parec` and `pacat`. Packets are put
+in order and kept for 2 frames against jitter; missing ones are made up by the decoder; when the two sound
+clocks drift apart, a frame is skipped or made up. **Nothing is encrypted: over USB only.**
+`rootfs/root/call.sh` sets up the earpiece, calls, and puts route and volume back, after Ctrl-C too.
+
+Checked without sound, with speech files over USB (22 s): 1100 packets each way, none lost or late, round trip
+4 to 8 ms, 34 to 36% CPU on the phone at complexity 5 with a card write meanwhile. The envelopes of what
+each side would have heard match the source at 0.96 to 0.99. With 5% of the packets thrown away (PC to PC) 0.94.
+
+**Calls with sound work** (three of 60 s, phone at the ear, headphones on the PC): no packet lost or late, round
+trip 1 to 23 ms without the sound buffers, 30 to 34% CPU on the phone.
+
+- The first call's voice from the laptop was poor in the earpiece. The cause was the laptop's own microphone:
+  rms mostly 200 to 400 (the test voice of 12.37: about 1870), 85% of the energy of the quiet speech below 300 Hz,
+  which the earpiece hardly plays. `p1icall` now cuts below 250 Hz on the PC's side and brings the voice to an even
+  level (`-g`, on by default with `pulse`): a slow gain up to 24 times, and apart from it a fast limit on peaks, so
+  that a click does not make the speech after it quiet. With a first, weaker version still too quiet at volume 4;
+  with this one better at the same volume.
+- Volume 4, 8 and 12 for 20 s each: 12 is still comfortable. `call.sh` takes 8 by default. The voice at 12 was
+  quiet for most of the time, so loud speech there is hardly tested.
+- Dropouts on the phone in 60 s: 5 with a 20 ms playback buffer (12.39 had none, without codec and network), 1 with
+  30 ms in each of the two later calls. Not known: what causes the remaining one.
+
 ## 13. File map
 
 | Path | Relevance |
