@@ -1,0 +1,137 @@
+From dc17f57e9fdd858f8bf90eeda1be421bf64c0126 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Fri, 25 Dec 2026 13:34:04 +0100
+Subject: [PATCH] ALSA: arm: pnx4008-dsp: sound profile and volume of the
+ earpiece route
+
+The earpiece route kept the output parameters (message 16) of the
+headphones: 12 times less gain than Symbian uses for a call, and other
+filters. Send Symbian's table for the handset (handset_call.aat) when the
+voice stream starts, from a free part of area 0, so that the block of the
+other routes stays as it is. The same volume is about 12 times louder on
+the earpiece now.
+
+Starting the microphone there sent a gain block of its own, as Symbian
+does (message 31 with 0x84c). The DSP keeps only one set of output gains,
+so this set the playback to about volume 18 until the next volume change.
+Leave it out.
+
+Measured with the uplink's processing off: the echo of a tone follows
+volumes 2, 6 and 20, and stays the same when a recording starts during
+playback.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sound/arm/pnx4008-dsp.c | 54 ++++++++++++++++++++++++++++++++---------
+ 1 file changed, 42 insertions(+), 12 deletions(-)
+
+diff --git a/sound/arm/pnx4008-dsp.c b/sound/arm/pnx4008-dsp.c
+index 423a5a66a..412fdf088 100644
+--- a/sound/arm/pnx4008-dsp.c
++++ b/sound/arm/pnx4008-dsp.c
+@@ -132,7 +132,9 @@
+ #define VOICE_HALF_BYTES 80	/* 40 samples, 5 ms */
+ #define VOICE_BUFFER_MAX (32 * 1024)	/* 2 s */
+ #define OUTPUT_EARPIECE	0x1500	/* message 70: output type 5, the link to the modem */
+-#define GAIN_VOICE_SHARED 0x82c	/* slot 1's gain block for message 31 */
++#define GAIN_VOICE_SHARED 0x82c	/* the voice stream's gain block for message 31 */
++#define FILTER_WORDS	120	/* message 16's block */
++#define VOICE_FILTER_OFF 0x400	/* in area 0, beyond the voice stream's halves */
+ /* The uplink (the microphone over the same link), slot 3 */
+ #define MSG_UPLINK_MUTE	85	/* 1: muted */
+ #define MSG_PCM_IN	81	/* start the input from the modem's link (as 80 for line in) */
+@@ -141,8 +143,6 @@
+ #define SLOT3_MIC	6	/* message 7: slot 3 = the link's slot 1, the microphone */
+ #define SLOT_UPLINK	0x0300	/* slot 3 in the high byte */
+ #define PATH_UPLINK	0x0302	/* message 8, second halfword: as Symbian's */
+-#define GAIN_UPLINK_SHARED 0x84c	/* slot 3's gain block */
+-#define GAIN_UPLINK	0x16c70000	/* its gain, as Symbian's in a VoIP call */
+ 
+ /* Symbian's DSP modules in SDRAM, offsets in the reserved area at 0x81050000 */
+ #define FW_CODEC	"p1i-dsp/DspCodecModule.bin"
+@@ -1067,6 +1067,39 @@ static int pnx4008_dsp_fev_clear(struct pnx4008_dsp *dsp)
+ 	return pnx4008_dsp_msg(dsp, MSG_FEV, FEV_WORDS, FEV_SHARED_OFF);
+ }
+ 
++/*
++ * The output parameters for the earpiece: gain (words 4 and 5, 3231 / 512), limiter and
++ * filters, as Symbian loads them for a VoIP call (handset_call.aat). The block in the shared
++ * buffer is for the other routes: the headphones' has 12 times less gain and other filters.
++ */
++static const u16 voice_filter[FILTER_WORDS] = {
++	0x0001, 0x0000, 0x2000, 0x2000, 0x0c9f, 0x0c9f, 0x7fff, 0x7fff,
++	0x7fff, 0x7fff, 0xfffb, 0x0050, 0x0002, 0x7fff, 0x7fff, 0x0001,
++	0x7a2f, 0xf5aa, 0x2520, 0x2eac, 0xef45, 0xf1e2, 0x011f, 0xfffc,
++	0xfffe, 0x97c8, 0x3339, 0xcee4, 0xff43, 0x0000, 0x092c, 0x12d4,
++	0xfa4d, 0xfda7, 0x0000, 0x4c7a, 0x339b, 0x4bf1, 0x33d9, 0x0000,
++	0x8e06, 0x344e, 0x8a8a, 0x37e5, 0x0001, 0x0000, 0x0000, 0x0000,
++	0x0000, 0x4000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
++	0x0000, 0x0001, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
++	0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
++	0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
++	0x0000, 0x0000, 0x4000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
++	0x0000, 0x0000, 0x0001, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
++	0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
++	0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
++	0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x4010,
++};
++
++/* Sent from a free part of area 0, so the other routes' block stays as it is */
++static int pnx4008_dsp_voice_filter(struct pnx4008_dsp *dsp)
++{
++	int i;
++
++	for (i = 0; i < FILTER_WORDS; i++)
++		writew(voice_filter[i], dsp->area + VOICE_FILTER_OFF + 2 * i);
++	return pnx4008_dsp_msg(dsp, MSG_FILTER_A, FILTER_WORDS, STREAM_AREA + VOICE_FILTER_OFF);
++}
++
+ /*
+  * Slot 1 from the music path to the voice stream and the link to the modem, as Symbian plays
+  * in a VoIP call (its uplink comes with the capture). The order matters: message 8 is refused
+@@ -1086,6 +1119,8 @@ static int pnx4008_dsp_voice_start(struct pnx4008_dsp *dsp)
+ 		ret = pnx4008_dsp_msg(dsp, MSG_STREAM_RATE, STREAM_AREA, VOICE_FORMAT);
+ 	if (!ret)
+ 		ret = pnx4008_dsp_msg(dsp, MSG_SLOT_PATH, SLOT_VOICE, 0);
++	if (!ret)
++		ret = pnx4008_dsp_voice_filter(dsp);
+ 	if (!ret)
+ 		ret = pnx4008_dsp_msg(dsp, MSG_VOICE60, SLOT_VOICE, 2);
+ 	if (!ret)
+@@ -1549,9 +1584,10 @@ static int pnx4008_dsp_mic_left_stop(struct pnx4008_dsp *dsp)
+  * the uplink's loopback (message 7), the link's input started (message 81: it needs slot 3's
+  * type, and sets the slot's rate, without which message 8 is refused), the uplink's parameters
+  * (18), message 83 with the same area as for line in, slot 3 on the uplink path and its result
+- * on the recording path (message 8, with the PCM slot kept on the voice path), its gain block,
+- * the FEV with the uplink's bits, unmuted. The modem clocks this too: without its PCM link on
+- * there is no data.
++ * on the recording path (message 8, with the PCM slot kept on the voice path), the FEV with the
++ * uplink's bits, unmuted. Symbian sends another gain block too (31 (7, 0x84c)), but the DSP
++ * keeps one set of output gains, whichever block they come from: here it would only change the
++ * playback's volume. The modem clocks this too: without its PCM link on there is no data.
+  */
+ static int pnx4008_dsp_uplink_start(struct pnx4008_dsp *dsp)
+ {
+@@ -1562,10 +1598,6 @@ static int pnx4008_dsp_uplink_start(struct pnx4008_dsp *dsp)
+ 	apbp_wr(dsp, APBP_PCLEAR, CAPTURE_SEM);
+ 	apbp_wr(dsp, APBP_PMASK, apbp_rd(dsp, APBP_PMASK) & ~CAPTURE_SEM);
+ 	dsp->capture_live = true;	/* the FEV includes the uplink */
+-	pnx4008_dsp_shared32(dsp, GAIN_UPLINK_SHARED, GAIN_UPLINK);
+-	pnx4008_dsp_shared32(dsp, GAIN_UPLINK_SHARED + 4, 0x05f1);
+-	pnx4008_dsp_shared32(dsp, GAIN_UPLINK_SHARED + 8, 0x3fff4000);
+-	pnx4008_dsp_shared32(dsp, GAIN_UPLINK_SHARED + 12, 0);
+ 	ret = pnx4008_dsp_msg(dsp, MSG_UPLINK_MUTE, 1, 0);
+ 	if (!ret)
+ 		ret = pnx4008_dsp_msg(dsp, MSG_SLOT_TYPE, SLOT_TYPES_UPLINK, SLOT3_MIC);
+@@ -1579,8 +1611,6 @@ static int pnx4008_dsp_uplink_start(struct pnx4008_dsp *dsp)
+ 		ret = pnx4008_dsp_msg(dsp, MSG_SLOT_PATH, SLOT_VOICE, PATH_UPLINK);
+ 	if (!ret)
+ 		ret = pnx4008_dsp_msg(dsp, MSG_VOICE60, SLOT_UPLINK, 2);
+-	if (!ret)
+-		ret = pnx4008_dsp_msg(dsp, MSG_GAIN, 7, GAIN_UPLINK_SHARED);
+ 	writew(FEV_SRC_PCM_ONLY | FEV_SRC_UPLINK, dsp->params + FEV_OFF + 2);
+ 	if (!ret)
+ 		ret = pnx4008_dsp_fev_outputs(dsp, ROUTE_EARPIECE);
+-- 
+2.53.0
+

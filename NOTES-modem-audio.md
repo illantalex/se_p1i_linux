@@ -1489,7 +1489,7 @@ It plays 500 Hz, then 900 Hz on and off, 5 s each. **Heard correctly in the earp
 | 31 `(7, 0x82c)`, 85 `(0, 0)` | gain, uplink mute off |
 
 The gain blocks lie 16 bytes apart, `0x81c` + `0x10` per slot: `0x82c` slot 1 (gain `0x1ca8` here),
-`0x83c` slot 2 (line in), `0x84c` slot 3. The microphone comes in digitally on PCM2 (FEV halfword 1
+`0x83c` slot 2 (line in), `0x84c` slot 3; the DSP keeps only the block sent last (12.37). The microphone comes in digitally on PCM2 (FEV halfword 1
 bit `0x2000`), not over line in.
 
 So Linux's silent attempts (12.26) differ in the profile, method 35, the music path instead of the
@@ -1641,7 +1641,45 @@ The 0.64 s gaps of 12.33 are explained: the Memory Stick driver asked a card tha
 for its state in a loop, without letting anything else run. It sleeps in between now (patch 0098), and the
 gaps are gone.
 
-Open: echo cancellation has not been tested with a loud earpiece; small buffers under CPU load.
+Open then: echo cancellation with a loud earpiece (12.37); small buffers under CPU load.
+
+## 12.37 Echo test, the earpiece's sound profile and its volume (kernels #215 and #216, 2026-12-25)
+
+1000 Hz beeps in the earpiece, phone on a table, strength of the 1000 Hz in the recording.
+
+**Profile.** For a call Symbian sends message 16 `(0x78, 0x85c)` with `handset_call.aat` (gain words 4 and 5
+= 3231 / 512). The `Earpiece` route had kept the headphones' block (`phf_2_play.aat`, gain 272): 12 times
+too quiet, and with other filters. The driver now sends Symbian's table for this route, from shared
+`0x1400`, so the other routes' block stays as it is. The same volume number is therefore about 12 times
+louder on the earpiece than in all tests before #215.
+
+**Volume.** Message 31 copies its seven halfwords into one set of words in the DSP (`0x41e` to `0x424`).
+There is no set per slot: the block sent last counts, wherever it lies. The driver sent Symbian's block
+for the uplink (`0x84c`, gain `0x16c7`, about volume 18) at every start of the microphone, which replaced
+the volume until its next change. #216 no longer sends it. The echo with the uplink's processing off:
+
+| Volume | #215 | #216 |
+|---|---|---|
+| 2, set before the recording | 20 | 2 to 4 |
+| 6, changed during the recording | 6 | 7 to 9 |
+| 20, changed during the recording | 20 to 22 | 24 to 28 |
+| 6, set before a second recording, beeps running | not tested | 8 to 10 |
+
+The phone was not in exactly the same place in the two runs, so compare within a column.
+
+**The uplink's processing**, sixth halfword of the FEV:
+
+| Value | Effect |
+|---|---|
+| `0x05f0` | Symbian's, used by the driver: noise estimate, `AES` (echo), comfort noise, `NR`, limiter |
+| `0x0010` | the microphone unprocessed; for measurements |
+| `0` | the recording repeats one block for ever |
+
+With `0x05f0` the beeps came back at 16 or less at volumes 2, 6 and 20 (#215), against 4000 to 6600 for the
+user's voice. The noise it leaves is of the same size, so this shows only that the echo is small, not by how
+much the processing lowers it. In #215 the volume 2 part ran at about volume 18.
+
+Open: speech while loud sound plays (does the processing cut the voice?); small buffers under CPU load.
 
 ## 13. File map
 
