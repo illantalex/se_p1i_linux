@@ -1679,7 +1679,47 @@ With `0x05f0` the beeps came back at 16 or less at volumes 2, 6 and 20 (#215), a
 user's voice. The noise it leaves is of the same size, so this shows only that the echo is small, not by how
 much the processing lowers it. In #215 the volume 2 part ran at about volume 18.
 
-Open: speech while loud sound plays (does the processing cut the voice?); small buffers under CPU load.
+**Speech while sound plays** (`rom_dump/mic/count.sh`, `rec213/count.wav`; the user counting aloud, phone on
+a table, processing on):
+
+| Part | Voice present (50 ms steps over 100) | Loudest tenth from | Longest gap |
+|---|---|---|---|
+| no beeps | 38% | 494 | 0.5 s |
+| volume 6 | 24% | 346 | 0.8 s |
+| volume 20, first 4 s | (the user paused) | | |
+| volume 20, next 4 s | 18% | 162 | 1.2 s |
+
+The voice gets through at both volumes, weaker than without beeps. How much of that is the processing cannot
+be told from this run: the user counted fast, had reached 24 when volume 20 began, paused and then went on.
+One run, with steady 1000 Hz beeps; not tested: speech from the other side, and the phone at the ear.
+
+Open: small buffers under CPU load.
+
+## 12.38 The earpiece setup in 3.6 s, and how the modem's line has to be handled (2026-12-25)
+
+`ear-path.sh on` took 36 s: `p1imodem raw` listened a fixed 4 s after each of the six requests, and the
+shell needed 7 s to build them. Now `opa-frames.sh` builds all frames in one awk (the same bytes), and
+`p1imodem calls` sends each as soon as the one before is answered: 3.6 s on, 2.6 s off.
+
+**The first version hung the modem** at its third request (`02 00 00` on channel 0, then silence, as in 12.33).
+What Symbian's driver for the line (`bridgedrv.ldd`) does, and `p1imodem` did not:
+
+1. Break off, wait for CTS low (the modem is awake), send the frame.
+2. Break on as soon as the last bit is out (`TEMT`).
+3. The frame counts as sent only when **CTS is high again** (the modem is asleep). Until then nothing is
+   sent and the modem is not woken up.
+
+`p1imodem` never waited for CTS high, and its 20 ms wake-ups could come in between. CTS still low from the
+frame before then looked like an awake modem. A frame sent while the modem goes to sleep loses bytes, and
+after such a frame error it takes in nothing until Symbian is started again. This fits all hangs of 12.33
+too, but is not proven.
+
+With the rule kept (`linetest.sh`): ten requests and five on / off rounds without an error. CTS goes high
+about 5 ms after a frame starts, 15 ms for the longest, and most replies come after 9 to 20 ms, without
+a wake-up. The 65 ms and more in older logs were `p1imodem`'s own 50 ms with the break off.
+
+`p1ibat` does not wait for CTS high either, it only leaves 0.3 s between frames; `p1imodem raw`, so also
+`mic-loop.sh`, is unchanged.
 
 ## 13. File map
 

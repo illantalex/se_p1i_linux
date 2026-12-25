@@ -48,6 +48,10 @@
  *                                          channel) and print the replies for 4 s
  *   p1imodem send HEX...                   the same, replies for 0.3 s only (for calls in
  *                                          quick succession)
+ *   p1imodem calls                         OPA requests from stdin, one payload in hex per line
+ *                                          (from opa-frames.sh): each is sent as soon as the
+ *                                          one before is answered with status 0; else it
+ *                                          stops there (exit 1). Gives each its own request id
  *   p1imodem at "AT+CFUN?" [CHTYPE PRIO PHYID]
  *                                          open an AT channel, send the command, print
  *                                          the replies for 10 s (default 2 15 1: plain AT,
@@ -71,10 +75,14 @@
 #define U16_LCR_BREAK	(1 << 6)
 #define U16_LSR_DR	(1 << 0)
 #define U16_LSR_THRE	(1 << 5)
+#define U16_LSR_TEMT	(1 << 6)
+#define GPI_05_CTS	(1 << 5)	/* low: the modem is awake */
 
 static volatile uint32_t *u3, *gpio;
 static double t0;
 static int setup_reply = -1;	/* channel from a LINK_SETUP reply, -2 = rejected */
+static const uint8_t *call_id;	/* "calls": the request id waited for, NULL once answered */
+static uint32_t call_status;
 
 static double now(void)
 {
@@ -97,6 +105,11 @@ static uint16_t fcs16(const uint8_t *p, int n)
 	return fcs;
 }
 
+static uint32_t le32(const uint8_t *p)
+{
+	return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
 static void handle_payload(const uint8_t *p, int n)
 {
 	int i, text = n > 2 && p[0] != 0 && p[0] != 22;
@@ -114,6 +127,12 @@ static void handle_payload(const uint8_t *p, int n)
 	printf("\n");
 	if (p[0] == 0 && n >= 2 && (p[1] & 0x0f) == 0x00 && (p[1] & 0x20))
 		setup_reply = p[1] & 0x10 ? -2 : p[n - 1];
+	/* 22, last segment, 9 = invoke's reply, status, request id */
+	if (call_id && n >= 14 && p[0] == 22 && p[1] == 0 && le32(p + 2) == 9 &&
+	    !memcmp(p + 10, call_id, 4)) {
+		call_status = le32(p + 6);
+		call_id = NULL;
+	}
 }
 
 /*
@@ -135,6 +154,20 @@ static void report_junk(void)
 		printf(" %02x", junk[i]);
 	printf("\n");
 	rx_bytes = junk_bytes = lsr_seen = 0;
+}
+
+/* "calls": every change of CTS, to see when the modem wakes up and goes to sleep */
+static int cts_log;
+
+static int cts_low(void)
+{
+	static int last = -1;
+	int low = !(gpio[0] & GPI_05_CTS);
+
+	if (cts_log && low != last)
+		printf("%8.3f CTS %s\n", now(), low ? "low" : "high");
+	last = low;
+	return low;
 }
 
 static int rx_ready(void)
@@ -176,11 +209,17 @@ static void handle_byte(uint8_t c)
 }
 
 /*
- * Receive for SECONDS, or until a LINK_SETUP reply if stop_on_setup. The modem asks to send
+ * Receive for SECONDS, or until a LINK_SETUP reply (STOP_ON_SETUP) or the reply to call_id
+ * (STOP_ON_CALL). The modem asks to send
  * by pulling CTS (GPI_05) low while our break is on: answer with a short wake-up (break off
- * for 20 ms), or its replies stay queued.
+ * for 20 ms), or its replies stay queued. Not with STOP_ON_CALL and STOP_ON_SLEEP (CTS high):
+ * see calls().
  */
-static void receive(double seconds, int stop_on_setup)
+#define STOP_ON_SETUP	1
+#define STOP_ON_CALL	2
+#define STOP_ON_SLEEP	3
+#define NO_WAKE_UPS	4	/* the whole time */
+static void receive(double seconds, int stop)
 {
 	double end = now() + seconds, woke = 0, start, slept = now();
 
@@ -191,7 +230,7 @@ static void receive(double seconds, int stop_on_setup)
 			handle_byte(u3[U16_RBR / 4]);
 		if (now() - start > 0.05)
 			printf("%8.3f %.3f s of bytes without a pause\n", now(), now() - start);
-		if ((u3[U16_LCR / 4] & U16_LCR_BREAK) && !(gpio[0] & (1 << 5)) &&
+		if (cts_low() && stop < STOP_ON_CALL && (u3[U16_LCR / 4] & U16_LCR_BREAK) &&
 		    now() - woke > 0.5) {
 			uint32_t lcr = u3[U16_LCR / 4];
 			double t;
@@ -203,7 +242,11 @@ static void receive(double seconds, int stop_on_setup)
 					handle_byte(u3[U16_RBR / 4]);
 			u3[U16_LCR / 4] = lcr;
 		}
-		if (stop_on_setup && setup_reply != -1)
+		if (stop == STOP_ON_SETUP && setup_reply != -1)
+			break;
+		if (stop == STOP_ON_CALL && !call_id)
+			break;
+		if (stop == STOP_ON_SLEEP && !cts_low())
 			break;
 		slept = now();
 		usleep(500);
@@ -259,13 +302,101 @@ static void send_frame(const uint8_t *payload, int n)
 	}
 }
 
+/*
+ * Requests from stdin (channel 22, 8 = invoke, session, request id, ...), each once the one
+ * before is answered.
+ *
+ * The line as Symbian's driver handles it (bridgedrv.ldd): break off, wait until the modem is
+ * awake (CTS low), the frame, break on as soon as its last bit is out, and nothing more, not
+ * even another wake-up, before the modem has gone to sleep (CTS high). Sent faster than that,
+ * CTS may still be low from the frame before, and the modem falls asleep in the middle of the
+ * next one: a frame error (02 00 00 on channel 0), after which it takes in nothing any more.
+ * The frames also stay CALL_GAP_S apart, as p1ibat's do.
+ */
+#define CALL_GAP_S	0.3
+#define CALL_REPLY_S	1
+#define CALL_REPLY_MAX_S	4
+#define CALL_SLEEP_S	5
+#define CALL_WAKE_S	3
+static int calls(void)
+{
+	static uint32_t count;
+	uint32_t lcr = u3[U16_LCR / 4] | U16_LCR_BREAK;
+	double sent = -1, t;
+	char line[1024];
+
+	cts_log = 1;
+
+	while (fgets(line, sizeof(line), stdin)) {
+		uint8_t payload[256], id[4];
+		char *p = line, *end;
+		int n = 0;
+
+		for (; n < (int)sizeof(payload); p = end) {
+			unsigned long v = strtoul(p, &end, 16);
+
+			if (end == p)
+				break;
+			payload[n++] = v;
+		}
+		if (n < 26 || payload[0] != 22 || payload[1] || le32(payload + 2) != 8 ||
+		    p[strspn(p, " \t\r\n")]) {
+			fprintf(stderr, "not a request: %s", line);
+			return 1;
+		}
+		id[0] = ++count;
+		id[1] = getpid();
+		id[2] = 0x5a;
+		id[3] = 0;
+		memcpy(payload + 10, id, 4);
+		if (sent >= 0 && now() - sent < CALL_GAP_S)
+			receive(CALL_GAP_S - (now() - sent), NO_WAKE_UPS);
+		receive(CALL_SLEEP_S, STOP_ON_SLEEP);
+		if (cts_low()) {
+			printf("%8.3f the modem does not go to sleep: nothing sent\n", now());
+			return 1;
+		}
+		u3[U16_LCR / 4] = lcr & ~U16_LCR_BREAK;
+		for (t = now(); !cts_low() && now() - t < CALL_WAKE_S; )
+			usleep(100);
+		if (!cts_low()) {
+			u3[U16_LCR / 4] = lcr;
+			printf("%8.3f the modem does not wake up: nothing sent\n", now());
+			return 1;
+		}
+		call_id = id;
+		send_frame(payload, n);
+		while (!(u3[U16_LSR / 4] & U16_LSR_TEMT))
+			;
+		u3[U16_LCR / 4] = lcr;
+		sent = now();
+		receive(CALL_REPLY_S, STOP_ON_CALL);
+		if (call_id)
+			printf("%8.3f no reply yet: waking the modem up for it\n", now());
+		while (call_id && now() - sent < CALL_REPLY_MAX_S)
+			receive(0.6, 0);
+		if (call_id || call_status) {
+			if (call_id)
+				printf("%8.3f no reply\n", now());
+			else
+				printf("%8.3f refused, status %u\n", now(), call_status);
+			call_id = NULL;
+			return 1;
+		}
+	}
+	/* the line quiet again for the next program */
+	receive(0.05, NO_WAKE_UPS);
+	receive(CALL_SLEEP_S, STOP_ON_SLEEP);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	uint32_t lcr;
 	int fd;
 
-	if (argc < 3 && !(argc == 2 && !strcmp(argv[1], "reset"))) {
-		fprintf(stderr, "usage: %s listen SECONDS | raw HEX... | reset | text LINE [SECONDS] | at COMMAND [CHTYPE PRIO PHYID]\n",
+	if (argc < 3 && !(argc == 2 && (!strcmp(argv[1], "reset") || !strcmp(argv[1], "calls")))) {
+		fprintf(stderr, "usage: %s listen SECONDS | raw HEX... | calls | reset | text LINE [SECONDS] | at COMMAND [CHTYPE PRIO PHYID]\n",
 			argv[0]);
 		return 1;
 	}
@@ -326,6 +457,8 @@ int main(int argc, char **argv)
 		putchar('\n');
 		return 0;
 	}
+	if (!strcmp(argv[1], "calls"))
+		return calls();
 	if (!strcmp(argv[1], "listen")) {
 		receive(atof(argv[2]), 0);
 		return 0;
@@ -388,7 +521,7 @@ int main(int argc, char **argv)
 		send_frame(setup, sizeof(setup));
 		receive(0.05, 0);
 		u3[U16_LCR / 4] = lcr;	/* the reply comes once the break is back */
-		receive(5, 1);
+		receive(5, STOP_ON_SETUP);
 		if (setup_reply < 0) {
 			printf("no channel: %s\n", setup_reply == -2 ? "rejected" : "no reply");
 		} else {

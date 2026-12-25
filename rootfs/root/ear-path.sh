@@ -10,19 +10,18 @@
 # off closes the channel too (close: only that).
 # ROUTE=0 leaves the route alone. DRY=1 prints the requests only.
 cd "$(dirname "$0")" || exit 1
-# one request; stop unless the modem answers it with status 0 (9, 0, this request's id)
+# requests on stdin (opa-frames.sh), sent one after the other in one go; stop unless the modem
+# answers each with status 0
 req() {
-	OUT=$("$@")
-	echo "$OUT"
-	[ "$DRY" = 1 ] && return
-	ID=$(echo "$OUT" | sed -n 's/.* tx ch22: 00 08 00 00 00 .. .. .. .. \(.. .. .. ..\) .*/\1/p')
-	[ -n "$ID" ] && echo "$OUT" | grep -q "rx ch22:.* 09 00 00 00 00 00 00 00 $ID" && return
+	FRAMES=$(./opa-frames.sh) || exit 1
+	[ "$DRY" = 1 ] && { echo "$FRAMES"; return; }
+	echo "$FRAMES" | p1imodem calls && return
 	echo "no status 0 reply from the modem: stopping" >&2
 	exit 1
 }
 LINE=$(./opa-apf.sh) || exit 1
 OBJ=${LINE%% *}
-export OBJ
+A1=0x${LINE##* }
 # Method 34 goes to the audio manager's own IAudioDevice, not to a profile loader's: session
 # 6a502ca8 in every trace and dump so far
 M=$(awk '$1 == "/dev/mspblk0p1" { print $2; exit }' /proc/mounts)
@@ -104,12 +103,15 @@ on)
 	P=${2:-handset_call}
 	case $P in handset_play|handset_call) ;; *) echo "profile: handset_play or handset_call" >&2; exit 1 ;; esac
 	[ "$CHAN" != 1 ] || chan || exit 1
-	req ./opa-profile.sh auto /ifs/settings/acoustic/$P.apf
-	req ./opa.sh "$DEV" 27 u8:0
-	req ./opa.sh "$DEV" 28 u8:0
-	req ./opa.sh "$DEV" 34 u32:0 u8:1
-	req ./opa-setting.sh POWER_ON 1
-	req ./opa.sh "$DEV" 35 u8:1
+	# the layouts of 21 (profile) and 22 (setting): opa-profile.sh, opa-setting.sh
+	req <<-END
+	$OBJ 21 u32:$A1 u16:0 u32:0 str:/ifs/settings/acoustic/$P.apf u8:0 u32:0
+	$DEV 27 u8:0
+	$DEV 28 u8:0
+	$DEV 34 u32:0 u8:1
+	$OBJ 22 str:POWER_ON u32:1 u16:1 u32:1
+	$DEV 35 u8:1
+	END
 	# as on Symbian's wire: callback, 0, 0, direction ff fe, 0, 1, 4, f4
 	[ "$CHAN" != 1 ] || openchan u32:0x$CB u16:0 u32:0 u8:255 u8:254 u8:0 u32:1 u32:4 u8:244
 	ear_route
@@ -120,9 +122,11 @@ close)
 off)
 	old_route
 	closechan
-	req ./opa.sh "$DEV" 35 u8:0
-	req ./opa-setting.sh POWER_ON 0
-	req ./opa.sh "$DEV" 34 u32:0 u8:0
+	req <<-END
+	$DEV 35 u8:0
+	$OBJ 22 str:POWER_ON u32:1 u16:0 u32:1
+	$DEV 34 u32:0 u8:0
+	END
 	;;
 *)
 	sed -n '2,13s/^# \{0,1\}//p' "$0"
