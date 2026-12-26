@@ -447,8 +447,20 @@ static int ask(int argc, char **argv)
 		else if (line[2] == ' ')
 			fputs(line + 3, stdout);
 	}
-	if (!answered && !strcmp(argv[0], "stop"))
-		return 0;
+	if (!answered && !strcmp(argv[0], "stop")) {
+		/* until its address is free, so that it can be started again at once */
+		fclose(f);
+		for (i = 0; i < 200; i++) {
+			fd = socket(AF_UNIX, SOCK_STREAM, 0);
+			result = connect(fd, (struct sockaddr *)&a, address(&a));
+			close(fd);
+			if (result)
+				return 0;
+			usleep(10000);
+		}
+		fprintf(stderr, "db2001modem does not end\n");
+		return 1;
+	}
 	if (!answered)
 		fprintf(stderr, "db2001modem ended without an answer\n");
 	return result;
@@ -475,7 +487,7 @@ int main(int argc, char **argv)
 	if (!mode || optind != argc) {
 		fprintf(stderr, "usage: db2001modem -d|-f [-v] [-r off|on]\n"
 			"       db2001modem status | monitor | stop | radio on|off\n"
-			"       db2001modem earpiece on [handset_call|handset_play] | off\n"
+			"       db2001modem earpiece on [handset_call|farfield_call|handset_play] | off\n"
 			"       db2001modem microphone on|off\n"
 			"       db2001modem call OBJECT METHOD [u32:N|u16:N|u8:N|str:TEXT...]\n");
 		return 1;

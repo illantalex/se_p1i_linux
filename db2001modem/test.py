@@ -263,6 +263,25 @@ def test_earpiece():
     p.stop()
 
 
+def test_speakerphone():
+    p = Phone()
+    p.start()
+    n = len(p.modem.frames)
+    r = p.ask("earpiece", "on", "farfield_call")
+    first = p.sent(n)
+    r2 = p.ask("earpiece", "on", "handset_call")
+    second = p.sent(n + len(first))
+    r3 = p.ask("earpiece", "off")
+    check("answers", r[0] == r2[0] == r3[0] == 0, (r, r2, r3))
+    check("from off: all of it", methods(first) == [21, 27, 28, 34, 22, 35], methods(first))
+    check("the profile's file", "/farfield_call.apf".encode("utf-16le") in first[0]
+          and "/handset_call.apf".encode("utf-16le") in second[0])
+    check("another profile: all of it too", methods(second) == [21, 27, 28, 34, 22, 35], methods(second))
+    check("state", "earpiece=off\n" in p.ask("status")[1])
+    check("nothing broken", not p.modem.broken, p.modem.broken)
+    check("stop", p.stop())
+
+
 def test_everything_at_once():
     p = Phone()
     p.start()

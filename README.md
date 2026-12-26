@@ -28,7 +28,7 @@ here. No reflashing; `reboot` returns to Symbian.
 | Serial | 8250 console on UART6 (optional, needs soldering), UART5 |
 | Wi-Fi | Philips BGW200 (802.11b only): `wlan0`, scan, open and WPA2-PSK (CCMP) networks through `wpa_supplicant`; ~450 KB/s each way, ping ~4 ms; polling (below) |
 
-Not yet: fast or interrupt-driven Memory Stick access, recording, camera, the GSM
+Not yet: fast or interrupt-driven Memory Stick access, camera, the GSM
 baseband, and power management. The kernel does not initialise the display controller or the
 panel itself, so it relies on starting from Symbian.
 
@@ -171,6 +171,7 @@ playing or recording meanwhile; needs `other/opa_apf.txt` from this start's hand
     /root/mic/ear-path.sh on
     aplay -D plughw:0,0 speech.wav                        # 8 kHz mono, converted by plughw
     mpg123 -m -r 8000 -e s16 -o alsa -a plughw:0,0 song.mp3
+    /root/mic/ear-path.sh speaker                         # the loudspeaker, as in a hands-free call
     /root/mic/ear-path.sh off                             # back to the route before
 
 The modem's side of it is done by `db2001modem`, the service that owns the line to the modem (battery, power
@@ -185,7 +186,7 @@ The microphone works there too, also while playing (8 kHz mono only):
 
     arecord -D hw:0,0 -f S16_LE -r 8000 -c 1 -d 10 me.wav
 
-The FM radio is refused while `Earpiece` is selected.
+The FM radio is refused while `Earpiece` or `Speakerphone` is selected.
 
 A test call between the phone and the PC over USB (`p1icall.c`; not encrypted):
 

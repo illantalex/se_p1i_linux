@@ -3,14 +3,19 @@
  * Sound through the modem's analogue part, as Symbian sets it up (NOTES-modem-audio.md 12.10,
  * 12.24, 12.30): sequences of OPA calls, each made once the one before was answered.
  *
- *   earpiece on [handset_call|handset_play]     the profile, both mutes off, the link to the
- *                                               DSP, POWER_ON, method 35; off: the way back
+ *   earpiece on [PROFILE]                       the profile, both mutes off, the link to the
+ *                                               DSP, POWER_ON, method 35; off: the way back.
+ *                                               handset_call (default), farfield_call (a call
+ *                                               on the loudspeaker) or handset_play. All of
+ *                                               it for a change of profile too: loading one
+ *                                               silences microphone and earpiece until then
  *   microphone on|off                           the modem's microphone to the SoC's line in
  *   call OBJECT METHOD [ARG...]                 any one call (experiments; a wrong one can
  *                                               hang the modem). OBJECT: name, IID or address in
  *                                               opa.txt. ARG: u32:N u16:N u8:N str:TEXT
  *
- * The ALSA route is the caller's: "Playback Route" Earpiece after "on", back before "off".
+ * The ALSA route is the caller's: "Playback Route" Earpiece or Speakerphone after "on", back
+ * before "off".
  */
 
 #include <stdio.h>
@@ -181,13 +186,14 @@ void audio_command(struct client *c, int argc, char **argv)
 	on = argc >= 2 && !strcmp(argv[1], "on");
 	if (argc < 2 || (!on && strcmp(argv[1], "off")) || argc > (which == EARPIECE && on ? 3 : 2)) {
 		client_end(c, "error usage: %s", which == EARPIECE ?
-			   "earpiece on [handset_call|handset_play] | off" : "microphone on|off");
+			   "earpiece on [handset_call|farfield_call|handset_play] | off" : "microphone on|off");
 		return;
 	}
 	if (argc == 3)
 		profile = argv[2];
-	if (strcmp(profile, "handset_call") && strcmp(profile, "handset_play")) {
-		client_end(c, "error profile: handset_call or handset_play");
+	if (strcmp(profile, "handset_call") && strcmp(profile, "farfield_call") &&
+	    strcmp(profile, "handset_play")) {
+		client_end(c, "error profile: handset_call, farfield_call or handset_play");
 		return;
 	}
 	error = opa_audio(&loader, &callback, &device);

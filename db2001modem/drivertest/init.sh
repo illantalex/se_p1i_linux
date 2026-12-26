@@ -26,10 +26,16 @@ service)
 		db2001modem earpiece off > /tmp/off; check "earpiece off" "$? $(grep -c done /tmp/off)" "0 3"
 	done
 	db2001modem microphone on > /dev/null; check "microphone" $? 0
-	db2001modem earpiece on > /tmp/on & sleep 0.5; kill -9 $(pidof db2001modem | tr ' ' '\n' | sort -n | tail -n 1); wait $!
+	# the worker, before a client is there too: the newest process
+	worker() { pidof db2001modem | tr ' ' '\n' | sort -n | tail -n 1; }
+	W=$(worker)
+	db2001modem earpiece on > /tmp/on & sleep 0.5; kill -9 $W; wait $!
 	sleep 7
+	check "a new worker" "$([ "$(worker)" != $W ] && echo yes)" yes
 	check "started again after a crash in the middle" "$(db2001modem earpiece on | grep -c done)" 6
-	db2001modem stop; check "stop" "$? $(pidof db2001modem)" "0 "
+	check "another profile" "$(db2001modem earpiece on farfield_call | grep -c done)" 6
+	db2001modem stop; R=$?; sleep 0.1; check "stop" "$R $(pidof db2001modem)" "0 "
+	db2001modem -d; db2001modem stop; db2001modem -d; check "started right after a stop" $? 0; db2001modem stop
 	db2001modem -d; echo 1 > $P/deaf; sleep 4
 	R=$(db2001modem radio on 2>&1); check "does not wake up" "$R" "db2001modem: error the modem does not wake up (no CTS): nothing sent"
 	echo 0 > $P/deaf; db2001modem stop; db2001modem -d; sleep 2

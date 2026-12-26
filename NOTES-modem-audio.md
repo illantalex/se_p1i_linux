@@ -1904,3 +1904,34 @@ playback without a clock. mpg123 then stands still and ignores SIGTERM. fbshell 
 | `p1i_kernel/rootfs/root/mic-loop.sh`, `opa-apf.sh`, `opa-profile.sh` | Microphone loop from Linux with this boot's callback (12.24) |
 | `p1i_kernel/linux/sound/arm/pnx4008-dsp.c` | Current ALSA/DSP ownership and capture/playback restrictions |
 | `p1i_kernel/dsptool.c`, `NOTES-dsp.md` | DSP tooling and shared-memory/message background |
+
+## 12.44 The speakerphone (kernel #224, 2026-12-26)
+
+"Playback Route" has a fourth value, Speakerphone: a call on the rear speaker, with the voice stream,
+the modem link and the digital microphone of the Earpiece route. Settings from Symbian's row for a
+hands-free VoIP call (`private/10202be9/1020867A.txt`, `0xFDEA08xx`) and its binaries:
+
+| | Earpiece | Speakerphone |
+|---|---|---|
+| modem profile | `handset_call.apf` | `farfield_call.apf` |
+| message 16 | `handset_call.aat` | `farfield_call.aat` |
+| message 18 | `u_handset.aat` | `u_farfield.aat` |
+| message 50 | `0x0100` | **`0x0108`** |
+| message 70 | `(0x1500, 1)` | `(0x0101, 1)`: DACSelect 1, `dspcontrolldd.ldd` `0xf8373e10` |
+| FEV with the uplink | `0020 2100 0680 4988 0 05f0` | `0020 2100 0680 4b88 0 07f0` |
+
+- **FEV:** `M3SAudioDevMgr.dll` (`0x804e`, `0x80c0`) compares every filter of an `.aat` file with a neutral
+  one and enables only those that differ. This gives the traced `4988` and `05f0` for the handset.
+- **Message 50 is the voice path's message 49:** slot in the high byte, input rate index, output rate index
+  (handler `0x2ebf`). The link takes 8 kHz, the DAC 48 kHz. With the earpiece's `0x0100` everything is
+  accepted, the pace is right and the speaker is silent.
+- **A profile load silences microphone and earpiece** until the other steps follow, also when all was on:
+  `db2001modem earpiece on PROFILE` always sends all six (2 s).
+- The route may change between the two during a call.
+
+Measured with 1000 Hz beeps (volume 4, peak 8000) at the phone's own microphone, processing off
+(FEV halfword 5 = `0x0010`; `rom_dump/mic/spk`): 0.3 without message 50, 186 with it, 0.6 at volume 0; the
+earpiece 3.9. Heard by the user. With the processing on, 42 were left after about 3 s of steady beeps.
+
+A test call with the PC over USB (`call.sh -s`, 2026-12-26) was good; the user on the voice: "cut
+correctly". Judged by ear, not measured.
