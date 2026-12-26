@@ -1843,8 +1843,10 @@ the service around them.
 the rules found so far.
 
 On the phone (kernel #216, started by hand instead of `p1ibat`): earpiece on 1.6 s, off 0.7 s, each request answered; the
-power key and a call over Wi-Fi worked. #217 starts it at boot. Not tried there yet: that start, the microphone loop, the
-vibrator, a long sleep.
+power key and a call over Wi-Fi worked. #217 starts it at boot: radio off after 17 s, the modem's objects 30 s later, once the
+card was mounted. After 40 minutes with the display off on battery the phone woke up and the modem answered; the
+battery had gone from 64 to 63 %; the same in a second test after several hours. The power key switches the display off; waking the phone with it after a long sleep was
+not tried. Not tried there yet either: the microphone loop, the vibrator.
 
 **Lost packets:** in that call 885 of the phone's first 5250 packets (17 %) did not reach the PC, in stretches of up to
 two thirds, but `p1icall` said 486: it started afresh after more than 5 missing frames and forgot them. It counts by the
