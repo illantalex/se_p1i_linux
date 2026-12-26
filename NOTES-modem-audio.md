@@ -1804,6 +1804,23 @@ trip 1 to 23 ms without the sound buffers, 30 to 34% CPU on the phone.
 - Dropouts on the phone in 60 s: 5 with a 20 ms playback buffer (12.39 had none, without codec and network), 1 with
   30 ms in each of the two later calls. Not known: what causes the remaining one.
 
+**Over Wi-Fi** (2026-12-26, a hostapd access point on a Raspberry Pi, the PC behind it): a call of 226 s between
+two people at volume 8 worked, both could talk at the same time. With the phone in another room than the access
+point, phone to PC lost 3% of the packets in the first 90 s, then until the end stretches with 7 to 43%, and round
+trips of up to 8 s; the phone stayed associated. The other direction was not logged. The cause is probably the weak
+signal (not checked); STOP mode is not it, as an open PCM device keeps it off. Next to the access point: nothing
+lost to the PC, 1.5 to 2.6% to the phone, round trip 3 to 9 ms.
+
+Two weaknesses of `p1icall` made such stalls worse, both fixed:
+
+- After a stall everything arrives at once. The receiver kept up to 64 packets and skipped one a second, so about
+  1 s of delay stayed. Now a backlog of more than 4 frames that lasts 200 ms is dropped at once.
+- The sender's packets waited in the kernel's queue (1000 packets) and went out seconds late. Now the socket's send
+  buffer is the smallest possible, about 6 packets; what does not fit is dropped and counted.
+
+Checked on the PC with a simulated link (network namespaces, `tc` plug) that stands still for 1.5 s: the delay after
+it is 0.85 s with the old version, falling by 0.02 s per second, and 0.05 s, as before the stall, with the new one.
+
 ## 13. File map
 
 | Path | Relevance |

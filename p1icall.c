@@ -55,6 +55,8 @@
 #define PACKET_MAX	400
 #define SLOTS		64	/* packets waiting, a power of 2 */
 #define CONCEAL_MAX	5	/* frames made up in a row before giving up */
+#define BACKLOG_TIME	10	/* frames (200 ms) with a backlog before it is dropped at once */
+#define BACKLOG_MAX	4	/* frames more than wanted that are left to the slow way */
 
 /* From opus.h and opus_defines.h */
 typedef struct OpusEncoder OpusEncoder;
@@ -347,7 +349,7 @@ static struct slot {
 static int playing;		/* 0: collecting packets until there are "target" */
 static uint16_t next_seq, newest;
 static int have_any, target = 2;
-static unsigned int received, lost, concealed, late, skipped, restarts;
+static unsigned int received, lost, concealed, late, skipped, restarts, unsent;
 
 static void slots_clear(void)
 {
@@ -368,7 +370,7 @@ static void store(uint16_t seq, const unsigned char *data, int len)
 	int ahead = (int16_t)(seq - next_seq);
 	struct slot *s = &slots[seq % SLOTS];
 
-	/* far off: the peer was started again, or was away for long */
+	/* far off: a long gap in the network, or the peer was started again */
 	if (have_any && (ahead >= SLOTS || ahead < -SLOTS)) {
 		slots_clear();
 		restarts++;
@@ -400,7 +402,7 @@ static struct slot *slot_next(void)
 /* The next 20 ms to play */
 static void next_frame(OpusDecoder *dec, int16_t *out)
 {
-	static int made_up, least = SLOTS, count;
+	static int made_up, least = SLOTS, count, least_now = SLOTS, count_now;
 	struct slot *s;
 
 	memset(out, 0, FRAME * 2);
@@ -408,8 +410,28 @@ static void next_frame(OpusDecoder *dec, int16_t *out)
 		if (depth() < target)
 			return;
 		playing = 1;
-		made_up = count = 0;
-		least = SLOTS;
+		made_up = count = count_now = 0;
+		least = least_now = SLOTS;
+	}
+	/*
+	 * The network stood still and then brought everything at once: go on with the newest,
+	 * or the whole delay stays in the call. The last frame dropped is decoded, for the
+	 * decoder's state.
+	 */
+	if (depth() < least_now)
+		least_now = depth();
+	if (++count_now >= BACKLOG_TIME) {
+		int n = least_now > target + BACKLOG_MAX ? least_now - target : 0;
+
+		skipped += n;
+		for (; n > 0; n--) {
+			s = slot_next();
+			if (s && n == 1)
+				opus_decode(dec, s->data, s->len, out, FRAME, 0);
+			slots[next_seq++ % SLOTS].len = 0;
+		}
+		least_now = SLOTS;
+		count_now = 0;
 	}
 	/* The two sound clocks differ: with more waiting than needed for 1 s, skip a frame */
 	if (depth() < least)
@@ -542,6 +564,12 @@ int main(int argc, char **argv)
 		if (bind(sock, (struct sockaddr *)&any, sizeof(any)))
 			die("bind");
 	}
+	/*
+	 * Few packets may wait for the network (the kernel takes its minimum, about 6 of them):
+	 * with its default a Wi-Fi that stands still sends the voice of seconds ago first
+	 */
+	err = 1;
+	setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &err, sizeof(err));
 	addr.sin_port = htons(port);
 	if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)))
 		die("connect");
@@ -609,9 +637,12 @@ int main(int argc, char **argv)
 				/* the peer's clock now: its last value plus the time since */
 				put32(packet + 8, peer_seen ? peer_clock + (now_ms() - peer_seen) : 0);
 				/* no peer (yet): not an error */
-				if (send(sock, packet, HEADER + n, 0) < 0 && errno != ECONNREFUSED &&
-				    errno != EAGAIN)
-					perror("send");
+				if (send(sock, packet, HEADER + n, 0) < 0) {
+					if (errno == EAGAIN)
+						unsent++;
+					else if (errno != ECONNREFUSED)
+						perror("send");
+				}
 			}
 			seq++;
 			fill = 0;
@@ -623,11 +654,13 @@ int main(int argc, char **argv)
 
 			if (even)
 				snprintf(gain, sizeof(gain), ", microphone x%.1f", mic_gain);
-			fprintf(stderr, "%4.0f s: sent %u, received %u, lost %u, late %u, made up %u, skipped %u, "
-				"waiting %d, round trip %d ms, dropouts %u, CPU %.0f%%, peaks: own %d, other %d%s%s\n",
-				t - start, seq, received, lost, late, concealed, skipped, depth(),
-				round_trip, xruns, 100 * (cpu() - cpu_shown) / (t - shown), mic_peak, far_peak, gain,
-				restarts ? ", peer started again" : "");
+			fprintf(stderr, "%4.0f s: sent %u (%u dropped), received %u, lost %u, late %u, made up %u, skipped %u, "
+				"waiting %d, round trip %d ms, dropouts %u, CPU %.0f%%, peaks: own %d, other %d%s",
+				t - start, seq, unsent, received, lost, late, concealed, skipped, depth(),
+				round_trip, xruns, 100 * (cpu() - cpu_shown) / (t - shown), mic_peak, far_peak, gain);
+			if (restarts)
+				fprintf(stderr, ", long gaps %u", restarts);
+			fputc('\n', stderr);
 			shown = t;
 			cpu_shown = cpu();
 			mic_peak = far_peak = 0;
@@ -636,7 +669,7 @@ int main(int argc, char **argv)
 	audio_close();
 	if (heard)
 		fclose(heard);
-	fprintf(stderr, "end after %.0f s: sent %u, received %u, lost %u, late %u, made up %u, skipped %u, dropouts %u\n",
-		now() - start, seq, received, lost, late, concealed, skipped, xruns);
+	fprintf(stderr, "end after %.0f s: sent %u (%u dropped), received %u, lost %u, late %u, made up %u, skipped %u, dropouts %u\n",
+		now() - start, seq, unsent, received, lost, late, concealed, skipped, xruns);
 	return 0;
 }
