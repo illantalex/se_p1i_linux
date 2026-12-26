@@ -1,6 +1,6 @@
 #!/bin/sh
 # call.sh PEER_ADDRESS [VOLUME] [p1icall options...] -- a test call with a PC through the earpiece
-# and the microphone (p1icall.c): sets the earpiece up (ear-path.sh, about 4 s), calls until
+# and the microphone (p1icall.c): sets the earpiece up (ear-path.sh, about 2 s), calls until
 # Ctrl-C (over ssh: ssh -t) or for -d SECONDS, then puts the route and the volume back.
 # NOT ENCRYPTED: over USB only.
 # VOLUME: "Playback Volume" meanwhile, default 8 (4 to 12 are comfortable at the ear; Symbian's
@@ -14,7 +14,8 @@ case $1 in [0-9]*) VOL=$1; shift ;; esac
 D=$(cd "$(dirname "$0")" && pwd)
 OLD=$(amixer -c0 cget name='Playback Volume' | sed -n 's/^ *: values=//p')
 vol() { amixer -q -c0 cset name='Playback Volume' "$1"; }
-ear() { "$D/ear-path.sh" "$1" > "/tmp/call-$1.log" 2>&1; }
+# in a session of its own: Ctrl-C or a closed terminal must not end it halfway
+ear() { setsid -w "$D/ear-path.sh" "$1" > "/tmp/call-$1.log" 2>&1 < /dev/null; }
 vol "$VOL"
 if ! ear on; then
 	echo "the earpiece setup failed:" >&2

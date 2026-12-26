@@ -14,9 +14,10 @@ hostname p1i
 # Keypad to console with Symbian-style Shift/Alt and the symbols printed on the keys
 p1ikbd
 
-# Battery level from the modem (/run/p1i-battery), warnings, poweroff when empty; radio off
+# The modem service: battery level (/run/p1i-battery), warnings, poweroff when empty, power key,
+# LEDs, earpiece; radio off
 mkdir -p /run
-p1ibat -r off
+db2001modem -d -r off
 
 # Hardware watchdog: a hang resets the phone into Symbian after 60 s (fed every 15 s)
 watchdog -T 60 -t 15 /dev/watchdog

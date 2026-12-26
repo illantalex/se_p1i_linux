@@ -11,7 +11,7 @@
  *
  * The control channel 0 speaks Linux's CAIF control protocol (net/caif/cfctrl.c): ENUM
  * (00 03 01) is answered with 00 23 01, RADIO_SET (00 08 <0|1>) with 00 28 <0|1> and
- * switches the radio (flight mode; p1ibat does that). LINK_SETUP of an AT channel
+ * switches the radio (flight mode; db2001modem does that). LINK_SETUP of an AT channel
  * (00 00 (chtype << 4) | 1, (priority << 3) | phyid, endpoint) was refused (00 30 ...) for
  * every channel type and endpoint tried, as was every other service (DECM, video, debug,
  * datagram with connection ids 0-22, RFM, utility): the channels seem fixed by Symbian's
@@ -34,7 +34,7 @@
  * for a start-up handshake from the application side (bridgedrv.ldd); booting Symbian
  * again restores the CAIF link.
  *
- * Stop p1ibat first (killall p1ibat): only one reader of UART3 works at a time.
+ * Stop the modem service first (db2001modem stop): only one reader of UART3 works at a time.
  *
  *   p1imodem listen SECONDS                print every frame received
  *   p1imodem sweep FROM TO HEX...          send the payload HEX (after the channel byte) to
@@ -311,7 +311,7 @@ static void send_frame(const uint8_t *payload, int n)
  * even another wake-up, before the modem has gone to sleep (CTS high). Sent faster than that,
  * CTS may still be low from the frame before, and the modem falls asleep in the middle of the
  * next one: a frame error (02 00 00 on channel 0), after which it takes in nothing any more.
- * The frames also stay CALL_GAP_S apart, as p1ibat's do.
+ * The frames also stay CALL_GAP_S apart, as db2001modem's do.
  */
 #define CALL_GAP_S	0.3
 #define CALL_REPLY_S	1

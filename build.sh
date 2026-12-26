@@ -69,6 +69,12 @@ for t in $OWN_TOOLS; do
 	arm-linux-gnueabi-gcc -O2 -Wall -c -Dmain=${t}_main -o "$GPIOD/tools/$t-multi.o" $t.c
 	OBJS="$OBJS $GPIOD/tools/$t-multi.o"
 done
+# db2001modem, the modem service, has several files: joined, with only its main visible
+arm-linux-gnueabi-gcc -O2 -Wall -r -Dmain=db2001modem_main -o "$GPIOD/tools/db2001modem-multi.o" \
+	db2001modem/*.c
+arm-linux-gnueabi-objcopy --keep-global-symbol=db2001modem_main "$GPIOD/tools/db2001modem-multi.o"
+OBJS="$OBJS $GPIOD/tools/db2001modem-multi.o"
+OWN_TOOLS="$OWN_TOOLS db2001modem"
 arm-linux-gnueabi-gcc -O2 -static -s -o "$GPIOD/tools/gpiod-multi" gpiod-multi.c $OBJS \
 	"$GPIOD/tools/tools-common.o" "$GPIOD/lib/.libs/libgpiod.a"
 mkdir -p rootfs/usr/bin

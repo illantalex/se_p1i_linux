@@ -173,6 +173,10 @@ playing or recording meanwhile; needs `other/opa_apf.txt` from this start's hand
     mpg123 -m -r 8000 -e s16 -o alsa -a plughw:0,0 song.mp3
     /root/mic/ear-path.sh off                             # back to the route before
 
+The modem's side of it is done by `db2001modem`, the service that owns the line to the modem (battery, power
+key, LEDs, radio, earpiece). It starts at boot; `db2001modem status` shows what it knows, and
+`db2001modem/test.py` tests it on the PC against a simulated modem.
+
 The earpiece is loud since patch 0101: start at `Playback Volume` 2 before holding it to the ear.
 
 The microphone works there too, also while playing (8 kHz mono only):

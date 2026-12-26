@@ -40,7 +40,7 @@ mount -o rw,noatime $ROOT /newroot || fallback "cannot mount $ROOT"
 [ -e /newroot/sbin/init ] || fallback "no /sbin/init on $ROOT"
 
 # Keep the root's copy of our tools (memdump, evdump, p1ikbd, dsptool, uartspy, p1ibat,
-# p1imodem, gpio*) and the firmware from this payload and the card current.
+# p1imodem, db2001modem, gpio*) and the firmware from this payload and the card current.
 if ! cmp -s /usr/bin/gpiod-multi /newroot/usr/local/bin/gpiod-multi; then
 	mkdir -p /newroot/usr/local/bin
 	cp /usr/bin/gpiod-multi /newroot/usr/local/bin/
@@ -68,18 +68,19 @@ chroot /newroot /usr/local/bin/busybox sh -c "B=/usr/local/bin/busybox
 	\$B head -c 1 /dev/random >/dev/null && \$B seedrng -d /var/lib/seedrng" \
 	</dev/null >/dev/null 2>&1 &
 
-# Battery level from the modem, low battery warnings, poweroff when empty; the modem's
-# radio goes off (flight mode: Linux has no use for the network yet; "p1ibat radio on").
+# The modem service: battery level, low battery warnings, poweroff when empty, power key, LEDs,
+# earpiece. The modem's radio goes off (flight mode: Linux has no use for the network yet;
+# "db2001modem radio on").
 # It runs inside the new root (its poweroff and /run), so it waits there for /dev, which
 # is moved in below.
 chroot /newroot /usr/local/bin/busybox sh -c "B=/usr/local/bin/busybox
 	while [ ! -c /dev/mem ]; do \$B sleep 1; done
-	exec /usr/local/bin/p1ibat -r off" </dev/null >/dev/null 2>&1 &
+	exec /usr/local/bin/db2001modem -d -r off" </dev/null >/dev/null 2>&1 &
 
 # Hardware watchdog: a hang (even with interrupts off) resets the phone into Symbian after
 # 60 s instead of leaving it dead until the battery comes out. Fed every 15 s; its clock
 # stops with the SoC's in STOP mode, so long sleeps are fine. Inside the new root, like
-# p1ibat (killed cleanly at shutdown, which disarms it).
+# db2001modem (killed cleanly at shutdown, which disarms it).
 chroot /newroot /usr/local/bin/busybox sh -c "B=/usr/local/bin/busybox
 	while [ ! -c /dev/watchdog ]; do \$B sleep 1; done
 	exec \$B watchdog -F -T 60 -t 15 /dev/watchdog" </dev/null >/dev/null 2>&1 &
@@ -87,7 +88,7 @@ chroot /newroot /usr/local/bin/busybox sh -c "B=/usr/local/bin/busybox
 # USB network to the PC: address, route, DNS, clock (see /etc/p1i-usbnet.sh).
 /etc/p1i-usbnet.sh /newroot
 
-# The keypad daemon, inside the new root like p1ibat: it opens the console in front by its
+# The keypad daemon, inside the new root like db2001modem: it opens the console in front by its
 # path on each switch (fbshell and other programs on their own console), which from the
 # initramfs root would no longer exist after switch_root. Typing works from the first getty
 # on.

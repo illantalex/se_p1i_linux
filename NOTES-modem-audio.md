@@ -1821,6 +1821,35 @@ Two weaknesses of `p1icall` made such stalls worse, both fixed:
 Checked on the PC with a simulated link (network namespaces, `tc` plug) that stands still for 1.5 s: the delay after
 it is 0.85 s with the old version, falling by 0.02 s per second, and 0.05 s, as before the stall, with the new one.
 
+## 12.42 One service for the modem: `db2001modem` (kernel #217, 2026-12-26)
+
+`p1ibat` and the scripts took turns on UART3: each script stopped `p1ibat`, sent its own requests and started it again.
+Now one program owns the line and does all OPA calls, `db2001modem/`; everything else asks it over a local socket:
+
+    db2001modem status | radio on|off | earpiece on|off | microphone on|off | call OBJECT METHOD [ARG...] | monitor | stop
+
+- `line.c`: the line's rules from 12.38, for every frame: CTS high before the break ends, CTS low before the first byte,
+  the break as soon as the last bit is out, 0.3 s between frames, also after its own restart.
+- `opa.c`: one request at a time, the next after the answer. After a LINK_ERR or three requests without an answer the
+  modem is left alone for 5 minutes. Addresses only from this Symbian boot's `opa.txt` and `opa_apf.txt`.
+- `phone.c`: battery, power key, LEDs, vibrator, radio, poweroff when empty, as `p1ibat` did (same `/run/p1i-battery`).
+- `audio.c`: the earpiece (12.30) and the microphone loop (12.24). A sequence is finished even if its client dies.
+
+`ear-path.sh` and `mic-loop.sh` are clients now. The downlink channel experiment (12.28, `CHAN=1` before) is in
+`ear-chan.sh`, not run since it was moved. It, `opa.sh` and `p1imodem` need the line for themselves: `modem-line.sh` stops
+the service around them.
+
+`db2001modem/test.py` runs it on a PC against a simulated modem that hangs when a rule of 12.38 is broken. It knows only
+the rules found so far.
+
+On the phone (kernel #216, started by hand instead of `p1ibat`): earpiece on 1.6 s, off 0.7 s, each request answered; the
+power key and a call over Wi-Fi worked. #217 starts it at boot. Not tried there yet: that start, the microphone loop, the
+vibrator, a long sleep.
+
+**Lost packets:** in that call 885 of the phone's first 5250 packets (17 %) did not reach the PC, in stretches of up to
+two thirds, but `p1icall` said 486: it started afresh after more than 5 missing frames and forgot them. It counts by the
+sequence numbers now. The longest round trip in the log was 0.41 s, so the delay fix (12.41) holds on Wi-Fi too.
+
 ## 13. File map
 
 | Path | Relevance |
@@ -1840,7 +1869,8 @@ it is 0.85 s with the old version, falling by 0.02 s per second, and 0.05 s, as 
 | `/media/illantalex/WorkData/projects/p1/m600fw/` | Supporting M600 CCPU/APF evidence |
 | `/media/illantalex/WorkData/projects/p1/linux_handover/` | regprobe, handover, mictest and trace tooling |
 | `~/projects/se/p1/z/Sys/Bin/ccpustorage.dll` | `CCcpuApfControl`: profile loads and named settings (12.24) |
-| `p1i_kernel/rootfs/root/opa.sh`, `p1ibat.c`, `p1imodem.c` | Existing Linux OPA/CAIF tools |
+| `p1i_kernel/db2001modem/` | The modem service: all OPA calls from Linux (12.42) |
+| `p1i_kernel/rootfs/root/opa.sh`, `p1ibat.c`, `p1imodem.c` | OPA/CAIF tools from before it, for experiments |
 | `p1i_kernel/rootfs/root/mic-loop.sh`, `opa-apf.sh`, `opa-profile.sh` | Microphone loop from Linux with this boot's callback (12.24) |
 | `p1i_kernel/linux/sound/arm/pnx4008-dsp.c` | Current ALSA/DSP ownership and capture/playback restrictions |
 | `p1i_kernel/dsptool.c`, `NOTES-dsp.md` | DSP tooling and shared-memory/message background |
