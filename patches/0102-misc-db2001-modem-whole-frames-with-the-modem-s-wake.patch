@@ -1,0 +1,1122 @@
+From a2e921894cde49717037667197b40e3343e723b8 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sat, 26 Dec 2026 21:46:05 +0100
+Subject: [PATCH] misc: db2001-modem: whole frames, with the modem's wake-up
+ rules
+
+The driver for the P1i's modem link passed single bytes on, and the
+program behind it had to keep the modem's rules for the break, CTS and the
+pauses between frames in time. A frame sent too early hangs the modem
+until its firmware is started again.
+
+Take one whole CAIF frame per write, check its length and checksum, and do
+the timing in the driver: 300 ms after the frame before and with the modem
+asleep, end the break, wait until it is awake, send, and set the break as
+soon as the last bit is out. When the modem has something to send, wake it
+up with the break off for 20 ms. Keep the CPU out of STOP mode for a second
+after a frame, so that the answer is not lost.
+
+CTS and its interrupt belong to the driver now, instead of a gpio-keys
+device. The modem is a DB2001, not specific to the P1i, so rename the
+driver from p1i-modem to db2001-modem.
+
+Tested in virtual machines with a simulated UART and modem, and on the
+phone: requests, the earpiece and a call.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ arch/arm/boot/dts/pnx4008-p1i.dts |  40 +-
+ drivers/misc/Kconfig              |  17 +-
+ drivers/misc/Makefile             |   2 +-
+ drivers/misc/db2001-modem.c       | 611 ++++++++++++++++++++++++++++++
+ drivers/misc/p1i-modem.c          | 360 ------------------
+ 5 files changed, 634 insertions(+), 396 deletions(-)
+ create mode 100644 drivers/misc/db2001-modem.c
+ delete mode 100644 drivers/misc/p1i-modem.c
+
+diff --git a/arch/arm/boot/dts/pnx4008-p1i.dts b/arch/arm/boot/dts/pnx4008-p1i.dts
+index d8fe36819..f219b39da 100755
+--- a/arch/arm/boot/dts/pnx4008-p1i.dts
++++ b/arch/arm/boot/dts/pnx4008-p1i.dts
+@@ -255,15 +255,22 @@ sic2: interrupt-controller@40010000 {
+ 
+ 		/*
+ 		 * UART3 = the modem link (CAIF serial to the DB2001, 115200 8N1 with Symbian's
+-		 * clock divider: U3CLK X/Y = 19/134 of 13 MHz = 16 x 115200), used by p1ibat as
+-		 * /dev/p1i-modem (drivers/misc/p1i-modem.c). Not the 8250 driver: it rewrites
+-		 * line control and FIFOs and lifts the break (the link's idle state) at every
+-		 * open and close, and the modem stopped taking frames after that (2026-11-03).
++		 * clock divider: U3CLK X/Y = 19/134 of 13 MHz = 16 x 115200), used by the modem
++		 * service as /dev/db2001-modem (drivers/misc/db2001-modem.c). Not the 8250
++		 * driver: it rewrites line control and FIFOs and lifts the break (the link's
++		 * idle state) at every open and close, and the modem stopped taking frames after
++		 * that (2026-11-03).
++		 *
++		 * CTS (GPI_05, low = the modem is awake) is not the UART's. With the break on,
++		 * the modem pulls it low when it has something to send. Its interrupt: SIC2 27
++		 * as on the LPC32xx, verified on the device (raw status follows the pin).
+ 		 */
+ 		uart3: serial@40080000 {
+-			compatible = "sonyericsson,p1i-modem-uart";
++			compatible = "sonyericsson,db2001-modem-uart";
+ 			reg = <0x40080000 0x1000>;
+-			interrupts = <7 IRQ_TYPE_LEVEL_HIGH>;
++			interrupts-extended = <&mic 7 IRQ_TYPE_LEVEL_HIGH>,
++					      <&sic2 27 IRQ_TYPE_EDGE_FALLING>;
++			cts-gpios = <&gpio 4 5 GPIO_ACTIVE_LOW>;
+ 		};
+ 
+ 		uart4: serial@40088000 {
+@@ -657,27 +664,6 @@ jog-dial {
+ 			linux,codes = <KEY_UP KEY_DOWN>;
+ 		};
+ 
+-		/*
+-		 * The modem's CTS (GPI_05, active low) as an event, so that p1ibat need not poll
+-		 * it: with the break on UART3's TX (the link's idle state) the modem pulls it low
+-		 * when it has something to send, and waits for a short wake-up. GPI_05's
+-		 * interrupt: SIC2 27 as on the LPC32xx, verified on the device (raw status
+-		 * follows the pin). Interrupt only: one press per falling edge, released after
+-		 * 5 ms.
+-		 */
+-		modem-cts {
+-			compatible = "gpio-keys";
+-			label = "P1i modem CTS";
+-
+-			modem-cts-key {
+-				label = "modem CTS";
+-				interrupt-parent = <&sic2>;
+-				interrupts = <27 IRQ_TYPE_EDGE_FALLING>;
+-				linux,code = <BTN_TRIGGER_HAPPY1>;
+-				debounce-interval = <5>;
+-			};
+-		};
+-
+ 		/*
+ 		 * PWM2 = BACKLIGHT_LEVEL, LPC32xx layout (drivers/pwm/pwm-lpc32xx.c), verified:
+ 		 * Symbian left 0x80000145 (enabled, reload 1, duty reg 0x45 = low 69/256) and
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index fe3685f97..9446b1c56 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -504,14 +504,15 @@ config PNX4008_IDLE
+ 	  and bus clocked at 13 MHz instead of 208/104 MHz, as its boot
+ 	  firmware (Symbian) does: less power while idle.
+ 
+-config P1I_MODEM
+-	tristate "Sony Ericsson P1i modem link (UART3)"
+-	depends on OF && HAS_IOMEM
+-	help
+-	  The P1i's link to its DB2001 modem: UART3 as /dev/p1i-modem,
+-	  interrupt driven, used exactly as the boot firmware (Symbian) set
+-	  it up. Only the break is changed, on request (ioctl TIOCSBRK and
+-	  TIOCCBRK).
++config DB2001_MODEM
++	tristate "DB2001 modem link (Sony Ericsson P1i)"
++	depends on OF && HAS_IOMEM && GPIOLIB
++	select CRC_CCITT
++	help
++	  The serial link to the DB2001 modem of Sony Ericsson phones (the
++	  P1i's UART3) as /dev/db2001-modem, used exactly as the boot firmware
++	  (Symbian) set it up. Takes whole CAIF frames and keeps the modem's
++	  rules for waking it up and for the pauses between them.
+ 
+ source "drivers/misc/c2port/Kconfig"
+ source "drivers/misc/eeprom/Kconfig"
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index ecace9d28..df0cc9092 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -62,5 +62,5 @@ obj-$(CONFIG_HI6421V600_IRQ)	+= hi6421v600-irq.o
+ obj-$(CONFIG_OPEN_DICE)		+= open-dice.o
+ obj-$(CONFIG_GP_PCI1XXXX)	+= mchp_pci1xxxx/
+ obj-$(CONFIG_VCPU_STALL_DETECTOR)	+= vcpu_stall_detector.o
+-obj-$(CONFIG_P1I_MODEM)		+= p1i-modem.o
++obj-$(CONFIG_DB2001_MODEM)	+= db2001-modem.o
+ obj-$(CONFIG_PNX4008_IDLE)	+= pnx4008-idle.o pnx4008-stop.o
+diff --git a/drivers/misc/db2001-modem.c b/drivers/misc/db2001-modem.c
+new file mode 100644
+index 000000000..2be0ee57c
+--- /dev/null
++++ b/drivers/misc/db2001-modem.c
+@@ -0,0 +1,611 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * The link to a DB2001 modem (Sony Ericsson P1i: UART3, CAIF serial) as /dev/db2001-modem.
++ *
++ * Symbian sets the UART up (115200 8N1, FIFOs, its clock divider) and keeps a break on the
++ * TX line while it does not talk to the modem: the link's idle state. The generic 8250 driver
++ * rewrites the line control and FIFO registers and lifts the break whenever the port is opened
++ * or closed; with it, the modem stopped accepting frames. This driver uses the UART as Symbian
++ * left it, and changes nothing but the break.
++ *
++ * Both sides sleep between frames. The modem shows on CTS (active low) whether it is awake. A
++ * frame that reaches it while it goes to sleep loses bytes, and after that it takes in nothing
++ * until its firmware is started again. So the driver sends whole frames, each like this, as
++ * Symbian's own driver does:
++ *
++ *   1. at least 300 ms after the frame before, and with CTS high: the modem is asleep
++ *   2. break off, wait for CTS low: it is awake
++ *   3. the frame, and the break on as soon as the last stop bit has left
++ *
++ * CTS low while the break is on: the modem has something to send and waits to be woken up,
++ * with the break off for 20 ms. Its answer to a frame comes without that, so the second after
++ * a frame is left alone.
++ *
++ *   open      one user at a time. Bytes already in the FIFO are kept
++ *   write     one whole CAIF frame: length (16 bits, little endian: payload + 2), payload, its
++ *             FCS-16; -EINVAL for anything else. Returns once the last stop bit has left.
++ *             -EBUSY: the modem did not go to sleep, -ETIMEDOUT: it did not wake up; nothing
++ *             was sent then. With O_NONBLOCK it returns at once, or -EAGAIN while the frame
++ *             before is not out; the next read or write reports what became of the frame
++ *   read      received bytes, as they come
++ *   poll      EPOLLIN: bytes, EPOLLOUT: the last frame is out, EPOLLERR: it was not sent
++ *   release   a frame that still waits is dropped; the break is on
++ *
++ * STOP mode stops the UART's clock, and frames from the modem are lost then. While one may come
++ * in (break off, a second after a frame, 50 ms after a wake-up or the last byte), a CPU latency
++ * PM QoS request keeps the idle code out of STOP.
++ *
++ * Receive overruns (in the UART or in the driver's buffer) are counted in sysfs: overruns.
++ */
++
++#include <linux/crc-ccitt.h>
++#include <linux/delay.h>
++#include <linux/fs.h>
++#include <linux/gpio/consumer.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/kfifo.h>
++#include <linux/ktime.h>
++#include <linux/miscdevice.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/pm_qos.h>
++#include <linux/poll.h>
++#include <linux/serial_reg.h>
++#include <linux/uaccess.h>
++#include <linux/wait.h>
++#include <linux/workqueue.h>
++#include <asm/unaligned.h>
++
++/* 16550 registers on a 4-byte stride */
++#define DB2001_REG(r)		((r) << 2)
++#define DB2001_RX_BUF		4096
++#define DB2001_TX_MAX		256
++#define DB2001_TX_MIN		6	/* length, 2 bytes of payload, FCS */
++
++/* All in ms */
++#define DB2001_GAP		300	/* between two frames */
++#define DB2001_QUIET		1000	/* after a frame: the answer comes without a wake-up */
++#define DB2001_NUDGE		20	/* the break off to wake the modem up */
++#define DB2001_NUDGE_GAP	500
++#define DB2001_SLEEP_MAX	5000	/* for the modem to go to sleep */
++#define DB2001_WAKE_MAX		3000	/* for it to wake up */
++#define DB2001_TAIL		50	/* awake after the last byte or a wake-up */
++#define DB2001_SETTLE		100	/* after a frame, CTS goes high: 3 to 26 seen */
++
++struct db2001_modem {
++	void __iomem *base;
++	struct gpio_desc *cts;
++	int irq, cts_irq;
++	spinlock_t lock;		/* registers, receive buffer, tx_len, tx_error */
++	wait_queue_head_t wait;
++	unsigned long open;
++	bool closing;
++	unsigned long overruns;
++	DECLARE_KFIFO(rx, u8, DB2001_RX_BUF);
++
++	struct mutex write_lock;
++	u8 tx[DB2001_TX_MAX];
++	size_t tx_len;			/* 0: no frame waits */
++	int tx_error;			/* of the last frame, until it is reported */
++	ktime_t tx_since;
++
++	/* Everything that changes the break runs here, so one at a time */
++	struct workqueue_struct *wq;
++	struct delayed_work line_work;
++	ktime_t sent, nudged;
++
++	struct pm_qos_request qos;	/* while the line is awake */
++	struct delayed_work asleep_work;
++	ktime_t awake_until;
++	struct miscdevice misc;
++};
++
++static u32 db2001_in(struct db2001_modem *m, int reg)
++{
++	return readl(m->base + DB2001_REG(reg));
++}
++
++static void db2001_out(struct db2001_modem *m, int reg, u32 val)
++{
++	writel(val, m->base + DB2001_REG(reg));
++}
++
++static void db2001_set_break(struct db2001_modem *m, bool on)
++{
++	unsigned long flags;
++	u32 lcr;
++
++	spin_lock_irqsave(&m->lock, flags);
++	lcr = db2001_in(m, UART_LCR);
++	if (on)
++		lcr |= UART_LCR_SBC;
++	else
++		lcr &= ~UART_LCR_SBC;
++	db2001_out(m, UART_LCR, lcr);
++	spin_unlock_irqrestore(&m->lock, flags);
++}
++
++/* CTS low */
++static bool db2001_modem_awake(struct db2001_modem *m)
++{
++	return gpiod_get_value(m->cts) > 0;
++}
++
++/* ms from now until t + after; 0 or less: that time has come */
++static s64 db2001_until(ktime_t t, unsigned int after)
++{
++	return ktime_to_ms(ktime_sub(ktime_add_ms(t, after), ktime_get()) + NSEC_PER_MSEC - 1);
++}
++
++/* ---- the CPU's sleep ---- */
++
++static void db2001_stay_awake(struct db2001_modem *m, unsigned int ms)
++{
++	ktime_t until = ktime_add_ms(ktime_get(), ms);
++	unsigned long flags;
++
++	spin_lock_irqsave(&m->lock, flags);
++	if (ktime_after(until, m->awake_until))
++		m->awake_until = until;
++	spin_unlock_irqrestore(&m->lock, flags);
++}
++
++static void db2001_asleep_work(struct work_struct *work)
++{
++	struct db2001_modem *m = container_of(work, struct db2001_modem, asleep_work.work);
++	unsigned long flags;
++	s64 left;
++
++	spin_lock_irqsave(&m->lock, flags);
++	left = db2001_until(m->awake_until, 0);
++	spin_unlock_irqrestore(&m->lock, flags);
++	if (left > 0)
++		queue_delayed_work(m->wq, &m->asleep_work, msecs_to_jiffies(left));
++	else if (cpu_latency_qos_request_active(&m->qos))
++		cpu_latency_qos_remove_request(&m->qos);
++}
++
++/* The break off and on again; only from line_work */
++static void db2001_wake_up(struct db2001_modem *m)
++{
++	cancel_delayed_work(&m->asleep_work);	/* the same ordered queue: it does not run now */
++	if (!cpu_latency_qos_request_active(&m->qos))
++		cpu_latency_qos_add_request(&m->qos, 0);
++	db2001_set_break(m, false);
++}
++
++static void db2001_rest(struct db2001_modem *m, unsigned int awake_ms)
++{
++	db2001_set_break(m, true);
++	db2001_stay_awake(m, awake_ms);
++	queue_delayed_work(m->wq, &m->asleep_work, msecs_to_jiffies(awake_ms));
++}
++
++/* ---- the line ---- */
++
++static void db2001_nudge(struct db2001_modem *m)
++{
++	db2001_wake_up(m);
++	msleep(DB2001_NUDGE);
++	db2001_rest(m, DB2001_TAIL);
++	m->nudged = ktime_get();
++}
++
++/* ms until the modem, if it wants to send, may be woken up for that */
++static s64 db2001_nudge_in(struct db2001_modem *m)
++{
++	return max(db2001_until(m->sent, DB2001_QUIET), db2001_until(m->nudged, DB2001_NUDGE_GAP));
++}
++
++static int db2001_fill_fifo(struct db2001_modem *m)
++{
++	size_t i;
++	u32 lsr;
++	int ret;
++
++	for (i = 0; i < m->tx_len; i++) {
++		/* THRE: the transmit FIFO is empty, 32 bytes may follow without a check */
++		if (i % 32 == 0) {
++			ret = readl_poll_timeout(m->base + DB2001_REG(UART_LSR), lsr,
++						 lsr & UART_LSR_THRE, 100, 20000);
++			if (ret)
++				return -EIO;
++		}
++		db2001_out(m, UART_TX, m->tx[i]);
++	}
++	/* TEMT: the last stop bit is out; the break would cut it off */
++	ret = readl_poll_timeout(m->base + DB2001_REG(UART_LSR), lsr,
++				 lsr & UART_LSR_TEMT, 100, 20000);
++	return ret ? -EIO : 0;
++}
++
++static int db2001_send(struct db2001_modem *m)
++{
++	ktime_t start;
++	s64 left;
++	int ret;
++
++	for (;;) {
++		if (READ_ONCE(m->closing))
++			return -ECANCELED;
++		left = db2001_until(m->sent, DB2001_GAP);
++		if (left > 0) {
++			msleep(left);
++			continue;
++		}
++		if (!db2001_modem_awake(m))
++			break;
++		if (db2001_until(m->tx_since, DB2001_SLEEP_MAX) <= 0)
++			return -EBUSY;
++		if (db2001_nudge_in(m) <= 0)
++			db2001_nudge(m);
++		usleep_range(1000, 1500);
++	}
++
++	db2001_wake_up(m);
++	start = ktime_get();
++	while (!db2001_modem_awake(m)) {
++		if (READ_ONCE(m->closing) || db2001_until(start, DB2001_WAKE_MAX) <= 0) {
++			db2001_rest(m, DB2001_TAIL);
++			m->sent = ktime_get();
++			return m->closing ? -ECANCELED : -ETIMEDOUT;
++		}
++		usleep_range(200, 500);
++	}
++	ret = db2001_fill_fifo(m);
++	db2001_rest(m, DB2001_QUIET);
++	m->sent = ktime_get();
++	return ret;
++}
++
++static void db2001_line_work(struct work_struct *work)
++{
++	struct db2001_modem *m = container_of(work, struct db2001_modem, line_work.work);
++	unsigned long flags;
++	s64 left;
++	int ret;
++
++	if (READ_ONCE(m->closing))
++		return;
++	if (READ_ONCE(m->tx_len)) {
++		ret = db2001_send(m);
++		spin_lock_irqsave(&m->lock, flags);
++		m->tx_len = 0;
++		m->tx_error = ret;
++		spin_unlock_irqrestore(&m->lock, flags);
++		wake_up(&m->wait);
++		/* CTS went low for this frame: not a wish to send */
++		for (left = DB2001_SETTLE; left > 0 && db2001_modem_awake(m); left--)
++			usleep_range(1000, 1200);
++	}
++	if (!db2001_modem_awake(m))
++		return;
++	left = db2001_nudge_in(m);
++	if (left <= 0) {
++		db2001_nudge(m);
++		left = DB2001_NUDGE_GAP;	/* look again then */
++	}
++	/* does nothing if a write has queued it at once meanwhile; that run comes back here */
++	queue_delayed_work(m->wq, &m->line_work, msecs_to_jiffies(left));
++}
++
++static irqreturn_t db2001_cts_irq(int irq, void *data)
++{
++	struct db2001_modem *m = data;
++
++	/* before the time that a run already waits for: it looks at the level then */
++	queue_delayed_work(m->wq, &m->line_work, 0);
++	return IRQ_HANDLED;
++}
++
++static irqreturn_t db2001_irq(int irq, void *data)
++{
++	struct db2001_modem *m = data;
++	irqreturn_t ret = IRQ_NONE;
++	int rounds = 64;	/* a condition that does not clear must not hold the CPU */
++	unsigned long flags;
++	u32 lsr;
++	u8 c;
++
++	spin_lock_irqsave(&m->lock, flags);
++	while (!(db2001_in(m, UART_IIR) & UART_IIR_NO_INT) && rounds--) {
++		ret = IRQ_HANDLED;
++		lsr = db2001_in(m, UART_LSR);
++		if (lsr & UART_LSR_OE)
++			m->overruns++;
++		if (!(lsr & UART_LSR_DR)) {
++			/*
++			 * A character timeout with an empty FIFO (seen on this UART after the
++			 * boot firmware) only goes away with a read.
++			 */
++			db2001_in(m, UART_RX);
++			continue;
++		}
++		do {
++			c = db2001_in(m, UART_RX);
++			if (!kfifo_put(&m->rx, c))
++				m->overruns++;
++		} while ((lsr = db2001_in(m, UART_LSR)) & UART_LSR_DR);
++	}
++	spin_unlock_irqrestore(&m->lock, flags);
++
++	if (ret == IRQ_HANDLED) {
++		db2001_stay_awake(m, DB2001_TAIL);
++		wake_up(&m->wait);
++	}
++	return ret;
++}
++
++/* ---- the device ---- */
++
++static int db2001_open(struct inode *inode, struct file *file)
++{
++	struct db2001_modem *m = container_of(file->private_data, struct db2001_modem, misc);
++	unsigned long flags;
++	int ret;
++
++	if (test_and_set_bit(0, &m->open))
++		return -EBUSY;
++	file->private_data = m;
++	kfifo_reset(&m->rx);
++	m->tx_len = 0;
++	m->tx_error = 0;
++	m->closing = false;
++	/* something else may just have used the line, past this driver */
++	m->sent = ktime_get();
++
++	ret = request_irq(m->irq, db2001_irq, 0, "db2001-modem", m);
++	if (ret)
++		goto err_open;
++	ret = request_irq(m->cts_irq, db2001_cts_irq, 0, "db2001-modem-cts", m);
++	if (ret)
++		goto err_irq;
++	db2001_set_break(m, true);
++	spin_lock_irqsave(&m->lock, flags);
++	db2001_out(m, UART_IER, UART_IER_RDI | UART_IER_RLSI);
++	spin_unlock_irqrestore(&m->lock, flags);
++	/* Bytes that came before the interrupt was there: collect them now */
++	db2001_irq(m->irq, m);
++	/* and CTS may be low already */
++	queue_delayed_work(m->wq, &m->line_work, 0);
++	return nonseekable_open(inode, file);
++
++err_irq:
++	free_irq(m->irq, m);
++err_open:
++	clear_bit(0, &m->open);
++	return ret;
++}
++
++static int db2001_release(struct inode *inode, struct file *file)
++{
++	struct db2001_modem *m = file->private_data;
++	unsigned long flags;
++
++	WRITE_ONCE(m->closing, true);
++	free_irq(m->cts_irq, m);
++	/* not in the middle of a frame: that one is finished, and the break is on */
++	cancel_delayed_work_sync(&m->line_work);
++	spin_lock_irqsave(&m->lock, flags);
++	db2001_out(m, UART_IER, 0);
++	spin_unlock_irqrestore(&m->lock, flags);
++	free_irq(m->irq, m);
++	cancel_delayed_work_sync(&m->asleep_work);
++	if (cpu_latency_qos_request_active(&m->qos))
++		cpu_latency_qos_remove_request(&m->qos);
++	clear_bit(0, &m->open);
++	return 0;
++}
++
++/* What became of the last frame, reported once */
++static int db2001_take_error(struct db2001_modem *m)
++{
++	unsigned long flags;
++	int ret;
++
++	spin_lock_irqsave(&m->lock, flags);
++	ret = m->tx_error;
++	m->tx_error = 0;
++	spin_unlock_irqrestore(&m->lock, flags);
++	return ret;
++}
++
++static ssize_t db2001_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
++{
++	struct db2001_modem *m = file->private_data;
++	u8 tmp[256];
++	unsigned long flags;
++	unsigned int n;
++	int ret;
++
++	if (!count)
++		return 0;
++	for (;;) {
++		if (file->f_flags & O_NONBLOCK) {
++			ret = db2001_take_error(m);
++			if (ret)
++				return ret;
++		}
++		spin_lock_irqsave(&m->lock, flags);
++		n = kfifo_out(&m->rx, tmp, min(count, sizeof(tmp)));
++		spin_unlock_irqrestore(&m->lock, flags);
++		if (n)
++			break;
++		if (file->f_flags & O_NONBLOCK)
++			return -EAGAIN;
++		ret = wait_event_interruptible(m->wait, !kfifo_is_empty(&m->rx));
++		if (ret)
++			return ret;
++	}
++	if (copy_to_user(buf, tmp, n))
++		return -EFAULT;
++	return n;
++}
++
++static ssize_t db2001_write(struct file *file, const char __user *buf, size_t count,
++			    loff_t *ppos)
++{
++	struct db2001_modem *m = file->private_data;
++	bool nonblock = file->f_flags & O_NONBLOCK;
++	u8 tmp[DB2001_TX_MAX];
++	unsigned long flags;
++	int ret;
++
++	if (count < DB2001_TX_MIN || count > sizeof(tmp))
++		return -EINVAL;
++	if (copy_from_user(tmp, buf, count))
++		return -EFAULT;
++	if (get_unaligned_le16(tmp) != count - 2 ||
++	    get_unaligned_le16(tmp + count - 2) != crc_ccitt(0xffff, tmp + 2, count - 4))
++		return -EINVAL;
++
++	if (nonblock) {
++		if (!mutex_trylock(&m->write_lock))
++			return -EAGAIN;
++		ret = READ_ONCE(m->tx_len) ? -EAGAIN : db2001_take_error(m);
++	} else {
++		ret = mutex_lock_interruptible(&m->write_lock);
++		if (ret)
++			return ret;
++		/* one from before, without waiting (O_NONBLOCK can change) */
++		wait_event(m->wait, !READ_ONCE(m->tx_len));
++	}
++	if (ret)
++		goto out;
++
++	memcpy(m->tx, tmp, count);
++	m->tx_since = ktime_get();
++	spin_lock_irqsave(&m->lock, flags);
++	m->tx_error = 0;
++	m->tx_len = count;
++	spin_unlock_irqrestore(&m->lock, flags);
++	mod_delayed_work(m->wq, &m->line_work, 0);
++	if (!nonblock) {
++		/* bounded: DB2001_SLEEP_MAX + DB2001_WAKE_MAX and the frame */
++		wait_event(m->wait, !READ_ONCE(m->tx_len));
++		ret = db2001_take_error(m);
++	}
++out:
++	mutex_unlock(&m->write_lock);
++	return ret ? ret : count;
++}
++
++static __poll_t db2001_poll(struct file *file, poll_table *wait)
++{
++	struct db2001_modem *m = file->private_data;
++	__poll_t mask = 0;
++	unsigned long flags;
++
++	poll_wait(file, &m->wait, wait);
++	spin_lock_irqsave(&m->lock, flags);
++	if (!kfifo_is_empty(&m->rx))
++		mask |= EPOLLIN | EPOLLRDNORM;
++	if (!m->tx_len)
++		mask |= EPOLLOUT | EPOLLWRNORM;
++	if (m->tx_error)
++		mask |= EPOLLERR;
++	spin_unlock_irqrestore(&m->lock, flags);
++	return mask;
++}
++
++static const struct file_operations db2001_fops = {
++	.owner		= THIS_MODULE,
++	.open		= db2001_open,
++	.release	= db2001_release,
++	.read		= db2001_read,
++	.write		= db2001_write,
++	.poll		= db2001_poll,
++	.llseek		= no_llseek,
++};
++
++static ssize_t overruns_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	/* misc devices carry their struct miscdevice as driver data */
++	struct db2001_modem *m = container_of(dev_get_drvdata(dev), struct db2001_modem, misc);
++
++	return sysfs_emit(buf, "%lu\n", m->overruns);
++}
++static DEVICE_ATTR_RO(overruns);
++
++static struct attribute *db2001_attrs[] = {
++	&dev_attr_overruns.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(db2001);
++
++static int db2001_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct db2001_modem *m;
++	int ret;
++
++	m = devm_kzalloc(dev, sizeof(*m), GFP_KERNEL);
++	if (!m)
++		return -ENOMEM;
++	m->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(m->base))
++		return PTR_ERR(m->base);
++	m->irq = platform_get_irq(pdev, 0);
++	if (m->irq < 0)
++		return m->irq;
++	m->cts_irq = platform_get_irq(pdev, 1);
++	if (m->cts_irq < 0)
++		return m->cts_irq;
++	m->cts = devm_gpiod_get(dev, "cts", GPIOD_IN);
++	if (IS_ERR(m->cts))
++		return dev_err_probe(dev, PTR_ERR(m->cts), "no CTS\n");
++
++	spin_lock_init(&m->lock);
++	INIT_KFIFO(m->rx);
++	init_waitqueue_head(&m->wait);
++	mutex_init(&m->write_lock);
++	INIT_DELAYED_WORK(&m->line_work, db2001_line_work);
++	INIT_DELAYED_WORK(&m->asleep_work, db2001_asleep_work);
++	m->wq = alloc_ordered_workqueue("db2001-modem", WQ_HIGHPRI);
++	if (!m->wq)
++		return -ENOMEM;
++
++	m->misc.minor = MISC_DYNAMIC_MINOR;
++	m->misc.name = "db2001-modem";
++	m->misc.fops = &db2001_fops;
++	m->misc.parent = dev;
++	m->misc.groups = db2001_groups;
++	platform_set_drvdata(pdev, m);
++	ret = misc_register(&m->misc);
++	if (ret)
++		destroy_workqueue(m->wq);
++	return ret;
++}
++
++static int db2001_remove(struct platform_device *pdev)
++{
++	struct db2001_modem *m = platform_get_drvdata(pdev);
++
++	misc_deregister(&m->misc);
++	destroy_workqueue(m->wq);
++	return 0;
++}
++
++static const struct of_device_id db2001_of_match[] = {
++	{ .compatible = "sonyericsson,db2001-modem-uart" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, db2001_of_match);
++
++static struct platform_driver db2001_driver = {
++	.probe = db2001_probe,
++	.remove = db2001_remove,
++	.driver = {
++		.name = "db2001-modem",
++		.of_match_table = db2001_of_match,
++		/* unbinding it under an open file would leave that with freed memory */
++		.suppress_bind_attrs = true,
++	},
++};
++module_platform_driver(db2001_driver);
++
++MODULE_DESCRIPTION("DB2001 modem link (UART as the boot firmware set it up)");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/misc/p1i-modem.c b/drivers/misc/p1i-modem.c
+deleted file mode 100644
+index f2631d1d4..000000000
+--- a/drivers/misc/p1i-modem.c
++++ /dev/null
+@@ -1,360 +0,0 @@
+-// SPDX-License-Identifier: GPL-2.0
+-/*
+- * The Sony Ericsson P1i's modem link: UART3, CAIF serial to the DB2001 modem, as /dev/p1i-modem.
+- *
+- * Symbian sets the UART up (115200 8N1, FIFOs, its clock divider) and keeps a break on the
+- * TX line while it does not talk to the modem: the link's idle state. Lifting the break
+- * wakes the modem. The generic 8250 driver rewrites the line control and FIFO registers and
+- * lifts the break whenever the port is opened or closed; with it, the modem stopped
+- * accepting frames (2026-11-03). This driver uses the UART as Symbian left it:
+- *
+- *   probe     maps the registers, touches none
+- *   open      receive interrupts on (IER: data available + line status); bytes already in
+- *             the FIFO are kept
+- *   read      received bytes (blocking or not, poll() works)
+- *   write     the bytes go out through the FIFO; returns once the last stop bit has left
+- *             (the break must not cut a frame off)
+- *   ioctl     TIOCSBRK / TIOCCBRK: break on / off; nothing else changes line control
+- *   release   receive interrupts off, break on
+- *
+- * While the line is awake (break off, and P1I_MODEM_TAIL_MS after the last received byte
+- * once it is back on) a CPU latency PM QoS request keeps pnx4008-idle out of STOP mode and
+- * direct run: STOP stops the UART's clock, and the modem's frames were lost then (more
+- * than half of the replies over a few hours, and the power key's notifications).
+- *
+- * Receive overruns (in the UART or in the driver's buffer) are counted in sysfs: overruns.
+- * One user at a time.
+- */
+-
+-#include <linux/delay.h>
+-#include <linux/fs.h>
+-#include <linux/interrupt.h>
+-#include <linux/io.h>
+-#include <linux/iopoll.h>
+-#include <linux/kfifo.h>
+-#include <linux/miscdevice.h>
+-#include <linux/mod_devicetable.h>
+-#include <linux/module.h>
+-#include <linux/platform_device.h>
+-#include <linux/pm_qos.h>
+-#include <linux/poll.h>
+-#include <linux/serial_reg.h>
+-#include <linux/termios.h>
+-#include <linux/uaccess.h>
+-#include <linux/wait.h>
+-
+-/* 16550 registers on a 4-byte stride */
+-#define P1I_MODEM_REG(r)	((r) << 2)
+-#define P1I_MODEM_RX_BUF	4096
+-#define P1I_MODEM_TX_MAX	256
+-#define P1I_MODEM_TAIL_MS	50	/* awake after the break, for a frame still coming in */
+-
+-struct p1i_modem {
+-	void __iomem *base;
+-	int irq;
+-	spinlock_t lock;		/* registers and the receive buffer */
+-	DECLARE_KFIFO(rx, u8, P1I_MODEM_RX_BUF);
+-	wait_queue_head_t wait;
+-	struct mutex tx_lock;
+-	unsigned long open;
+-	unsigned long overruns;
+-	struct pm_qos_request qos;	/* while the line is awake */
+-	struct delayed_work asleep_work;
+-	struct miscdevice misc;
+-};
+-
+-static u32 p1i_modem_in(struct p1i_modem *m, int reg)
+-{
+-	return readl(m->base + P1I_MODEM_REG(reg));
+-}
+-
+-static void p1i_modem_out(struct p1i_modem *m, int reg, u32 val)
+-{
+-	writel(val, m->base + P1I_MODEM_REG(reg));
+-}
+-
+-static void p1i_modem_set_break(struct p1i_modem *m, bool on)
+-{
+-	unsigned long flags;
+-	u32 lcr;
+-
+-	spin_lock_irqsave(&m->lock, flags);
+-	lcr = p1i_modem_in(m, UART_LCR);
+-	if (on)
+-		lcr |= UART_LCR_SBC;
+-	else
+-		lcr &= ~UART_LCR_SBC;
+-	p1i_modem_out(m, UART_LCR, lcr);
+-	spin_unlock_irqrestore(&m->lock, flags);
+-}
+-
+-static bool p1i_modem_break_on(struct p1i_modem *m)
+-{
+-	return p1i_modem_in(m, UART_LCR) & UART_LCR_SBC;
+-}
+-
+-/* The line awake: no STOP or direct run until the break is back on and the line quiet */
+-static void p1i_modem_awake(struct p1i_modem *m)
+-{
+-	cancel_delayed_work_sync(&m->asleep_work);
+-	if (!cpu_latency_qos_request_active(&m->qos))
+-		cpu_latency_qos_add_request(&m->qos, 0);
+-}
+-
+-static void p1i_modem_asleep_work(struct work_struct *work)
+-{
+-	struct p1i_modem *m = container_of(work, struct p1i_modem, asleep_work.work);
+-
+-	/* a receive interrupt may have scheduled this after the break went off again */
+-	if (p1i_modem_break_on(m) && cpu_latency_qos_request_active(&m->qos))
+-		cpu_latency_qos_remove_request(&m->qos);
+-}
+-
+-static irqreturn_t p1i_modem_irq(int irq, void *data)
+-{
+-	struct p1i_modem *m = data;
+-	irqreturn_t ret = IRQ_NONE;
+-	int rounds = 64;	/* a condition that does not clear must not hold the CPU */
+-	u32 lsr;
+-	u8 c;
+-
+-	spin_lock(&m->lock);
+-	while (!(p1i_modem_in(m, UART_IIR) & UART_IIR_NO_INT) && rounds--) {
+-		ret = IRQ_HANDLED;
+-		lsr = p1i_modem_in(m, UART_LSR);
+-		if (lsr & UART_LSR_OE)
+-			m->overruns++;
+-		if (!(lsr & UART_LSR_DR)) {
+-			/*
+-			 * A character timeout with an empty FIFO (seen on this UART after the
+-			 * boot firmware) only goes away with a read.
+-			 */
+-			p1i_modem_in(m, UART_RX);
+-			continue;
+-		}
+-		do {
+-			c = p1i_modem_in(m, UART_RX);
+-			if (!kfifo_put(&m->rx, c))
+-				m->overruns++;
+-		} while ((lsr = p1i_modem_in(m, UART_LSR)) & UART_LSR_DR);
+-	}
+-	spin_unlock(&m->lock);
+-
+-	if (ret == IRQ_HANDLED) {
+-		/* still receiving after the break went on: stay awake a little longer */
+-		if (delayed_work_pending(&m->asleep_work))
+-			mod_delayed_work(system_wq, &m->asleep_work, msecs_to_jiffies(P1I_MODEM_TAIL_MS));
+-		wake_up_interruptible(&m->wait);
+-	}
+-	return ret;
+-}
+-
+-static int p1i_modem_open(struct inode *inode, struct file *file)
+-{
+-	struct p1i_modem *m = container_of(file->private_data, struct p1i_modem, misc);
+-	unsigned long flags;
+-	int ret;
+-
+-	if (test_and_set_bit(0, &m->open))
+-		return -EBUSY;
+-	file->private_data = m;
+-	kfifo_reset(&m->rx);
+-
+-	ret = request_irq(m->irq, p1i_modem_irq, 0, "p1i-modem", m);
+-	if (ret) {
+-		clear_bit(0, &m->open);
+-		return ret;
+-	}
+-	spin_lock_irqsave(&m->lock, flags);
+-	p1i_modem_out(m, UART_IER, UART_IER_RDI | UART_IER_RLSI);
+-	spin_unlock_irqrestore(&m->lock, flags);
+-	/* Bytes that came before the interrupt was there: collect them now */
+-	local_irq_save(flags);
+-	p1i_modem_irq(m->irq, m);
+-	local_irq_restore(flags);
+-	return 0;
+-}
+-
+-static int p1i_modem_release(struct inode *inode, struct file *file)
+-{
+-	struct p1i_modem *m = file->private_data;
+-	unsigned long flags;
+-
+-	spin_lock_irqsave(&m->lock, flags);
+-	p1i_modem_out(m, UART_IER, 0);
+-	spin_unlock_irqrestore(&m->lock, flags);
+-	free_irq(m->irq, m);
+-	p1i_modem_set_break(m, true);
+-	cancel_delayed_work_sync(&m->asleep_work);
+-	if (cpu_latency_qos_request_active(&m->qos))
+-		cpu_latency_qos_remove_request(&m->qos);
+-	clear_bit(0, &m->open);
+-	return 0;
+-}
+-
+-static ssize_t p1i_modem_read(struct file *file, char __user *buf, size_t count,
+-			      loff_t *ppos)
+-{
+-	struct p1i_modem *m = file->private_data;
+-	u8 tmp[256];
+-	unsigned long flags;
+-	unsigned int n;
+-	int ret;
+-
+-	for (;;) {
+-		spin_lock_irqsave(&m->lock, flags);
+-		n = kfifo_out(&m->rx, tmp, min(count, sizeof(tmp)));
+-		spin_unlock_irqrestore(&m->lock, flags);
+-		if (n)
+-			break;
+-		if (file->f_flags & O_NONBLOCK)
+-			return -EAGAIN;
+-		ret = wait_event_interruptible(m->wait, !kfifo_is_empty(&m->rx));
+-		if (ret)
+-			return ret;
+-	}
+-	if (copy_to_user(buf, tmp, n))
+-		return -EFAULT;
+-	return n;
+-}
+-
+-static ssize_t p1i_modem_write(struct file *file, const char __user *buf, size_t count,
+-			       loff_t *ppos)
+-{
+-	struct p1i_modem *m = file->private_data;
+-	u8 tmp[P1I_MODEM_TX_MAX];
+-	size_t i;
+-	u32 lsr;
+-	int ret;
+-
+-	count = min_t(size_t, count, sizeof(tmp));
+-	if (copy_from_user(tmp, buf, count))
+-		return -EFAULT;
+-
+-	mutex_lock(&m->tx_lock);
+-	for (i = 0; i < count; i++) {
+-		/* THRE: the transmit FIFO is empty, 32 bytes may follow without a check */
+-		if (i % 32 == 0) {
+-			ret = readl_poll_timeout(m->base + P1I_MODEM_REG(UART_LSR), lsr,
+-						 lsr & UART_LSR_THRE, 100, 20000);
+-			if (ret)
+-				goto out;
+-		}
+-		p1i_modem_out(m, UART_TX, tmp[i]);
+-	}
+-	/* TEMT: the last stop bit is out */
+-	ret = readl_poll_timeout(m->base + P1I_MODEM_REG(UART_LSR), lsr,
+-				 lsr & UART_LSR_TEMT, 100, 20000);
+-out:
+-	mutex_unlock(&m->tx_lock);
+-	return ret ? ret : count;
+-}
+-
+-static __poll_t p1i_modem_poll(struct file *file, poll_table *wait)
+-{
+-	struct p1i_modem *m = file->private_data;
+-
+-	poll_wait(file, &m->wait, wait);
+-	return (kfifo_is_empty(&m->rx) ? 0 : EPOLLIN | EPOLLRDNORM) | EPOLLOUT | EPOLLWRNORM;
+-}
+-
+-static long p1i_modem_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+-{
+-	struct p1i_modem *m = file->private_data;
+-
+-	switch (cmd) {
+-	case TIOCSBRK:
+-		p1i_modem_set_break(m, true);
+-		schedule_delayed_work(&m->asleep_work, msecs_to_jiffies(P1I_MODEM_TAIL_MS));
+-		return 0;
+-	case TIOCCBRK:
+-		p1i_modem_awake(m);
+-		p1i_modem_set_break(m, false);
+-		return 0;
+-	default:
+-		return -ENOTTY;
+-	}
+-}
+-
+-static const struct file_operations p1i_modem_fops = {
+-	.owner		= THIS_MODULE,
+-	.open		= p1i_modem_open,
+-	.release	= p1i_modem_release,
+-	.read		= p1i_modem_read,
+-	.write		= p1i_modem_write,
+-	.poll		= p1i_modem_poll,
+-	.unlocked_ioctl	= p1i_modem_ioctl,
+-	.llseek		= noop_llseek,
+-};
+-
+-static ssize_t overruns_show(struct device *dev, struct device_attribute *attr, char *buf)
+-{
+-	/* misc devices carry their struct miscdevice as driver data */
+-	struct p1i_modem *m = container_of(dev_get_drvdata(dev), struct p1i_modem, misc);
+-
+-	return sysfs_emit(buf, "%lu\n", m->overruns);
+-}
+-static DEVICE_ATTR_RO(overruns);
+-
+-static struct attribute *p1i_modem_attrs[] = {
+-	&dev_attr_overruns.attr,
+-	NULL
+-};
+-ATTRIBUTE_GROUPS(p1i_modem);
+-
+-static int p1i_modem_probe(struct platform_device *pdev)
+-{
+-	struct device *dev = &pdev->dev;
+-	struct p1i_modem *m;
+-
+-	m = devm_kzalloc(dev, sizeof(*m), GFP_KERNEL);
+-	if (!m)
+-		return -ENOMEM;
+-	m->base = devm_platform_ioremap_resource(pdev, 0);
+-	if (IS_ERR(m->base))
+-		return PTR_ERR(m->base);
+-	m->irq = platform_get_irq(pdev, 0);
+-	if (m->irq < 0)
+-		return m->irq;
+-
+-	spin_lock_init(&m->lock);
+-	INIT_KFIFO(m->rx);
+-	init_waitqueue_head(&m->wait);
+-	mutex_init(&m->tx_lock);
+-	INIT_DELAYED_WORK(&m->asleep_work, p1i_modem_asleep_work);
+-
+-	m->misc.minor = MISC_DYNAMIC_MINOR;
+-	m->misc.name = "p1i-modem";
+-	m->misc.fops = &p1i_modem_fops;
+-	m->misc.parent = dev;
+-	m->misc.groups = p1i_modem_groups;
+-	platform_set_drvdata(pdev, m);
+-	return misc_register(&m->misc);
+-}
+-
+-static int p1i_modem_remove(struct platform_device *pdev)
+-{
+-	struct p1i_modem *m = platform_get_drvdata(pdev);
+-
+-	misc_deregister(&m->misc);
+-	return 0;
+-}
+-
+-static const struct of_device_id p1i_modem_of_match[] = {
+-	{ .compatible = "sonyericsson,p1i-modem-uart" },
+-	{ }
+-};
+-MODULE_DEVICE_TABLE(of, p1i_modem_of_match);
+-
+-static struct platform_driver p1i_modem_driver = {
+-	.probe = p1i_modem_probe,
+-	.remove = p1i_modem_remove,
+-	.driver = {
+-		.name = "p1i-modem",
+-		.of_match_table = p1i_modem_of_match,
+-	},
+-};
+-module_platform_driver(p1i_modem_driver);
+-
+-MODULE_DESCRIPTION("Sony Ericsson P1i modem link (UART3, as Symbian set it up)");
+-MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

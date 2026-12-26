@@ -7,11 +7,10 @@
 OPA_TXT, OPA_APF_TXT: the files linuxhandover writes (they stay out of the repository).
 REAL_LOG: "p1imodem calls" output of a real earpiece on, "=====", off: the frames must match.
 
-The simulated modem checks the line's rules as the real one is known to need them, and
-"hangs" for good when they are broken: a wake-up between a frame and CTS high again, frames
-less than 0.3 s apart, bytes while it does not listen, the break before the last bit is out.
+The line's rules are the driver's: drivertest/ tests those, and this service on top of the real
+driver, in a virtual machine.
 """
-import mmap, os, re, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
+import os, re, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
 
 here = os.path.dirname(os.path.abspath(__file__))
 args = sys.argv[1:]
@@ -42,39 +41,28 @@ def notification(obj, method, *vals):
 
 
 class Modem(threading.Thread):
+    """the driver and the modem behind it: whole frames in, answers out"""
+
     def __init__(self, root):
         super().__init__(daemon=True)
-        with open(root + "/wire", "wb") as f:
-            f.write(b"\1" + b"\0" * 4095)
-        self.f = open(root + "/wire", "r+b")
-        self.m = mmap.mmap(self.f.fileno(), 4096)
         self.l = socket.socket(socket.AF_UNIX)
         cwd = os.getcwd(); os.chdir(root); self.l.bind("wire.sock"); os.chdir(cwd)
         self.l.listen(1)
-        self.frames, self.broken, self.to_send, self.wakes = [], [], [], 0
+        self.l.settimeout(0)
+        self.frames, self.broken, self.to_send = [], [], []
         self.lose = 0           # requests to leave without an answer
         self.status = 0         # of the replies
         self.delay = 0.012      # reply after the frame
-        self.deaf = self.stuck = self.hung = self.linkerr = False
+        self.linkerr = False    # answer with that, and with nothing any more
         self.record = bytearray(63)
         self.record[40] = 80
         self.end = False
 
-    def cts(self, low):
-        self.m[4] = 1 if low else 0
-
-    def violation(self, what):
-        self.broken.append("%.3f %s" % (time.monotonic(), what))
-        if not self.hung:
-            self.out(b"\0\2\0\0")
-        self.hung = True
-
     def out(self, p):
-        if self.c:
-            try:
-                self.c.send(p if isinstance(p, bytearray) else frame(p))
-            except OSError:
-                pass
+        try:
+            self.c.send(p if isinstance(p, bytearray) else frame(p))
+        except OSError:
+            pass
 
     def answer(self, p):
         if p[0] == 0:
@@ -89,71 +77,52 @@ class Modem(threading.Thread):
             res = b""
         return b"\x16\0" + struct.pack("<IIII", 9, self.status, rid, len(res)) + res
 
+    def frame_in(self, p):
+        self.frames.append((time.monotonic(), p))
+        if self.linkerr:
+            self.out(b"\0\2\0\0")
+            self.lose = 999
+        elif self.lose:
+            self.lose -= 1
+        else:
+            self.replies.append((time.monotonic() + self.delay, self.answer(p)))
+
     def run(self):
-        self.c, buf = None, b""
-        was_break, low_at, high_at, replies, last_end = True, 0, 0, [], -9
-        awake, after_frame = False, False
+        self.c, self.replies, buf = None, [], b""
         while not self.end:
-            time.sleep(0.0002)
-            t = time.monotonic()
-            try:
-                self.l.settimeout(0) if self.c is None else None
-                if self.c is None:
+            time.sleep(0.001)
+            if self.c is None:
+                try:
                     self.c = self.l.accept()[0]
                     self.c.setblocking(False)
-            except OSError:
-                pass
-            brk = bool(self.m[0])
-            if was_break and not brk:                    # the break ended: woken up
-                self.wakes += 1
-                if after_frame:
-                    self.violation("wake-up before CTS was high again")
-                awake, low_at = True, t + 0.001
-            if awake and low_at and t >= low_at and not self.deaf:
-                self.cts(True); low_at = 0
-                listening = True
-                for p in self.to_send:
-                    self.out(p)
-                self.to_send = []
-            data = b""
-            if self.c:
-                try:
-                    data = self.c.recv(4096)
-                    if not data:
-                        self.c.close(); self.c = None
+                    buf = b""
                 except OSError:
-                    pass
-            if data:
-                if not awake or low_at:
-                    self.violation("bytes while it does not listen")
-                if brk:
-                    self.violation("the break cut the frame off")
-                if t - last_end < 0.295:
-                    self.violation("frames %.3f s apart" % (t - last_end))
+                    continue
+            try:
+                data = self.c.recv(4096)
+                if not data:
+                    self.c.close()
+                    self.c = None
+                    continue
                 buf += data
-                while len(buf) >= 2 and len(buf) >= 2 + struct.unpack("<H", buf[:2])[0]:
-                    n = 2 + struct.unpack("<H", buf[:2])[0]
-                    p, buf = buf[2:n - 2], buf[n:]
-                    if frame(p)[2 + len(p):] != data[n - 2:n]:
-                        self.violation("bad checksum")
-                    self.frames.append((t, p))
-                    after_frame = True
-                    if self.linkerr:
-                        self.violation("told to")
-                    elif self.lose:
-                        self.lose -= 1
-                    elif not self.hung:
-                        replies.append((t + self.delay, self.answer(p)))
-            if brk and not was_break:                    # the break began: falls asleep
-                last_end = t if after_frame else last_end
-                high_at = t + (0.015 if after_frame else 0.003)
-            if brk and high_at and t >= high_at and not self.stuck:
-                self.cts(bool(self.to_send)); awake = after_frame = False; high_at = 0
-            elif brk and not awake and not self.hung:
-                self.cts(bool(self.to_send) or self.stuck)
-            while replies and t >= replies[0][0]:
-                self.out(replies.pop(0)[1])
-            was_break = brk
+            except BlockingIOError:
+                pass
+            except OSError:
+                self.c.close()
+                self.c = None
+                continue
+            # as the driver paces them
+            if len(buf) >= 2 and time.monotonic() - (self.frames or [(0,)])[-1][0] >= 0.3:
+                n = 2 + struct.unpack("<H", buf[:2])[0]
+                p = buf[2:n - 2]
+                if frame(p) != buf[:n]:
+                    self.broken.append("bad checksum")
+                buf = buf[n:]
+                self.frame_in(p)
+            while self.to_send:
+                self.out(self.to_send.pop(0))
+            while self.replies and time.monotonic() >= self.replies[0][0]:
+                self.out(self.replies.pop(0)[1])
 
 
 class Phone:
@@ -161,14 +130,14 @@ class Phone:
 
     def __init__(self, fresh=True):
         self.root = tempfile.mkdtemp(prefix="p1i")
-        for d in "dev run sbin media/card/other sys/class/backlight/backlight sys/class/misc/p1i-modem".split():
+        for d in "dev run sbin media/card/other sys/class/backlight/backlight sys/class/misc/db2001-modem".split():
             os.makedirs(self.root + "/" + d)
         for f in ("dev/kmsg", "dev/uinput"):
             open(self.root + "/" + f, "w").close()
         for n in ("red:indicator", "green:indicator", "vibrator"):
             os.mkfifo(self.root + "/led-" + n)
         self.write("sys/class/backlight/backlight/bl_power", "0\n")
-        self.write("sys/class/misc/p1i-modem/overruns", "3\n")
+        self.write("sys/class/misc/db2001-modem/overruns", "3\n")
         for c in ("reboot", "poweroff"):
             self.write("sbin/" + c, "#!/bin/sh\necho %s >> sbin/ran\n" % c)
             os.chmod(self.root + "/sbin/" + c, 0o755)
@@ -398,23 +367,6 @@ def test_link_error():
     p.stop()
 
 
-def test_cts():
-    p = Phone()
-    p.start()
-    p.modem.deaf = True
-    n = len(p.modem.frames)
-    r = p.ask("call", "7e23dfe6", "27", "u8:0")
-    check("modem that does not wake up", r[0] == 1 and "does not wake up" in r[1] and len(p.modem.frames) == n, r)
-    p.stop()
-    p = Phone()
-    p.start()
-    p.modem.stuck = True
-    time.sleep(0.1)
-    r = p.ask("call", "7e23dfe6", "27", "u8:0")
-    check("modem that does not go to sleep", r[0] == 1 and "does not go to sleep" in r[1], r)
-    p.stop()
-
-
 def test_old_scan():
     p = Phone(fresh=False)
     p.start("-r", "off")
@@ -525,7 +477,6 @@ def test_power_and_battery():
     p.modem.to_send += [notification(9, 3, 0, 0x65)]
     time.sleep(4)
     check("held: reboot", os.path.exists(p.root + "/sbin/ran") and p.read("sbin/ran") == "reboot\n")
-    check("the line rests", p.modem.m[0] == 1)
     p.stop()
 
 

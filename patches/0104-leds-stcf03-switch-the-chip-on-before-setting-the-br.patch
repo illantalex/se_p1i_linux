@@ -1,0 +1,47 @@
+From 89a01803ed060e91eefbd3515763f7d8ca604be1 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sat, 26 Dec 2026 21:46:06 +0100
+Subject: [PATCH] leds: stcf03: switch the chip on before setting the
+ brightness
+
+The chip clears its dimming register while it is off. The driver wrote
+the level first and switched on second, so the torch always came on at the
+lowest level, until the brightness was changed while it was on. Swap the
+two. Checked by reading the registers on the P1i.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/leds/leds-stcf03.c | 13 +++++++------
+ 1 file changed, 7 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/leds/leds-stcf03.c b/drivers/leds/leds-stcf03.c
+index 43f9607b2..16f394850 100644
+--- a/drivers/leds/leds-stcf03.c
++++ b/drivers/leds/leds-stcf03.c
+@@ -41,16 +41,17 @@ static int stcf03_brightness_set(struct led_classdev *cdev, enum led_brightness
+ 	if (value == LED_OFF)
+ 		return i2c_smbus_write_byte_data(client, STCF03_CMD, 0);
+ 
++	/* On first: the chip clears DIM while it is off (shutdown mode) */
++	ret = i2c_smbus_write_byte_data(client, STCF03_CMD,
++					STCF03_CMD_PWR_ON | STCF03_CMD_TCH_ON);
++	if (ret)
++		return ret;
++
+ 	/*
+ 	 * Tests on the P1i did not settle which nibble of DIM is TDIM, so write the level to
+ 	 * both. The other one is FDIM, which has no effect: flash mode is never enabled.
+ 	 */
+-	ret = i2c_smbus_write_byte_data(client, STCF03_DIM, (value - 1) * 0x11);
+-	if (ret)
+-		return ret;
+-
+-	return i2c_smbus_write_byte_data(client, STCF03_CMD,
+-					 STCF03_CMD_PWR_ON | STCF03_CMD_TCH_ON);
++	return i2c_smbus_write_byte_data(client, STCF03_DIM, (value - 1) * 0x11);
+ }
+ 
+ static int stcf03_probe(struct i2c_client *client)
+-- 
+2.53.0
+

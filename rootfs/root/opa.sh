@@ -33,7 +33,7 @@
 # "p1imodem raw 16 00 05 00 00 00 05 40 00 80 <its request id, 4 bytes>" or the session
 # stalls).
 #
-# p1ibat reads UART3 too: it is stopped for the call and started again afterwards.
+# db2001modem uses UART3 too: it is stopped for the call and started again afterwards.
 # DRY=1 prints the frame's payload instead of sending it. With several objects of one
 # interface (IAudioDevice has four), ADDR (opa.txt's first column) picks one.
 [ $# -ge 2 ] || { sed -n '2,34s/^# \{0,1\}//p' "$0"; exit 1; }

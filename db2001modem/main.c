@@ -3,8 +3,7 @@
  * db2001modem -- the one program that talks to the phone's DB2001 modem while Linux runs.
  *
  * Everything that needs the modem goes through it, one request at a time: battery, power key,
- * LEDs and vibrator (phone.c), earpiece and microphone (audio.c). It takes the place of p1ibat
- * and of the scripts that stopped p1ibat to talk to the modem themselves.
+ * LEDs and vibrator (phone.c), earpiece and microphone (audio.c).
  *
  *   db2001modem -d [-r off|on]     the service, in the background; -r: switch the radio at start.
  *                                Returns once it runs. A supervisor starts it again if it dies
@@ -291,7 +290,7 @@ static int earliest(int a, int b)
 static int serve(int set_radio, int ready_fd)
 {
 	struct sigaction sa = { .sa_handler = on_signal };	/* no SA_RESTART: end the poll */
-	struct pollfd pfd[1 + MAX_CLIENTS + 2 + PHONE_FDS];
+	struct pollfd pfd[1 + MAX_CLIENTS + 1 + PHONE_FDS];
 	struct sockaddr_un a;
 	double quit_at = 0;
 	int listener, i, n, ms;

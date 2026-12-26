@@ -14,7 +14,7 @@ here. No reflashing; `reboot` returns to Symbian.
 |---|---|
 | Display | framebuffer console (240x320, 30x20 text), Symbian's display setup kept (`simple-framebuffer`) |
 | Keypad | full QWERTZ keyboard, side keys, camera key, jog dial (Up/Down/Enter); shell on `tty1` typed through `p1ikbd` (below) |
-| Backlights | display (PWM, 8 levels) and keypad; camera-flash LED as a torch (STCF03) |
+| Backlights | display (PWM, 8 levels) and keypad; camera-flash LED as a torch (STCF03, 12 levels) |
 | Core | interrupts (MIC/SIC1/SIC2), tickless MSTIM clocksource/clockevent, watchdog reboot |
 | Buses | I2C1/I2C2, SoC GPIO, STMPE801 GPIO expander |
 | Sound | ALSA playback, 8-48 kHz stereo, through the audio DSP on a stream Symbian started (headphones; see the handover's README) |
@@ -36,7 +36,7 @@ panel itself, so it relies on starting from Symbian.
 
 | Path | What |
 |---|---|
-| `patches/` | The kernel changes, 97 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
+| `patches/` | The kernel changes, 104 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
 | `p1i.config` | Kernel config fragment, applied with `KCONFIG_ALLCONFIG` on top of `allnoconfig` |
 | `dts/pnx4008-p1i.dts` | Board device tree (the copy to edit; `build.sh` syncs it into `linux/`) |
 | `dts/pnx4008-p1i-host.dts` | The same with the Fast-Port as USB host only (no switching) |
@@ -175,7 +175,9 @@ playing or recording meanwhile; needs `other/opa_apf.txt` from this start's hand
 
 The modem's side of it is done by `db2001modem`, the service that owns the line to the modem (battery, power
 key, LEDs, radio, earpiece). It starts at boot; `db2001modem status` shows what it knows, and
-`db2001modem/test.py` tests it on the PC against a simulated modem.
+`db2001modem/test.py` tests it on the PC against a simulated modem. The kernel driver under it
+(`/dev/db2001-modem`) sends whole frames and keeps the modem's wake-up rules;
+`db2001modem/drivertest/vmtest.sh` tests both in virtual machines.
 
 The earpiece is loud since patch 0101: start at `Playback Volume` 2 before holding it to the ear.
 
@@ -282,7 +284,7 @@ memory layout. A few things that matter when porting further:
   `0x81000000` by itself whenever it is written, so a reserved region plus
   `simple-framebuffer` is enough.
 - STOP mode (`pnx4008-idle`, only with the display off) stops UART3's clock: the modem's
-  frames were lost then, so `p1i-modem` keeps idle out of STOP while the line is awake.
+  frames were lost then, so `db2001-modem` keeps idle out of STOP while the line is awake.
   After a few minutes on battery the modem itself stops reporting the power key (no CTS, no
   frame; plugging in the charger brings a press). The keypad still wakes the phone, which
   [fbshell](https://github.com/illantalex/fbshell) uses: any key brings the display back on

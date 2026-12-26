@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * What the modem does for the rest of the phone (as p1ibat did):
+ * What the modem does for the rest of the phone:
  *
  * Battery: the modem sends the level (the percentage Symbian shows) when it changes, and is
  * asked for the whole record (IBatteryDevice method 7) once a minute. Both go to
@@ -30,7 +30,7 @@
 #include "modem.h"
 
 #define STATUS_FILE	"/run/p1i-battery"
-#define MODEM_OVERRUNS	"/sys/class/misc/p1i-modem/overruns"
+#define MODEM_OVERRUNS	"/sys/class/misc/db2001-modem/overruns"
 #define BL_POWER	"/sys/class/backlight/backlight/bl_power"
 
 #define OBJ_BATTERY	0x04	/* notifications: object numbers; 0x21 repeats 0x04 */

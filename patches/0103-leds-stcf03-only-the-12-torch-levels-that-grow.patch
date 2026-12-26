@@ -1,0 +1,46 @@
+From cb0a856e75b7c72853b44a9c4589b60428f4d144 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sat, 26 Dec 2026 21:46:05 +0100
+Subject: [PATCH] leds: stcf03: only the 12 torch levels that grow
+
+From the 13th torch step on the chip senses the LED current on one
+resistor instead of two in series and starts again from its lowest
+reference voltage. On the P1i steps 13 to 16 are darker than step 12.
+Offer the first 12 only.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/leds/leds-stcf03.c | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/leds/leds-stcf03.c b/drivers/leds/leds-stcf03.c
+index ee13e55b6..43f9607b2 100644
+--- a/drivers/leds/leds-stcf03.c
++++ b/drivers/leds/leds-stcf03.c
+@@ -3,8 +3,12 @@
+  * ST STCF03 camera flash LED driver, torch mode only.
+  *
+  * Flash mode also needs the chip's TRIG input, which on the Sony Ericsson P1i is driven
+- * by the camera ISP, so only the I2C-controlled torch is exposed: brightness 1..16 maps
+- * to the 16 torch current steps (exponential, up to 25% of the flash current), 0 is off.
++ * by the camera ISP, so only the I2C-controlled torch is exposed: brightness 1..12 maps
++ * to the first 12 of the 16 torch current steps (exponential), 0 is off. For these the
++ * chip senses the LED current on two resistors in series (RFL + RTR), from the 13th on RFL
++ * alone, with the reference voltage back at its start. The current only goes on growing
++ * there if the board's resistors have the datasheet's ratio; on the P1i the 13th step is
++ * darker than the 12th and the 16th does not reach it either.
+  *
+  * Registers: CMD 0x00 (PWR_ON bit 7, TRIG_EN 6, TCH_ON 5, NTC_ON 4, FTIM 3:0),
+  * DIM 0x01 (TDIM torch current and FDIM flash current, one nibble each), AUX 0x02,
+@@ -21,7 +25,7 @@
+ #define STCF03_CMD_PWR_ON	BIT(7)
+ #define STCF03_CMD_TCH_ON	BIT(5)
+ #define STCF03_DIM		0x01
+-#define STCF03_TORCH_LEVELS	16
++#define STCF03_TORCH_LEVELS	12
+ 
+ struct stcf03 {
+ 	struct i2c_client *client;
+-- 
+2.53.0
+

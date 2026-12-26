@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * db2001modem's parts. main.c: the command line, the supervisor, the socket. line.c: frames on
- * the serial line, with the modem's rules for waking it. opa.c: calls on the modem's objects,
+ * db2001modem's parts. main.c: the command line, the supervisor, the socket. line.c: frames to
+ * and from the driver, which keeps the line's rules. opa.c: calls on the modem's objects,
  * one at a time. phone.c: battery, power key, LEDs, vibrator. audio.c: earpiece, microphone.
  */
 #ifndef MODEM_H
@@ -21,10 +21,10 @@ void client_say(struct client *c, const char *fmt, ...) __attribute__((format(pr
 void client_end(struct client *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
 /* line.c */
-#define PAYLOAD_MAX	252	/* the driver takes 256 bytes in one piece */
+#define PAYLOAD_MAX	252	/* the driver takes frames of up to 256 bytes */
 int line_open(void);
 void line_close(void);
-int line_poll(struct pollfd *pfd);	/* fills in up to 2, returns their number */
+int line_poll(struct pollfd *pfd);	/* fills in 1, returns that */
 void line_run(void);
 int line_timeout(void);			/* ms until line_run() has something to do, -1: nothing */
 void line_send(const uint8_t *payload, int n);	/* only when the frame before is done */

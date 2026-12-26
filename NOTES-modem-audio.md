@@ -1852,6 +1852,33 @@ not tried. Not tried there yet either: the microphone loop, the vibrator.
 two thirds, but `p1icall` said 486: it started afresh after more than 5 missing frames and forgot them. It counts by the
 sequence numbers now. The longest round trip in the log was 0.41 s, so the delay fix (12.41) holds on Wi-Fi too.
 
+## 12.43 The line's rules in the kernel driver (kernels #218 to #220, 2026-12-26)
+
+The rules of 12.38 were kept by the service (`line.c` in 12.42), which had to be scheduled in time for them. They are in the
+kernel driver now, `drivers/misc/db2001-modem.c` (before: `p1i-modem.c`, which only passed bytes on):
+
+- One write to `/dev/db2001-modem` = one whole CAIF frame, length and checksum checked. The driver waits for 0.3 s since
+  the last frame and CTS high, ends the break, waits for CTS low, sends, and sets the break with the last bit.
+- `EBUSY`: the modem did not go to sleep within 5 s; `ETIMEDOUT`: it did not wake up within 3 s. Nothing was sent then.
+- It answers the modem's wake-up (CTS low during the break) itself: break off for 20 ms, not within 1 s after a frame, at
+  most every 0.5 s. CTS is an interrupt of the driver; the `gpio-keys` node for it is gone from the device tree.
+- STOP mode stays off for 1 s after a frame (50 ms before), so that the answer is not lost.
+
+`line.c` only reads, writes and splits frames now. `p1ibat.c` is removed. `p1imodem`, `opa.sh` and `ear-chan.sh` still go past the
+driver, to the UART's registers: `modem-line.sh` stops the service around them.
+
+**Tests on the PC:** `db2001modem/drivertest/vmtest.sh` runs the real driver and the service in virtual machines with a
+simulated UART and modem: single cases, random frames and notifications under load, and the service on top. Five
+deliberately broken versions of the driver were all caught. The simulated modem knows only the rules found so far.
+
+**On the phone:** #218: 18 requests answered, the slowest after 0.11 s, 0.31 to 0.33 s between frames, no overrun, the
+earpiece on and off twice, a call over Wi-Fi. #219 and #220 were started with kexec: the modem answers. After the one to
+#220 `overruns` was 1 and stayed there; probably bytes that came in while neither kernel read the UART, not looked into.
+**Not tried yet with this driver:** a long sleep on battery.
+
+**The earpiece in a music player:** choosing only the ALSA route `Earpiece`, without `db2001modem earpiece on`, leaves the
+playback without a clock. mpg123 then stands still and ignores SIGTERM. fbshell no longer offers that route.
+
 ## 13. File map
 
 | Path | Relevance |
@@ -1871,8 +1898,9 @@ sequence numbers now. The longest round trip in the log was 0.41 s, so the delay
 | `/media/illantalex/WorkData/projects/p1/m600fw/` | Supporting M600 CCPU/APF evidence |
 | `/media/illantalex/WorkData/projects/p1/linux_handover/` | regprobe, handover, mictest and trace tooling |
 | `~/projects/se/p1/z/Sys/Bin/ccpustorage.dll` | `CCcpuApfControl`: profile loads and named settings (12.24) |
+| `p1i_kernel/linux/drivers/misc/db2001-modem.c` | The modem line's driver (12.43) |
 | `p1i_kernel/db2001modem/` | The modem service: all OPA calls from Linux (12.42) |
-| `p1i_kernel/rootfs/root/opa.sh`, `p1ibat.c`, `p1imodem.c` | OPA/CAIF tools from before it, for experiments |
+| `p1i_kernel/rootfs/root/opa.sh`, `p1imodem.c` | OPA/CAIF tools from before it, for experiments |
 | `p1i_kernel/rootfs/root/mic-loop.sh`, `opa-apf.sh`, `opa-profile.sh` | Microphone loop from Linux with this boot's callback (12.24) |
 | `p1i_kernel/linux/sound/arm/pnx4008-dsp.c` | Current ALSA/DSP ownership and capture/playback restrictions |
 | `p1i_kernel/dsptool.c`, `NOTES-dsp.md` | DSP tooling and shared-memory/message background |

@@ -255,15 +255,22 @@
 
 		/*
 		 * UART3 = the modem link (CAIF serial to the DB2001, 115200 8N1 with Symbian's
-		 * clock divider: U3CLK X/Y = 19/134 of 13 MHz = 16 x 115200), used by p1ibat as
-		 * /dev/p1i-modem (drivers/misc/p1i-modem.c). Not the 8250 driver: it rewrites
-		 * line control and FIFOs and lifts the break (the link's idle state) at every
-		 * open and close, and the modem stopped taking frames after that (2026-11-03).
+		 * clock divider: U3CLK X/Y = 19/134 of 13 MHz = 16 x 115200), used by the modem
+		 * service as /dev/db2001-modem (drivers/misc/db2001-modem.c). Not the 8250
+		 * driver: it rewrites line control and FIFOs and lifts the break (the link's
+		 * idle state) at every open and close, and the modem stopped taking frames after
+		 * that (2026-11-03).
+		 *
+		 * CTS (GPI_05, low = the modem is awake) is not the UART's. With the break on,
+		 * the modem pulls it low when it has something to send. Its interrupt: SIC2 27
+		 * as on the LPC32xx, verified on the device (raw status follows the pin).
 		 */
 		uart3: serial@40080000 {
-			compatible = "sonyericsson,p1i-modem-uart";
+			compatible = "sonyericsson,db2001-modem-uart";
 			reg = <0x40080000 0x1000>;
-			interrupts = <7 IRQ_TYPE_LEVEL_HIGH>;
+			interrupts-extended = <&mic 7 IRQ_TYPE_LEVEL_HIGH>,
+					      <&sic2 27 IRQ_TYPE_EDGE_FALLING>;
+			cts-gpios = <&gpio 4 5 GPIO_ACTIVE_LOW>;
 		};
 
 		uart4: serial@40088000 {
@@ -655,27 +662,6 @@
 			interrupts = <0 IRQ_TYPE_EDGE_FALLING>;
 			dir-gpios = <&gpio 3 1 GPIO_ACTIVE_HIGH>;
 			linux,codes = <KEY_UP KEY_DOWN>;
-		};
-
-		/*
-		 * The modem's CTS (GPI_05, active low) as an event, so that p1ibat need not poll
-		 * it: with the break on UART3's TX (the link's idle state) the modem pulls it low
-		 * when it has something to send, and waits for a short wake-up. GPI_05's
-		 * interrupt: SIC2 27 as on the LPC32xx, verified on the device (raw status
-		 * follows the pin). Interrupt only: one press per falling edge, released after
-		 * 5 ms.
-		 */
-		modem-cts {
-			compatible = "gpio-keys";
-			label = "P1i modem CTS";
-
-			modem-cts-key {
-				label = "modem CTS";
-				interrupt-parent = <&sic2>;
-				interrupts = <27 IRQ_TYPE_EDGE_FALLING>;
-				linux,code = <BTN_TRIGGER_HAPPY1>;
-				debounce-interval = <5>;
-			};
 		};
 
 		/*
