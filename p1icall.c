@@ -365,10 +365,32 @@ static int depth(void)
 	return have_any ? (int16_t)(newest - next_seq) + 1 : 0;
 }
 
+/*
+ * What the peer sent and did not arrive (yet), from the sequence numbers alone: next_frame()
+ * starts afresh after a gap and cannot tell how long it was
+ */
+static void count_lost(uint16_t seq)
+{
+	static uint16_t highest;
+	static unsigned int sent, came;
+	int ahead = (int16_t)(seq - highest);
+
+	if (!came || ahead < -SLOTS)
+		ahead = 1;		/* the first, or the peer was started again */
+	if (ahead > 0) {
+		sent += ahead;
+		highest = seq;
+	}
+	came++;
+	lost = sent > came ? sent - came : 0;
+}
+
 static void store(uint16_t seq, const unsigned char *data, int len)
 {
 	int ahead = (int16_t)(seq - next_seq);
 	struct slot *s = &slots[seq % SLOTS];
+
+	count_lost(seq);
 
 	/* far off: a long gap in the network, or the peer was started again */
 	if (have_any && (ahead >= SLOTS || ahead < -SLOTS)) {
@@ -459,10 +481,8 @@ static void next_frame(OpusDecoder *dec, int16_t *out)
 		return;
 	}
 	/* Missing: made up by the decoder. Later ones here: it is lost; else it may still come */
-	if (depth() > 0) {
-		lost++;
+	if (depth() > 0)
 		next_seq++;
-	}
 	if (++made_up > CONCEAL_MAX) {
 		slots_clear();
 		return;
