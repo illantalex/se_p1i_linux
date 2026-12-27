@@ -1,0 +1,141 @@
+From aebcaed31b744ac1e7692a0590f0b8f5ea338630 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sun, 27 Dec 2026 21:40:09 +0100
+Subject: [PATCH 112/113] ALSA: pnx4008-dsp: full bus speed while waiting for
+ the DSP
+
+On battery the idle code goes to direct run (13 MHz bus) whenever the CPU
+waits, unless a driver asks for a short latency. This one did so only
+while a PCM device was open, not while it waited for the reply to a
+message or, in the capture's open, for the first half. With the FM radio
+on, the DSP then mostly did not answer message 6 (the FEV): starting or
+stopping the radio, a recording or a route change failed, and so did the
+standby after it, which kept the phone out of STOP mode.
+
+Ask for it in those places too.
+
+Tested on the P1i on battery, radio on, recording and radio off in a loop:
+57 failed commands in 44 rounds with direct run allowed, none in 42 rounds
+without it. With this change none in 23 rounds, and none in 7 recordings
+started from standby.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sound/arm/pnx4008-dsp.c | 33 ++++++++++++++++++++++++++-------
+ 1 file changed, 26 insertions(+), 7 deletions(-)
+
+diff --git a/sound/arm/pnx4008-dsp.c b/sound/arm/pnx4008-dsp.c
+index 589c01bc5..61b7156dd 100644
+--- a/sound/arm/pnx4008-dsp.c
++++ b/sound/arm/pnx4008-dsp.c
+@@ -321,6 +321,7 @@ struct pnx4008_dsp {
+ 	u16 cap_prev[CAPTURE_BYTES_MAX / 2];
+ 	u16 cap_cur[CAPTURE_BYTES_MAX / 2];	/* only used by the poll */
+ 	struct pm_qos_request cap_qos;
++	struct pm_qos_request msg_qos;	/* the same while the DSP answers; under msg_lock */
+ };
+ 
+ enum { SOURCE_PCM, SOURCE_FM };
+@@ -371,6 +372,22 @@ static void pnx4008_dsp_psem(struct pnx4008_dsp *dsp, u16 bits)
+ 	writel(clk, dsp->dspclkctrl);
+ }
+ 
++/*
++ * One message at a time, and no direct run idle (13 MHz bus) until the DSP has answered: with
++ * the radio on it does not answer message 6 (the FEV) while the CPU goes in and out of that.
++ */
++static void pnx4008_dsp_msg_begin(struct pnx4008_dsp *dsp)
++{
++	mutex_lock(&dsp->msg_lock);
++	cpu_latency_qos_add_request(&dsp->msg_qos, 0);
++}
++
++static void pnx4008_dsp_msg_end(struct pnx4008_dsp *dsp)
++{
++	cpu_latency_qos_remove_request(&dsp->msg_qos);
++	mutex_unlock(&dsp->msg_lock);
++}
++
+ /*
+  * Send a message the way Symbian's dspextension does and wait for its reply: parameters in
+  * CMD2/CMD1, then the type in CMD0; the DSP answers with the type in REP0 (status in bits
+@@ -381,7 +398,7 @@ static int pnx4008_dsp_msg(struct pnx4008_dsp *dsp, u8 type, u16 p0, u16 p1)
+ 	u16 sts, r0;
+ 	int i;
+ 
+-	mutex_lock(&dsp->msg_lock);
++	pnx4008_dsp_msg_begin(dsp);
+ 	/* A reply nobody waited for would be taken for ours */
+ 	if (apbp_rd(dsp, APBP_PSTS) & PSTS_REP_ALL) {
+ 		apbp_rd(dsp, APBP_REP(2));
+@@ -399,14 +416,14 @@ static int pnx4008_dsp_msg(struct pnx4008_dsp *dsp, u8 type, u16 p0, u16 p1)
+ 	for (i = 0; i < 200 && !((sts = apbp_rd(dsp, APBP_PSTS)) & PSTS_REP0); i++)
+ 		usleep_range(1000, 2000);
+ 	if (!(sts & PSTS_REP0)) {
+-		mutex_unlock(&dsp->msg_lock);
++		pnx4008_dsp_msg_end(dsp);
+ 		dev_err(dsp->dev, "message %u: no reply (PSTS %04x)\n", type, sts);
+ 		return -ETIMEDOUT;
+ 	}
+ 	apbp_rd(dsp, APBP_REP(2));
+ 	apbp_rd(dsp, APBP_REP(1));
+ 	r0 = apbp_rd(dsp, APBP_REP(0));
+-	mutex_unlock(&dsp->msg_lock);
++	pnx4008_dsp_msg_end(dsp);
+ 	if ((r0 & 0xff) != type || (r0 & 0x0f00)) {
+ 		dev_err(dsp->dev, "message %u (%04x %04x): reply %04x\n", type, p0, p1, r0);
+ 		return -EIO;
+@@ -1456,7 +1473,7 @@ static int pnx4008_dsp_resume(struct pnx4008_dsp *dsp)
+ 	writel(readl(dsp->dspclkctrl) | BIT(3), dsp->dspclkctrl);
+ 	writel(AUDIOPLL_ON, dsp->dsppllctrl + AUDIOPLL_OFF);
+ 
+-	mutex_lock(&dsp->msg_lock);
++	pnx4008_dsp_msg_begin(dsp);
+ 	if (apbp_rd(dsp, APBP_PSTS) & PSTS_REP_ALL) {
+ 		apbp_rd(dsp, APBP_REP(2));
+ 		apbp_rd(dsp, APBP_REP(1));
+@@ -1473,14 +1490,14 @@ static int pnx4008_dsp_resume(struct pnx4008_dsp *dsp)
+ 	for (i = 0; i < 500 && !((sts = apbp_rd(dsp, APBP_PSTS)) & PSTS_REP0); i++)
+ 		usleep_range(1000, 1100);
+ 	if (!(sts & PSTS_REP0)) {
+-		mutex_unlock(&dsp->msg_lock);
++		pnx4008_dsp_msg_end(dsp);
+ 		dev_warn(dsp->dev, "resume: no reply (PSTS %04x)\n", sts);
+ 		return -ETIMEDOUT;
+ 	}
+ 	apbp_rd(dsp, APBP_REP(2));
+ 	apbp_rd(dsp, APBP_REP(1));
+ 	r0 = apbp_rd(dsp, APBP_REP(0));
+-	mutex_unlock(&dsp->msg_lock);
++	pnx4008_dsp_msg_end(dsp);
+ 	if ((r0 & 0xff) != MSG_STATE || (r0 & 0x0f00)) {
+ 		dev_warn(dsp->dev, "resume: reply %04x\n", r0);
+ 		return -EIO;
+@@ -1918,6 +1935,8 @@ static int pnx4008_dsp_capture_open(struct snd_pcm_substream *substream)
+ 	if (!dsp->cap_area)
+ 		return -ENODEV;
+ 	cancel_delayed_work_sync(&dsp->standby_work);
++	/* from here on: the DSP fills the first halves while this waits */
++	cpu_latency_qos_add_request(&dsp->cap_qos, 0);
+ 	mutex_lock(&dsp->power_lock);
+ 	dsp->capture = substream;	/* amplifiers off if nothing plays */
+ 	if (dsp->mic_left)
+@@ -1948,6 +1967,7 @@ static int pnx4008_dsp_capture_open(struct snd_pcm_substream *substream)
+ 	}
+ 	mutex_unlock(&dsp->power_lock);
+ 	if (ret) {
++		cpu_latency_qos_remove_request(&dsp->cap_qos);
+ 		pnx4008_dsp_schedule_standby(dsp);
+ 		return ret;
+ 	}
+@@ -1971,7 +1991,6 @@ static int pnx4008_dsp_capture_open(struct snd_pcm_substream *substream)
+ 	if (ret >= 0)
+ 		ret = snd_pcm_hw_constraint_step(runtime, 0, SNDRV_PCM_HW_PARAM_PERIOD_SIZE,
+ 						 CAPTURE_FRAMES);
+-	cpu_latency_qos_add_request(&dsp->cap_qos, 0);
+ 	if (ret < 0) {
+ 		pnx4008_dsp_capture_close(substream);
+ 		return ret;
+-- 
+2.53.0
+

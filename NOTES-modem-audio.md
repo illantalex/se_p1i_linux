@@ -2039,13 +2039,32 @@ Tests: 5 s of data in 5.2 s, no repeated or silent block in 1000 (noise, no ante
 the user recorded 66 s of a station: clear, without dropouts; the difference of the channels is 6 to 14 dB below
 their sum, so it is stereo. fbshell's radio app takes about 42% of the CPU while it records into Opus.
 
-**Open: message 6 without a reply.** After two of the user's recordings the log had `message 6: no reply
-(PSTS 0300)`, once with `standby failed (-110): DSP left running` (then there is no STOP mode until the next
-standby), and once most likely as they started another recording, 8 s after the last: the radio app showed that
-it cannot record. Not new: seen on 2026-12-13 and 2026-12-26 too. 21 rounds of radio on, route change, recording, radio
-off, with USB connected: none. Guess, not tested: on battery the idle code goes to direct run (13 MHz bus) while
-the DSP is awake and no stream is open, also while the driver waits for the reply.
-`/sys/module/pnx4008_idle/parameters/enable` = N would show it.
+**Message 6 without a reply: cause found and fixed (kernel #239).** After two of the user's recordings the log had
+`message 6: no reply (PSTS 0300)`, once with `standby failed (-110): DSP left running` (then there is no STOP mode
+until the next standby), and once most likely as they started another recording, 8 s after the last: the radio app
+showed that it cannot record. Not new: seen on 2026-12-13 and 2026-12-26 too, and never with USB connected.
+
+The cause is the idle code's direct run (13 MHz bus): the driver asked for the full bus speed only while a PCM
+device was open, not while it waited for the DSP. Test on battery, radio on,
+1 s of recording, radio off in a loop, blocks of 20 s:
+
+| Kernel | Direct run | Rounds | Failed commands |
+|---|---|---|---|
+| #237 | allowed | 44 | 57 |
+| #237 | off (`pnx4008_idle` `enable` = N) | 42 | 0 |
+| #238: full speed while waiting for a reply | allowed | 40 | 3, all "the DSP does not capture" |
+| #239: also while the capture's open waits for the first half | allowed | 23 | 0 |
+
+From standby #238 failed 3 of 5 microphone captures in the same way, #239 none of 7. Why the DSP does not get on
+with the FEV then is not known.
+
+## 12.49 Loudspeaker pops (kernel #239, 2026-12-27)
+
+Each start and standby switches the amplifier; the user heard pops with the volume at 0. The driver switched the DAC
+off before the amplifier, and in some cases on together with it. Now the DAC is on 10 ms before the amplifier and goes
+off 5 ms after it. In 8 rounds of 2 s of silence and standby after 3 s (GPIO 14 and 15 seen switching each time in a
+second run) the user heard quieter pops in the first rounds and none in the later ones. Guess: after a long time off
+the output's capacitors are discharged; a longer time between DAC and amplifier was not tried.
 
 ## 13. File map
 

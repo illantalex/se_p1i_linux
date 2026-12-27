@@ -1,0 +1,60 @@
+From d358a1b2a0d9e78d7ece237c7ac31b64221c71f5 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sun, 27 Dec 2026 21:57:09 +0100
+Subject: [PATCH 113/113] ALSA: pnx4008-dsp: quieter switching of the
+ amplifiers
+
+The DAC was switched off before the amplifiers, and on together with them
+after a recording: the loudspeaker popped with each start and standby.
+Switch it on 10 ms before an amplifier and off 5 ms after.
+
+Tested on the P1i: the pops are quieter, and none is heard after the first
+few when the amplifier is switched every few seconds.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sound/arm/pnx4008-dsp.c | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/sound/arm/pnx4008-dsp.c b/sound/arm/pnx4008-dsp.c
+index 61b7156dd..33f127dea 100644
+--- a/sound/arm/pnx4008-dsp.c
++++ b/sound/arm/pnx4008-dsp.c
+@@ -302,6 +302,7 @@ struct pnx4008_dsp {
+ 	unsigned int route;		/* ROUTE_SPEAKER and so on */
+ 	bool voice;			/* slot 1 is the voice stream (a voice route) */
+ 	unsigned int volume;		/* percent of the DSP's full output gain */
++	bool dac_on;			/* the converter for the amplifiers */
+ 	bool line_in;			/* line in runs (Symbian's FM radio, or ours) */
+ 	bool can_sleep;			/* the restart works: standby allowed */
+ 	bool asleep;			/* in standby, restarted on the next open */
+@@ -1055,14 +1056,24 @@ static int pnx4008_dsp_idle_setup(struct pnx4008_dsp *dsp)
+ 	return ret;
+ }
+ 
++/* The converter comes on before an amplifier and goes off after it: its steps are not heard */
+ static void pnx4008_dsp_amps(struct pnx4008_dsp *dsp, int dac, int spk, int hp)
+ {
+-	if (dsp->dac_gpio)
+-		gpiod_direction_output(dsp->dac_gpio, dac);
++	if (dac && dsp->dac_gpio) {
++		gpiod_direction_output(dsp->dac_gpio, 1);
++		if (!dsp->dac_on && (spk || hp))
++			usleep_range(10000, 12000);
++	}
+ 	if (dsp->spk_gpio)
+ 		gpiod_direction_output(dsp->spk_gpio, spk);
+ 	if (dsp->hp_gpio)
+ 		gpiod_direction_output(dsp->hp_gpio, hp);
++	if (!dac && dsp->dac_gpio) {
++		if (dsp->dac_on)
++			usleep_range(5000, 6000);
++		gpiod_direction_output(dsp->dac_gpio, 0);
++	}
++	dsp->dac_on = dac;
+ }
+ 
+ /* The route's amplifier on, unless only the microphone is in use */
+-- 
+2.53.0
+
