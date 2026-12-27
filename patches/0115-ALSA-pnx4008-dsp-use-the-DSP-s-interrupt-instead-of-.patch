@@ -1,0 +1,459 @@
+From a7855c056ec05ba89477cb20fb6251a93ab315bd Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sun, 27 Dec 2026 23:28:54 +0100
+Subject: [PATCH 115/116] ALSA: pnx4008-dsp: use the DSP's interrupt instead of
+ a poll
+
+The driver looked at the DSP's semaphores every millisecond while a stream
+ran. Use the host port's interrupt (main controller, line 21, active high)
+instead, as Symbian does: for the semaphores that PMASK lets through, and
+for the replies to messages. The handler reads a reply, as the line stays
+active until then, and wakes the sender, which waited in steps of 1-2 ms.
+
+On the P1i playback at 48 kHz now costs about 8% of the CPU instead of 17%.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ arch/arm/boot/dts/pnx4008-p1i.dts |   2 +
+ sound/arm/pnx4008-dsp.c           | 170 ++++++++++++++++--------------
+ 2 files changed, 95 insertions(+), 77 deletions(-)
+
+diff --git a/arch/arm/boot/dts/pnx4008-p1i.dts b/arch/arm/boot/dts/pnx4008-p1i.dts
+index 299af0471..a99a80c69 100755
+--- a/arch/arm/boot/dts/pnx4008-p1i.dts
++++ b/arch/arm/boot/dts/pnx4008-p1i.dts
+@@ -500,6 +500,8 @@ audio-dsp@400c0000 {
+ 			 */
+ 			reg = <0x400c0000 0x40>, <0x400e8060 0x10>, <0x08001000 0x7e0>,
+ 			      <0x08000400 0x800>, <0x400e8000 0x60>, <0x400e807c 0x4>;
++			/* DSP_P_INT: the host port, for semaphores and message replies */
++			interrupts = <21 IRQ_TYPE_LEVEL_HIGH>;
+ 			/* reloaded with DspCodecModule.bin and DspSrcFilterCoefs.bin */
+ 			memory-region = <&dsp_symbian>;
+ 			/* DAC_ON, SPK_SHDN# (NCP2892 speaker amplifier), SHF_SHDN# (MAX9722) */
+diff --git a/sound/arm/pnx4008-dsp.c b/sound/arm/pnx4008-dsp.c
+index 53af7dc49..dac45199a 100644
+--- a/sound/arm/pnx4008-dsp.c
++++ b/sound/arm/pnx4008-dsp.c
+@@ -27,8 +27,8 @@
+  * and loaded again from the firmware files here, as Linux may have used that memory
+  * before.
+  *
+- * The semaphores are polled with an hrtimer while the stream plays (their interrupt is not
+- * used yet). Without a stream from Symbian (PMASK bit 2 masked) playback stays silent.
++ * The semaphores that PMASK lets through raise the host port's interrupt, which is on as long
++ * as the driver is bound. Without a stream from Symbian (PMASK bit 2 masked) playback stays silent.
+  *
+  * The DSP firmware has three stream slots (message 7 sets their source type: 8 = ARM PCM,
+  * 4 = the codec's line input) and two paths (message 8 connects slots to them: the low byte
+@@ -84,7 +84,8 @@
+ #include <linux/delay.h>
+ #include <linux/firmware.h>
+ #include <linux/gpio/consumer.h>
+-#include <linux/hrtimer.h>
++#include <linux/completion.h>
++#include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+ #include <linux/module.h>
+@@ -115,13 +116,16 @@
+ 
+ #define PCFG_RESET	BIT(0)	/* DSP held in reset */
+ #define PCFG_AUTOINC	BIT(1)
+-#define PCFG_REP0_IE	BIT(9)
++#define PCFG_REP0_IE	BIT(9)	/* interrupt on a reply in REP0 */
+ #define PCFG_MEM	GENMASK(15, 12)	/* 0: data memory */
+ #define PSTS_WR_BUSY	BIT(1)
++#define PSTS_SEM	BIT(9)	/* a semaphore PMASK does not mask */
+ #define PSTS_REP0	BIT(10)
+ #define PSTS_REP_ALL	(BIT(10) | BIT(11) | BIT(12))
+ #define PSTS_CMD0	BIT(13)
+ 
++#define REPLY_TIMEOUT_MS	500
++
+ #define MSG_FEV		6	/* Function Enable Vector: halfwords, shared offset */
+ #define MSG_SLOT_TYPE	7	/* source type of slots 1, 2 (p0 bytes), 3 */
+ #define MSG_SLOT_PATH	8	/* slot on path A (p0 low byte) and path B (high byte) */
+@@ -248,7 +252,6 @@
+ #define FEV_SRC_UPLINK	0x2000	/* halfword 1: the modem's PCM2 */
+ #define FEV2_UPLINK	0x0400
+ #define HALF_BYTES	1008
+-#define POLL_NS		(1 * NSEC_PER_MSEC)
+ /*
+  * Up to 512 periods (2.9 s): reading from the Memory Stick (polled) or resampling can keep
+  * a player from running for ~300 ms. The buffer is only touched by the CPU (copied into
+@@ -282,7 +285,7 @@ struct pnx4008_dsp {
+ 	void __iomem *area;		/* two halves in the internal SRAM */
+ 	struct snd_card *card;
+ 	struct snd_pcm_substream *substream;
+-	struct hrtimer timer;
++	int irq;
+ 	spinlock_t lock;
+ 	unsigned int half;		/* half the DSP takes next */
+ 	unsigned int half_bytes;	/* HALF_BYTES or VOICE_HALF_BYTES */
+@@ -290,6 +293,8 @@ struct pnx4008_dsp {
+ 	unsigned int period;		/* bytes since the last period */
+ 	bool running;
+ 	struct mutex msg_lock;		/* command/reply registers */
++	struct completion replied;	/* the interrupt has read the reply */
++	u16 reply;			/* its REP0 */
+ 	unsigned int rate;		/* the stream's input rate on the DSP */
+ 	void __iomem *params;		/* shared buffer + 0x400, NULL if not mapped */
+ 	unsigned int source;		/* SOURCE_PCM or SOURCE_FM */
+@@ -317,10 +322,11 @@ struct pnx4008_dsp {
+ 	unsigned int cap_rate;		/* the rate it was started at */
+ 	unsigned int cap_samples;	/* per half: a frame has two with the FM radio */
+ 	bool cap_running;
++	bool cap_seen;			/* a half since the capture's start */
+ 	bool capture_live;		/* the capture runs along with the PCM stream */
+ 	bool mic_left;			/* Symbian's capture still runs, without a PCM stream */
+ 	u16 cap_prev[CAPTURE_BYTES_MAX / 2];
+-	u16 cap_cur[CAPTURE_BYTES_MAX / 2];	/* only used by the poll */
++	u16 cap_cur[CAPTURE_BYTES_MAX / 2];	/* only used by the interrupt */
+ 	struct pm_qos_request cap_qos;
+ 	struct pm_qos_request msg_qos;	/* the same while the DSP answers; under msg_lock */
+ };
+@@ -347,7 +353,6 @@ MODULE_PARM_DESC(wake_resume,
+ static int pnx4008_dsp_wake(struct pnx4008_dsp *dsp);
+ static int pnx4008_dsp_mic_left_stop(struct pnx4008_dsp *dsp);
+ static void pnx4008_dsp_amps_on(struct pnx4008_dsp *dsp);
+-static void pnx4008_dsp_timer_sync(struct pnx4008_dsp *dsp);
+ static void pnx4008_dsp_schedule_standby(struct pnx4008_dsp *dsp);
+ static void pnx4008_dsp_prime(struct pnx4008_dsp *dsp);
+ 
+@@ -390,6 +395,27 @@ static void pnx4008_dsp_msg_end(struct pnx4008_dsp *dsp)
+ 	mutex_unlock(&dsp->msg_lock);
+ }
+ 
++/* A reply nobody waited for would be taken for the next message's; that one's interrupt on */
++static void pnx4008_dsp_reply_prepare(struct pnx4008_dsp *dsp)
++{
++	if (apbp_rd(dsp, APBP_PSTS) & PSTS_REP_ALL) {
++		apbp_rd(dsp, APBP_REP(2));
++		apbp_rd(dsp, APBP_REP(1));
++		apbp_rd(dsp, APBP_REP(0));
++	}
++	reinit_completion(&dsp->replied);
++	apbp_wr(dsp, APBP_PCFG, apbp_rd(dsp, APBP_PCFG) | PCFG_REP0_IE);
++}
++
++/* The interrupt reads the reply: nonzero if it came in time */
++static bool pnx4008_dsp_reply_wait(struct pnx4008_dsp *dsp)
++{
++	if (wait_for_completion_timeout(&dsp->replied, msecs_to_jiffies(REPLY_TIMEOUT_MS)))
++		return true;
++	apbp_wr(dsp, APBP_PCFG, apbp_rd(dsp, APBP_PCFG) & ~PCFG_REP0_IE);
++	return false;
++}
++
+ /*
+  * Send a message the way Symbian's dspextension does and wait for its reply: parameters in
+  * CMD2/CMD1, then the type in CMD0; the DSP answers with the type in REP0 (status in bits
+@@ -397,34 +423,24 @@ static void pnx4008_dsp_msg_end(struct pnx4008_dsp *dsp)
+  */
+ static int pnx4008_dsp_msg(struct pnx4008_dsp *dsp, u8 type, u16 p0, u16 p1)
+ {
+-	u16 sts, r0;
++	u16 r0;
+ 	int i;
+ 
+ 	pnx4008_dsp_msg_begin(dsp);
+-	/* A reply nobody waited for would be taken for ours */
+-	if (apbp_rd(dsp, APBP_PSTS) & PSTS_REP_ALL) {
+-		apbp_rd(dsp, APBP_REP(2));
+-		apbp_rd(dsp, APBP_REP(1));
+-		apbp_rd(dsp, APBP_REP(0));
+-	}
+ 	for (i = 0; i < 100 && (apbp_rd(dsp, APBP_PSTS) & PSTS_CMD0); i++)
+ 		usleep_range(1000, 2000);
+ 
+-	apbp_wr(dsp, APBP_PCFG, apbp_rd(dsp, APBP_PCFG) | PCFG_REP0_IE);
++	pnx4008_dsp_reply_prepare(dsp);
+ 	apbp_wr(dsp, APBP_CMD(2), p1);
+ 	apbp_wr(dsp, APBP_CMD(1), p0);
+ 	apbp_wr(dsp, APBP_CMD(0), type);
+-
+-	for (i = 0; i < 200 && !((sts = apbp_rd(dsp, APBP_PSTS)) & PSTS_REP0); i++)
+-		usleep_range(1000, 2000);
+-	if (!(sts & PSTS_REP0)) {
++	if (!pnx4008_dsp_reply_wait(dsp)) {
+ 		pnx4008_dsp_msg_end(dsp);
+-		dev_err(dsp->dev, "message %u: no reply (PSTS %04x)\n", type, sts);
++		dev_err(dsp->dev, "message %u: no reply (PSTS %04x)\n", type,
++			apbp_rd(dsp, APBP_PSTS));
+ 		return -ETIMEDOUT;
+ 	}
+-	apbp_rd(dsp, APBP_REP(2));
+-	apbp_rd(dsp, APBP_REP(1));
+-	r0 = apbp_rd(dsp, APBP_REP(0));
++	r0 = dsp->reply;
+ 	pnx4008_dsp_msg_end(dsp);
+ 	if ((r0 & 0xff) != type || (r0 & 0x0f00)) {
+ 		dev_err(dsp->dev, "message %u (%04x %04x): reply %04x\n", type, p0, p1, r0);
+@@ -580,24 +596,38 @@ static void pnx4008_dsp_prime(struct pnx4008_dsp *dsp)
+ 	pnx4008_dsp_psem(dsp, STREAM_SEM);
+ }
+ 
+-/* Both directions: semaphore 2 for a playback half, 6 for a capture half */
+-static enum hrtimer_restart pnx4008_dsp_poll(struct hrtimer *timer)
++/*
++ * The host port's interrupt. Symbian's dspextension takes the same two sources: the
++ * semaphores (2 for a playback half, 6 for a capture half; others are Symbian's
++ * notifications, only acknowledged) and a message's reply. The line stays active until the
++ * reply is read, even with its interrupt switched off.
++ */
++static irqreturn_t pnx4008_dsp_irq(int irq, void *data)
+ {
+-	struct pnx4008_dsp *dsp = container_of(timer, struct pnx4008_dsp, timer);
++	struct pnx4008_dsp *dsp = data;
+ 	struct snd_pcm_substream *substream, *capture;
+ 	bool elapsed = false, cap_elapsed = false;
+-	u16 sem;
++	irqreturn_t ret = IRQ_NONE;
++	u16 sts, cfg, sem;
+ 
+ 	spin_lock(&dsp->lock);
+-	if (!dsp->running && !dsp->cap_running) {
+-		spin_unlock(&dsp->lock);
+-		return HRTIMER_NORESTART;
++	sts = apbp_rd(dsp, APBP_PSTS);
++	cfg = apbp_rd(dsp, APBP_PCFG);
++	if ((sts & PSTS_REP0) && (cfg & PCFG_REP0_IE)) {
++		apbp_wr(dsp, APBP_PCFG, cfg & ~PCFG_REP0_IE);
++		apbp_rd(dsp, APBP_REP(2));
++		apbp_rd(dsp, APBP_REP(1));
++		dsp->reply = apbp_rd(dsp, APBP_REP(0));
++		complete(&dsp->replied);
++		ret = IRQ_HANDLED;
++	}
++	sem = sts & PSTS_SEM ? apbp_rd(dsp, APBP_SEM) & ~apbp_rd(dsp, APBP_PMASK) : 0;
++	if (sem) {
++		apbp_wr(dsp, APBP_PCLEAR, sem);
++		ret = IRQ_HANDLED;
+ 	}
+ 	substream = dsp->substream;
+ 	capture = dsp->capture;
+-	sem = apbp_rd(dsp, APBP_SEM);
+-	if (sem)
+-		apbp_wr(dsp, APBP_PCLEAR, sem);	/* others are Symbian's notifications */
+ 	if (dsp->running && (sem & STREAM_SEM)) {
+ 		unsigned int period = frames_to_bytes(substream->runtime,
+ 						      substream->runtime->period_size);
+@@ -609,6 +639,8 @@ static enum hrtimer_restart pnx4008_dsp_poll(struct hrtimer *timer)
+ 			elapsed = true;
+ 		}
+ 	}
++	if (sem & CAPTURE_SEM)
++		WRITE_ONCE(dsp->cap_seen, true);
+ 	if (dsp->cap_running && (sem & CAPTURE_SEM)) {
+ 		unsigned int period = frames_to_bytes(capture->runtime,
+ 						      capture->runtime->period_size);
+@@ -625,16 +657,7 @@ static enum hrtimer_restart pnx4008_dsp_poll(struct hrtimer *timer)
+ 		snd_pcm_period_elapsed(substream);
+ 	if (cap_elapsed)
+ 		snd_pcm_period_elapsed(capture);
+-	hrtimer_forward_now(timer, ns_to_ktime(POLL_NS));
+-	return HRTIMER_RESTART;
+-}
+-
+-/* Wait for a running poll before a stream goes away; the other direction polls on */
+-static void pnx4008_dsp_timer_sync(struct pnx4008_dsp *dsp)
+-{
+-	hrtimer_cancel(&dsp->timer);
+-	if (READ_ONCE(dsp->running) || READ_ONCE(dsp->cap_running))
+-		hrtimer_start(&dsp->timer, ns_to_ktime(POLL_NS), HRTIMER_MODE_REL);
++	return ret;
+ }
+ 
+ static const struct snd_pcm_hardware pnx4008_dsp_hw = {
+@@ -700,9 +723,9 @@ static int pnx4008_dsp_open(struct snd_pcm_substream *substream)
+ 	 */
+ 	cpu_latency_qos_add_request(&dsp->qos, 0);
+ 	/*
+-	 * Whole periods, of whole halves: the poll copies one half at a time and wraps at the
++	 * Whole periods, of whole halves: the interrupt copies one at a time and wraps at the
+ 	 * buffer's end, so a buffer of e.g. 507.5 periods (aplay -B 2900000) had it read past the end
+-	 * of the vmalloc buffer (a fault in the timer interrupt: panic).
++	 * of the vmalloc buffer (a fault in an interrupt: panic).
+ 	 */
+ 	ret = snd_pcm_hw_constraint_integer(substream->runtime, SNDRV_PCM_HW_PARAM_PERIODS);
+ 	if (!ret)
+@@ -724,7 +747,7 @@ static int pnx4008_dsp_close(struct snd_pcm_substream *substream)
+ {
+ 	struct pnx4008_dsp *dsp = snd_pcm_substream_chip(substream);
+ 
+-	pnx4008_dsp_timer_sync(dsp);
++	synchronize_irq(dsp->irq);	/* one may still use the stream */
+ 	dsp->substream = NULL;
+ 	cpu_latency_qos_remove_request(&dsp->qos);
+ 	pnx4008_dsp_schedule_standby(dsp);
+@@ -763,7 +786,6 @@ static int pnx4008_dsp_trigger(struct snd_pcm_substream *substream, int cmd)
+ 		pnx4008_dsp_prime(dsp);
+ 		dsp->running = true;
+ 		spin_unlock(&dsp->lock);
+-		hrtimer_start(&dsp->timer, ns_to_ktime(POLL_NS), HRTIMER_MODE_REL);
+ 		return 0;
+ 	case SNDRV_PCM_TRIGGER_STOP:
+ 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+@@ -1036,7 +1058,8 @@ static int pnx4008_dsp_restart(struct pnx4008_dsp *dsp)
+ 	writel(clk, dsp->dspclkctrl);
+ 	clk |= BIT(14);
+ 	writel(clk, dsp->dspclkctrl);
+-	apbp_wr(dsp, APBP_PCFG, apbp_rd(dsp, APBP_PCFG) | PCFG_RESET);
++	/* the start-up notification below is no message's reply: without the interrupt */
++	apbp_wr(dsp, APBP_PCFG, (apbp_rd(dsp, APBP_PCFG) & ~PCFG_REP0_IE) | PCFG_RESET);
+ 	udelay(1);
+ 
+ 	pnx4008_dsp_poke(dsp, PMU_SHUTDOWN, 0);
+@@ -1507,9 +1530,8 @@ static void pnx4008_dsp_standby(struct pnx4008_dsp *dsp)
+  */
+ static int pnx4008_dsp_resume(struct pnx4008_dsp *dsp)
+ {
+-	u16 sts, r0;
++	u16 r0;
+ 	u32 clk, v;
+-	int i;
+ 
+ 	writel(readl(dsp->dspclkctrl) & ~DSPCLK_ISOLATE, dsp->dspclkctrl);
+ 	writel(readl(dsp->dspclkctrl) | BIT(2), dsp->dspclkctrl);
+@@ -1520,35 +1542,25 @@ static int pnx4008_dsp_resume(struct pnx4008_dsp *dsp)
+ 	writel(AUDIOPLL_ON, dsp->dsppllctrl + AUDIOPLL_OFF);
+ 
+ 	pnx4008_dsp_msg_begin(dsp);
+-	if (apbp_rd(dsp, APBP_PSTS) & PSTS_REP_ALL) {
+-		apbp_rd(dsp, APBP_REP(2));
+-		apbp_rd(dsp, APBP_REP(1));
+-		apbp_rd(dsp, APBP_REP(0));
+-	}
+ 	clk = readl(dsp->dspclkctrl);
+ 	writel(clk & ~DSPCLK_WAKE, dsp->dspclkctrl);
+-	apbp_wr(dsp, APBP_PCFG, apbp_rd(dsp, APBP_PCFG) | PCFG_REP0_IE);
++	pnx4008_dsp_reply_prepare(dsp);
+ 	apbp_wr(dsp, APBP_CMD(2), 0);
+ 	apbp_wr(dsp, APBP_CMD(1), 2);
+ 	apbp_wr(dsp, APBP_CMD(0), MSG_STATE);
+ 	writel(clk | DSPCLK_WAKE, dsp->dspclkctrl);
+-
+-	for (i = 0; i < 500 && !((sts = apbp_rd(dsp, APBP_PSTS)) & PSTS_REP0); i++)
+-		usleep_range(1000, 1100);
+-	if (!(sts & PSTS_REP0)) {
++	if (!pnx4008_dsp_reply_wait(dsp)) {
+ 		pnx4008_dsp_msg_end(dsp);
+-		dev_warn(dsp->dev, "resume: no reply (PSTS %04x)\n", sts);
++		dev_warn(dsp->dev, "resume: no reply (PSTS %04x)\n", apbp_rd(dsp, APBP_PSTS));
+ 		return -ETIMEDOUT;
+ 	}
+-	apbp_rd(dsp, APBP_REP(2));
+-	apbp_rd(dsp, APBP_REP(1));
+-	r0 = apbp_rd(dsp, APBP_REP(0));
++	r0 = dsp->reply;
+ 	pnx4008_dsp_msg_end(dsp);
+ 	if ((r0 & 0xff) != MSG_STATE || (r0 & 0x0f00)) {
+ 		dev_warn(dsp->dev, "resume: reply %04x\n", r0);
+ 		return -EIO;
+ 	}
+-	dev_dbg(dsp->dev, "resumed after %d ms\n", i);
++	dev_dbg(dsp->dev, "resumed\n");
+ 	return 0;
+ }
+ 
+@@ -1927,6 +1939,7 @@ static int pnx4008_dsp_mic_start(struct pnx4008_dsp *dsp, unsigned int rate)
+ {
+ 	dsp->cap_rate = rate;
+ 	dsp->cap_samples = rate / CAPTURE_HALVES;
++	WRITE_ONCE(dsp->cap_seen, false);
+ 	if (dsp->source == SOURCE_FM) {
+ 		dsp->cap_samples *= 2;
+ 		return pnx4008_dsp_fm_capture_start(dsp);
+@@ -1964,7 +1977,7 @@ static int pnx4008_dsp_capture_close(struct snd_pcm_substream *substream)
+ {
+ 	struct pnx4008_dsp *dsp = snd_pcm_substream_chip(substream);
+ 
+-	pnx4008_dsp_timer_sync(dsp);
++	synchronize_irq(dsp->irq);	/* one may still use the stream */
+ 	mutex_lock(&dsp->power_lock);
+ 	dsp->capture = NULL;
+ 	pnx4008_dsp_mic_stop(dsp);
+@@ -1979,8 +1992,8 @@ static int pnx4008_dsp_capture_open(struct snd_pcm_substream *substream)
+ {
+ 	struct pnx4008_dsp *dsp = snd_pcm_substream_chip(substream);
+ 	struct snd_pcm_runtime *runtime = substream->runtime;
++	bool seen;
+ 	int ret = 0;
+-	u16 v;
+ 
+ 	if (!dsp->cap_area)
+ 		return -ENODEV;
+@@ -1997,10 +2010,8 @@ static int pnx4008_dsp_capture_open(struct snd_pcm_substream *substream)
+ 		pnx4008_dsp_amps_on(dsp);
+ 	if (!ret) {
+ 		ret = pnx4008_dsp_mic_start(dsp, dsp->source == SOURCE_FM ? 48000 : 8000);
+-		/* while playing, the poll timer acknowledges the semaphore: no check then */
+-		if (!ret && !READ_ONCE(dsp->running) &&
+-		    readw_poll_timeout(dsp->apbp + APBP_SEM, v, v & CAPTURE_SEM, 1000, 100000) &&
+-		    !READ_ONCE(dsp->running)) {
++		if (!ret && read_poll_timeout(READ_ONCE, seen, seen, 1000, 100000, false,
++					      dsp->cap_seen)) {
+ 			dev_warn(dsp->dev, "the DSP does not capture%s\n",
+ 				 dsp->voice ? " (is the modem's PCM link on?)" : "");
+ 			ret = -EIO;
+@@ -2055,7 +2066,7 @@ static int pnx4008_dsp_capture_prepare(struct snd_pcm_substream *substream)
+ 	unsigned int rate = substream->runtime->rate;
+ 	int ret = 0;
+ 
+-	pnx4008_dsp_timer_sync(dsp);
++	synchronize_irq(dsp->irq);	/* one may still use the stream */
+ 	mutex_lock(&dsp->power_lock);
+ 	if (rate != dsp->cap_rate) {
+ 		pnx4008_dsp_mic_stop(dsp);
+@@ -2085,7 +2096,6 @@ static int pnx4008_dsp_capture_trigger(struct snd_pcm_substream *substream, int
+ 		memcpy_fromio(dsp->cap_prev, dsp->cap_area, 4 * dsp->cap_samples);
+ 		dsp->cap_running = true;
+ 		spin_unlock(&dsp->lock);
+-		hrtimer_start(&dsp->timer, ns_to_ktime(POLL_NS), HRTIMER_MODE_REL);
+ 		return 0;
+ 	case SNDRV_PCM_TRIGGER_STOP:
+ 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+@@ -2140,6 +2150,7 @@ static int pnx4008_dsp_probe(struct platform_device *pdev)
+ 	dsp->card = card;
+ 	spin_lock_init(&dsp->lock);
+ 	mutex_init(&dsp->msg_lock);
++	init_completion(&dsp->replied);
+ 	mutex_init(&dsp->power_lock);
+ 	dsp->volume = VOLUME_DEFAULT;
+ 	INIT_DELAYED_WORK(&dsp->standby_work, pnx4008_dsp_standby_work);
+@@ -2148,8 +2159,9 @@ static int pnx4008_dsp_probe(struct platform_device *pdev)
+ 	 * runs it, so the first playback always sets the rate.
+ 	 */
+ 	dsp->rate = 0;
+-	hrtimer_init(&dsp->timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+-	dsp->timer.function = pnx4008_dsp_poll;
++	dsp->irq = platform_get_irq(pdev, 0);
++	if (dsp->irq < 0)
++		return dsp->irq;
+ 
+ 	dsp->apbp = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(dsp->apbp))
+@@ -2191,6 +2203,11 @@ static int pnx4008_dsp_probe(struct platform_device *pdev)
+ 	if (IS_ERR(dsp->dac_gpio) || IS_ERR(dsp->spk_gpio) || IS_ERR(dsp->hp_gpio))
+ 		return dev_err_probe(dev, -EPROBE_DEFER, "amplifier GPIOs\n");
+ 
++	/* Before the first message, whose reply it takes */
++	ret = devm_request_irq(dev, dsp->irq, pnx4008_dsp_irq, 0, "pnx4008-dsp", dsp);
++	if (ret)
++		return ret;
++
+ 	/*
+ 	 * PLL off first: a DSP in standby (Symbian's, or ours before a kexec, which leaves
+ 	 * PMASK as for a stream) is restarted, whatever else the host port shows
+@@ -2296,7 +2313,6 @@ static int pnx4008_dsp_remove(struct platform_device *pdev)
+ 
+ 	snd_card_disconnect_sync(dsp->card);	/* closes the streams, ends the controls */
+ 	cancel_delayed_work_sync(&dsp->standby_work);
+-	hrtimer_cancel(&dsp->timer);
+ 	return 0;
+ }
+ 
+-- 
+2.53.0
+

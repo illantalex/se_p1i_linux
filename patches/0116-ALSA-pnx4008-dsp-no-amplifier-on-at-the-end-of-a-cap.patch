@@ -1,0 +1,43 @@
+From 00e0d7b30fdbe96ee7eb6beea6b17f86f91b67fa Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sun, 27 Dec 2026 23:29:00 +0100
+Subject: [PATCH 116/116] ALSA: pnx4008-dsp: no amplifier on at the end of a
+ capture
+
+Closing a capture switched the amplifier on although nothing played, and
+each switching pops. Leave it as it is: playback switches it on.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sound/arm/pnx4008-dsp.c | 7 ++-----
+ 1 file changed, 2 insertions(+), 5 deletions(-)
+
+diff --git a/sound/arm/pnx4008-dsp.c b/sound/arm/pnx4008-dsp.c
+index dac45199a..93983c35d 100644
+--- a/sound/arm/pnx4008-dsp.c
++++ b/sound/arm/pnx4008-dsp.c
+@@ -1981,7 +1981,7 @@ static int pnx4008_dsp_capture_close(struct snd_pcm_substream *substream)
+ 	mutex_lock(&dsp->power_lock);
+ 	dsp->capture = NULL;
+ 	pnx4008_dsp_mic_stop(dsp);
+-	pnx4008_dsp_amps_on(dsp);
++	/* an amplifier that is off stays off until something plays: each switching pops */
+ 	mutex_unlock(&dsp->power_lock);
+ 	cpu_latency_qos_remove_request(&dsp->cap_qos);
+ 	pnx4008_dsp_schedule_standby(dsp);
+@@ -2021,11 +2021,8 @@ static int pnx4008_dsp_capture_open(struct snd_pcm_substream *substream)
+ 		else
+ 			msleep(20);	/* the input's switch-on click is in the first halves */
+ 	}
+-	if (ret) {
++	if (ret)
+ 		dsp->capture = NULL;
+-		if (!dsp->asleep)
+-			pnx4008_dsp_amps_on(dsp);
+-	}
+ 	mutex_unlock(&dsp->power_lock);
+ 	if (ret) {
+ 		cpu_latency_qos_remove_request(&dsp->cap_qos);
+-- 
+2.53.0
+

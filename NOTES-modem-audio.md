@@ -2063,8 +2063,47 @@ with the FEV then is not known.
 Each start and standby switches the amplifier; the user heard pops with the volume at 0. The driver switched the DAC
 off before the amplifier, and in some cases on together with it. Now the DAC is on 10 ms before the amplifier and goes
 off 5 ms after it. In 8 rounds of 2 s of silence and standby after 3 s (GPIO 14 and 15 seen switching each time in a
-second run) the user heard quieter pops in the first rounds and none in the later ones. Guess: after a long time off
-the output's capacitors are discharged; a longer time between DAC and amplifier was not tried.
+second run) the user heard quieter pops in the first rounds and none in the later ones.
+
+Measured with the built-in microphone (silence played at volume 0, 20 ms peaks above 150 Hz, room about 170-180), the first
+sound after standby, so that the amplifier really switches on:
+
+| amplifier off for | wait DAC to amplifier | first sound | peak |
+|---|---|---|---|
+| about 75 s (#241) | 10 ms | 48 kHz | 865, 871 |
+| about 75 s (#241) | 100 ms | 48 kHz | 929, 1055 (noisier room, about 390) |
+| about 5 s (#241) | 10 ms | 48 kHz | 1058, 983 |
+| about 5 s (#241) | 10 ms | 44.1 kHz | 1013, 974 |
+
+So neither the time off, nor the wait (the pop only moves with it), nor the change from 44.1 to 48 kHz matters: it is the
+amplifier's switch-on itself. The wait stays at 10 ms. Switching off was not measured. Beware: while a capture is open the
+amplifier stays on after a sound, so only the first sound in a recording switches it.
+
+The end of a capture switched the amplifier on although nothing played; since #245 it stays off until the next sound.
+
+## 12.50 Playback around a microphone capture (kernel #241, 2026-12-27)
+
+Starting or stopping the microphone's capture stops the PCM stream: the DSP signals semaphore 2 no more until messages 46
+and 80 have set the stream's rate again, even to the same one. The driver only sent them for a new rate. On #240: a sound
+playing while a capture opens or closes ended with an I/O error, and so did the next playback at the same rate, unless
+the DSP had been in standby in between. A capture's length does not matter (62 s from standby: playback works), nor does
+acknowledging semaphore 2 while only the capture runs. Now the driver sets the rate again after each start and stop
+and primes a running stream anew: 18 opens and closes during playback at 48, 44.1 and 16 kHz, no error (silence only).
+
+## 12.51 The DSP's interrupt instead of a 1 ms poll (kernel #245, 2026-12-27)
+
+- **Line:** main interrupt controller 21, active high (`DSP_P_INT` in the old BSP's `irqs.h`). Symbian's `dspextension.dll`
+  binds it (handler `0xf8371400`): PSTS bit 9 = a semaphore that PMASK does not mask, bit 10 = a reply in REP0 (PCFG bit 9
+  switches that one on). It also binds SIC1's 21 (`DSP_M_INT`), whose handler does not touch the semaphores.
+- **A reply has to be read in the handler.** #244 only switched PCFG bit 9 off there: at the first standby the line stuck,
+  and the kernel switched it off after 100000 unhandled interrupts. #245 reads REP2, REP1 and REP0 and wakes the sender of
+  the message, which waited in 1-2 ms steps before; the driver's setup at boot takes 26 ms instead of 48.
+- **CPU:** a fixed job (`dd | md5sum`) takes 5.3-5.4 s with nothing playing. During playback at 48 kHz: 6.4-6.5 s with the
+  poll (#241), 5.75-5.85 s with the interrupt, so playback costs about 8% of the CPU instead of 17%.
+- **Tested** with silence: playback at 48, 44.1 and 16 kHz, captures opened and closed meanwhile, captures at 16 and 48 kHz,
+  6 wake-ups from standby, the FM source with its capture, the route Speaker/Headphones. The user then tried #245 with real sound: it sounds right.
+- Installed on the phone 2026-12-27 (patches 0114-0116). The kernel needs the device tree with this interrupt: with an
+  older one the driver does not bind, so the two go together (backups `/boot/*.239`).
 
 ## 13. File map
 

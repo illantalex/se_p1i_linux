@@ -1,0 +1,146 @@
+From 26c3f2937e90cdb407af0539fd4099ae8b94fb5e Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sun, 27 Dec 2026 23:28:48 +0100
+Subject: [PATCH 114/116] ALSA: pnx4008-dsp: set the stream's rate again after
+ a capture
+
+Starting or stopping the microphone's capture stops the PCM stream: the DSP
+requests no more data until messages 46 and 80 have set the stream's rate
+again, even to the same one. The driver only sent them for a new rate, so a
+sound playing while a capture opened or closed ended with an I/O error, and
+so did the next one at the same rate.
+
+Set the rate again after each start and stop, and start a running stream
+anew. The prepare now takes the power lock, as a capture may be starting.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sound/arm/pnx4008-dsp.c | 63 +++++++++++++++++++++++++++++++++--------
+ 1 file changed, 51 insertions(+), 12 deletions(-)
+
+diff --git a/sound/arm/pnx4008-dsp.c b/sound/arm/pnx4008-dsp.c
+index 33f127dea..53af7dc49 100644
+--- a/sound/arm/pnx4008-dsp.c
++++ b/sound/arm/pnx4008-dsp.c
+@@ -349,6 +349,7 @@ static int pnx4008_dsp_mic_left_stop(struct pnx4008_dsp *dsp);
+ static void pnx4008_dsp_amps_on(struct pnx4008_dsp *dsp);
+ static void pnx4008_dsp_timer_sync(struct pnx4008_dsp *dsp);
+ static void pnx4008_dsp_schedule_standby(struct pnx4008_dsp *dsp);
++static void pnx4008_dsp_prime(struct pnx4008_dsp *dsp);
+ 
+ static u16 apbp_rd(struct pnx4008_dsp *dsp, unsigned int reg)
+ {
+@@ -456,6 +457,30 @@ static int pnx4008_dsp_set_rate(struct pnx4008_dsp *dsp, unsigned int rate)
+ 	return 0;
+ }
+ 
++/*
++ * Starting or stopping the microphone's capture stops the PCM stream: the DSP requests no
++ * more data until the stream's rate is set again, even to the same one. An open stream gets
++ * its rate at once, and a running one is started again; else the next prepare sets it.
++ * Called with power_lock held.
++ */
++static int pnx4008_dsp_stream_again(struct pnx4008_dsp *dsp)
++{
++	unsigned int rate = dsp->rate;
++	int ret;
++
++	dsp->rate = 0;
++	if (!dsp->substream || !rate)
++		return 0;
++	ret = pnx4008_dsp_set_rate(dsp, rate);
++	if (ret)
++		return ret;
++	spin_lock_irq(&dsp->lock);
++	if (dsp->running)
++		pnx4008_dsp_prime(dsp);
++	spin_unlock_irq(&dsp->lock);
++	return 0;
++}
++
+ /*
+  * Put Symbian's codec module and resampling filter coefficients back where the DSP reads
+  * them (the reserved area at 0x81050000): Linux may have used that memory before the
+@@ -541,6 +566,20 @@ static void pnx4008_dsp_capture_copy(struct pnx4008_dsp *dsp, struct snd_pcm_run
+ 	dsp->cap_period += bytes;
+ }
+ 
++/*
++ * Start the stream, dsp->lock held. The DSP waits with its request pending since the last
++ * half it took (or since Symbian's last one): drop that request and prime both halves with
++ * silence. Data is only taken on the DSP's requests, so the position never runs ahead of
++ * what the application has written (it may start after a single period).
++ */
++static void pnx4008_dsp_prime(struct pnx4008_dsp *dsp)
++{
++	apbp_wr(dsp, APBP_PCLEAR, STREAM_SEM);
++	dsp->half = 0;
++	memset_io(dsp->area, 0, 2 * HALF_BYTES);
++	pnx4008_dsp_psem(dsp, STREAM_SEM);
++}
++
+ /* Both directions: semaphore 2 for a playback half, 6 for a capture half */
+ static enum hrtimer_restart pnx4008_dsp_poll(struct hrtimer *timer)
+ {
+@@ -695,6 +734,7 @@ static int pnx4008_dsp_close(struct snd_pcm_substream *substream)
+ static int pnx4008_dsp_prepare(struct snd_pcm_substream *substream)
+ {
+ 	struct pnx4008_dsp *dsp = snd_pcm_substream_chip(substream);
++	int ret;
+ 
+ 	if (READ_ONCE(dsp->source) != SOURCE_PCM) {
+ 		dev_warn(dsp->dev, "Audio Source is FM: set it to PCM to play\n");
+@@ -703,7 +743,12 @@ static int pnx4008_dsp_prepare(struct snd_pcm_substream *substream)
+ 	dsp->pos = 0;
+ 	dsp->period = 0;
+ 	/* the voice stream's format is set with the route */
+-	return dsp->voice ? 0 : pnx4008_dsp_set_rate(dsp, substream->runtime->rate);
++	if (dsp->voice)
++		return 0;
++	mutex_lock(&dsp->power_lock);	/* a capture may be starting or stopping */
++	ret = pnx4008_dsp_set_rate(dsp, substream->runtime->rate);
++	mutex_unlock(&dsp->power_lock);
++	return ret;
+ }
+ 
+ static int pnx4008_dsp_trigger(struct snd_pcm_substream *substream, int cmd)
+@@ -715,17 +760,7 @@ static int pnx4008_dsp_trigger(struct snd_pcm_substream *substream, int cmd)
+ 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+ 	case SNDRV_PCM_TRIGGER_RESUME:
+ 		spin_lock(&dsp->lock);
+-		/*
+-		 * The DSP waits with its request pending since the last half it took (or
+-		 * since Symbian's last one): drop that request and prime both halves with
+-		 * silence. Data is only taken on the DSP's requests, so the position never
+-		 * runs ahead of what the application has written (it may start after a
+-		 * single period).
+-		 */
+-		apbp_wr(dsp, APBP_PCLEAR, STREAM_SEM);
+-		dsp->half = 0;
+-		memset_io(dsp->area, 0, 2 * HALF_BYTES);
+-		pnx4008_dsp_psem(dsp, STREAM_SEM);
++		pnx4008_dsp_prime(dsp);
+ 		dsp->running = true;
+ 		spin_unlock(&dsp->lock);
+ 		hrtimer_start(&dsp->timer, ns_to_ktime(POLL_NS), HRTIMER_MODE_REL);
+@@ -1742,6 +1777,8 @@ static int pnx4008_dsp_capture_start(struct pnx4008_dsp *dsp, unsigned int rate)
+ 	writew(FEV_SRC_PCM, dsp->params + FEV_OFF + 2);
+ 	if (!ret)
+ 		ret = pnx4008_dsp_fev_outputs(dsp, dsp->route);
++	if (!ret)
++		ret = pnx4008_dsp_stream_again(dsp);
+ 	return ret;
+ }
+ 
+@@ -1757,6 +1794,8 @@ static void pnx4008_dsp_capture_stop(struct pnx4008_dsp *dsp)
+ 		ret = pnx4008_dsp_msg(dsp, MSG_SLOT_PATH, 0x0201, 0);
+ 	if (!ret)
+ 		ret = pnx4008_dsp_set_gain(dsp);
++	if (!ret)
++		ret = pnx4008_dsp_stream_again(dsp);
+ 	apbp_wr(dsp, APBP_PMASK, apbp_rd(dsp, APBP_PMASK) | CAPTURE_SEM);
+ 	apbp_wr(dsp, APBP_PCLEAR, CAPTURE_SEM);
+ 	if (ret)
+-- 
+2.53.0
+
