@@ -1874,36 +1874,12 @@ deliberately broken versions of the driver were all caught. The simulated modem 
 **On the phone:** #218: 18 requests answered, the slowest after 0.11 s, 0.31 to 0.33 s between frames, no overrun, the
 earpiece on and off twice, a call over Wi-Fi. #219 and #220 were started with kexec: the modem answers. After the one to
 #220 `overruns` was 1 and stayed there; probably bytes that came in while neither kernel read the UART, not looked into.
-**Not tried yet with this driver:** a long sleep on battery.
+**A long sleep on battery** (#224, 2026-12-26 to 27, 10 hours, display and Wi-Fi off): the phone woke up
+fine, the link was still up (`modem=ok`) and no byte was lost (`overruns` as before). The battery went from
+80 to 55 %, about 23 mA, as the README has it for this state.
 
 **The earpiece in a music player:** choosing only the ALSA route `Earpiece`, without `db2001modem earpiece on`, leaves the
 playback without a clock. mpg123 then stands still and ignores SIGTERM. fbshell no longer offers that route.
-
-## 13. File map
-
-| Path | Relevance |
-|---|---|
-| `~/projects/se/rom_dump/mic/opa_watch_mictest.txt`, `opa_watch_recorder.txt` | OPA traces, including named settings and reused-buffer caveats |
-| `~/projects/se/rom_dump/mic/dsptrace_*.log` | Existing raw-capture DSP traces |
-| `~/projects/se/rom_dump/mic/opaiids.py`, `opaiids.txt` | IID-to-interface mapping from `OpaClient.dll` |
-| `~/projects/se/rom_dump/mic/rec/` | External recordings of the loop monitor (12.9) |
-| `~/projects/se/rom_dump/mic/mic.wav`, `mic_linux.wav` | Reported Symbian/Linux analogue microphone recordings |
-| `~/projects/se/p1/z/Sys/Bin/OpaClient.dll` | Authoritative P1i OPA proxy signatures |
-| `~/projects/se/p1/z/Sys/Bin/M3SAudioDevMgr.dll` | Audio command implementations and profile paths |
-| `/media/illantalex/WorkData/projects/p1/z_unpacked/SemcVoIPAudioApi.dll` | Full-duplex application media-stream creation |
-| `~/projects/se/private/10202be9/1020867A.txt` | Acoustic combinations, including handset VoIP and farfield GSM routes |
-| `~/projects/se/private/10200B19/AATFiles/handset_call.aat`, `u_handset.aat` | 8 kHz primary/uplink configuration |
-| `~/projects/se/private/102030fe/suzifev.h` | Generated DSP FEV capabilities and row qualification |
-| `~/projects/se/p1/P1_schematics/BCT1E0.pdf` | Analogue endpoints and PCM1/PCM2 wiring |
-| `/media/illantalex/WorkData/projects/p1/m600fw/` | Supporting M600 CCPU/APF evidence |
-| `/media/illantalex/WorkData/projects/p1/linux_handover/` | regprobe, handover, mictest and trace tooling |
-| `~/projects/se/p1/z/Sys/Bin/ccpustorage.dll` | `CCcpuApfControl`: profile loads and named settings (12.24) |
-| `p1i_kernel/linux/drivers/misc/db2001-modem.c` | The modem line's driver (12.43) |
-| `p1i_kernel/db2001modem/` | The modem service: all OPA calls from Linux (12.42) |
-| `p1i_kernel/rootfs/root/opa.sh`, `p1imodem.c` | OPA/CAIF tools from before it, for experiments |
-| `p1i_kernel/rootfs/root/mic-loop.sh`, `opa-apf.sh`, `opa-profile.sh` | Microphone loop from Linux with this boot's callback (12.24) |
-| `p1i_kernel/linux/sound/arm/pnx4008-dsp.c` | Current ALSA/DSP ownership and capture/playback restrictions |
-| `p1i_kernel/dsptool.c`, `NOTES-dsp.md` | DSP tooling and shared-memory/message background |
 
 ## 12.44 The speakerphone (kernel #224, 2026-12-26)
 
@@ -1935,3 +1911,29 @@ earpiece 3.9. Heard by the user. With the processing on, 42 were left after abou
 
 A test call with the PC over USB (`call.sh -s`, 2026-12-26) was good; the user on the voice: "cut
 correctly". Judged by ear, not measured.
+
+## 13. File map
+
+| Path | Relevance |
+|---|---|
+| `~/projects/se/rom_dump/mic/opa_watch_mictest.txt`, `opa_watch_recorder.txt` | OPA traces, including named settings and reused-buffer caveats |
+| `~/projects/se/rom_dump/mic/dsptrace_*.log` | Existing raw-capture DSP traces |
+| `~/projects/se/rom_dump/mic/opaiids.py`, `opaiids.txt` | IID-to-interface mapping from `OpaClient.dll` |
+| `~/projects/se/rom_dump/mic/rec/` | External recordings of the loop monitor (12.9) |
+| `~/projects/se/rom_dump/mic/mic.wav`, `mic_linux.wav` | Reported Symbian/Linux analogue microphone recordings |
+| `~/projects/se/p1/z/Sys/Bin/OpaClient.dll` | Authoritative P1i OPA proxy signatures |
+| `~/projects/se/p1/z/Sys/Bin/M3SAudioDevMgr.dll` | Audio command implementations and profile paths |
+| `/media/illantalex/WorkData/projects/p1/z_unpacked/SemcVoIPAudioApi.dll` | Full-duplex application media-stream creation |
+| `~/projects/se/private/10202be9/1020867A.txt` | Acoustic combinations, including handset VoIP and farfield GSM routes |
+| `~/projects/se/private/10200B19/AATFiles/handset_call.aat`, `u_handset.aat` | 8 kHz primary/uplink configuration |
+| `~/projects/se/private/102030fe/suzifev.h` | Generated DSP FEV capabilities and row qualification |
+| `~/projects/se/p1/P1_schematics/BCT1E0.pdf` | Analogue endpoints and PCM1/PCM2 wiring |
+| `/media/illantalex/WorkData/projects/p1/m600fw/` | Supporting M600 CCPU/APF evidence |
+| `/media/illantalex/WorkData/projects/p1/linux_handover/` | regprobe, handover, mictest and trace tooling |
+| `~/projects/se/p1/z/Sys/Bin/ccpustorage.dll` | `CCcpuApfControl`: profile loads and named settings (12.24) |
+| `p1i_kernel/linux/drivers/misc/db2001-modem.c` | The modem line's driver (12.43) |
+| `p1i_kernel/db2001modem/` | The modem service: all OPA calls from Linux (12.42) |
+| `p1i_kernel/rootfs/root/opa.sh`, `p1imodem.c` | OPA/CAIF tools from before it, for experiments |
+| `p1i_kernel/rootfs/root/mic-loop.sh`, `opa-apf.sh`, `opa-profile.sh` | Microphone loop from Linux with this boot's callback (12.24) |
+| `p1i_kernel/linux/sound/arm/pnx4008-dsp.c` | Current ALSA/DSP ownership and capture/playback restrictions |
+| `p1i_kernel/dsptool.c`, `NOTES-dsp.md` | DSP tooling and shared-memory/message background |
