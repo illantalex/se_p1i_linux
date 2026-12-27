@@ -1958,6 +1958,9 @@ headset's from before USB, as above (the headset had not been plugged in and out
 lost in STOP mode before the call (12.46). Asking the modem for the present reading may help
 (`ISystemConnector` methods 3 and 5 are candidates, not tried).
 
+With kernel #233 (12.46) the user reports that a call switched to the headset correctly, about 2 s after the
+plug-in. `call.sh` looks at the reading once a second; the rest is probably the profile change.
+
 ## 12.46 The modem's own messages in STOP mode (kernel #233, 2026-12-27)
 
 With the display off and on battery, about half of the headset's plug-ins and plug-outs were not reported.
