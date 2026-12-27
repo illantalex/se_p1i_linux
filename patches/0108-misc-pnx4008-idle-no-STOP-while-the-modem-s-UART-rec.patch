@@ -1,0 +1,148 @@
+From 4f3b229ca1e94ee6b6ae73918a13197526f472d9 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sun, 27 Dec 2026 11:38:05 +0100
+Subject: [PATCH 108/109] misc: pnx4008-idle: no STOP while the modem's UART
+ receives
+
+The modem sends notifications (power key, headset, charger) whenever it
+wants to. The first start bit ends STOP, but no interrupt is pending until
+some bytes are in, so the next idle period went into STOP again in the
+middle of the frame. That stops the UART's clock: with the display off and
+on battery, about half of the headset's plug-ins and plug-outs were lost.
+
+Do as Symbian's idle code, which stays out of STOP while a UART's clock
+runs. UART3 is in the automatic clock mode, so its status bit is set only
+while it is at work. After a STOP that the UART ended, also stay out for
+50 ms. New counters: wake_uart, stop_uart and stop_hold.
+
+Tested on the P1i, display off, on battery: 4 headset changes and 6 power
+key presses with their releases all arrived, without a damaged byte.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ arch/arm/boot/dts/pnx4008-p1i.dts |  3 +-
+ drivers/misc/pnx4008-idle.c       | 52 ++++++++++++++++++++++++++++---
+ 2 files changed, 50 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm/boot/dts/pnx4008-p1i.dts b/arch/arm/boot/dts/pnx4008-p1i.dts
+index f219b39da..299af0471 100755
+--- a/arch/arm/boot/dts/pnx4008-p1i.dts
++++ b/arch/arm/boot/dts/pnx4008-p1i.dts
+@@ -430,7 +430,8 @@ idle@40004044 {
+ 			      <0x40004020 0x20>, <0x40008000 0x10>, <0x40034000 0x20>,
+ 			      <0x400e8060 0x8>, <0x40004008 0xc>,
+ 			      <0x400bc000 0x60>, <0x400b8000 0x2000>,	/* DUM main, channels */
+-			      <0x4005c004 0x4>;		/* backlight PWM: display on/off */
++			      <0x4005c004 0x4>,		/* backlight PWM: display on/off */
++			      <0x40054004 0x4>;		/* UART_CLKMODE: does UART3's clock run */
+ 		};
+ 
+ 		/*
+diff --git a/drivers/misc/pnx4008-idle.c b/drivers/misc/pnx4008-idle.c
+index a9b81248d..83ae6e8b5 100644
+--- a/drivers/misc/pnx4008-idle.c
++++ b/drivers/misc/pnx4008-idle.c
+@@ -28,6 +28,12 @@
+  * START status is cleared and, if an interrupt is already pending, STOP is skipped (its
+  * START event may be gone with the clear). After it, the PLL has to lock before normal run.
+  *
++ * The modem may send at any time, and the first start bit on its UART ends STOP. Nothing is
++ * pending then until some bytes are in, so the next idle period went into STOP again in the
++ * middle of the frame, which stopped the UART's clock and spoiled it. As Symbian, no STOP while
++ * a UART's clock runs (UART3 has the automatic clock mode: only while it has something to do),
++ * and none for UART_HOLD_TICKS after the UART ended one.
++ *
+  * The display update module (DUM) must not be in a transfer when STOP stops the bus and the
+  * SDRAM: it then stays stuck for good (STAT 0x009f0078, a dirty bit and 0x28 = 8 left; only
+  * a Symbian reboot revives it). Holding its channels only around each STOP still let it get
+@@ -61,6 +67,9 @@
+ #define START_ER_PIN		0x10
+ #define START_RSR_PIN		0x14
+ #define START_INT_MSTIMER	BIT(25)
++#define START_PIN_U3_RX		BIT(24)
++#define UART3_CLK_RUNS		BIT(18)	/* in UART_CLKMODE */
++#define UART_HOLD_TICKS		1638	/* 50 ms at 32768 Hz */
+ #define MIC_SR			0x08	/* pending and enabled */
+ #define MSTIM_COUNTER		0x08
+ #define MSTIM_MCTRL		0x14
+@@ -92,7 +101,9 @@
+ 
+ void pnx4008_stop(void __iomem *pwr_ctrl, void __iomem *hclkpll, void __iomem *emc);
+ 
+-enum { PWR, HCLKPLL, EMC, START, MIC, MSTIM, DSPPLL, AHBIDLE, DUM, DUMCH, BLPWM, NREGS };
++enum {
++	PWR, HCLKPLL, EMC, START, MIC, MSTIM, DSPPLL, AHBIDLE, DUM, DUMCH, BLPWM, UARTCLK, NREGS
++};
+ static void __iomem *regs[NREGS];
+ static u32 refresh_run;
+ static u32 dum_conf[DUM_CHANNELS];
+@@ -142,6 +153,17 @@ static unsigned long stop_qos;
+ module_param(stop_qos, ulong, 0444);
+ MODULE_PARM_DESC(stop_qos, "STOP skipped: a driver asked for a short wake-up latency");
+ 
++static unsigned long stop_uart, stop_hold, wake_uart;
++module_param(stop_uart, ulong, 0444);
++MODULE_PARM_DESC(stop_uart, "STOP skipped: the modem's UART was at work");
++module_param(stop_hold, ulong, 0444);
++MODULE_PARM_DESC(stop_hold, "STOP skipped: the modem's UART had just ended one");
++module_param(wake_uart, ulong, 0444);
++MODULE_PARM_DESC(wake_uart, "STOPs ended by the modem's UART");
++
++static bool uart_hold;
++static u32 uart_hold_since;
++
+ static unsigned long stop_dum, stop_display, dum_stuck;
+ module_param(stop_dum, ulong, 0444);
+ MODULE_PARM_DESC(stop_dum, "STOP skipped: the display update module was in a transfer");
+@@ -218,6 +240,22 @@ static bool dum_quiet(void)
+ 	return false;
+ }
+ 
++/* Nothing comes in from the modem */
++static bool uart_quiet(void)
++{
++	if (readl_relaxed(regs[UARTCLK]) & UART3_CLK_RUNS) {
++		stop_uart++;
++		return false;
++	}
++	if (uart_hold && readl_relaxed(regs[MSTIM] + MSTIM_COUNTER) - uart_hold_since <
++			 UART_HOLD_TICKS) {
++		stop_hold++;
++		return false;
++	}
++	uart_hold = false;
++	return true;
++}
++
+ /* STOP only with the display off and its update module quiet */
+ static bool display_allows_stop(void)
+ {
+@@ -316,7 +354,7 @@ static void pnx4008_idle(void)
+ 	writel_relaxed(EMC_REFRESH_13MHZ, regs[EMC] + EMC_REFRESH);
+ 	writel(pwr & ~PWR_CTRL_NORMAL_RUN, regs[PWR]);
+ 
+-	if (stop_wanted() && display_allows_stop()) {
++	if (stop_wanted() && uart_quiet() && display_allows_stop()) {
+ 		writel(~0, regs[START] + START_RSR_INT);
+ 		writel(~0, regs[START] + START_RSR_PIN);
+ 		if (readl(regs[MIC] + MIC_SR)) {
+@@ -330,8 +368,14 @@ static void pnx4008_idle(void)
+ 			wake_int |= v;
+ 			if (v & START_INT_MSTIMER)
+ 				wake_timer++;
+-			wake_pin |= readl_relaxed(regs[START] + START_RSR_PIN) &
+-				    readl_relaxed(regs[START] + START_ER_PIN);
++			v = readl_relaxed(regs[START] + START_RSR_PIN) &
++			    readl_relaxed(regs[START] + START_ER_PIN);
++			wake_pin |= v;
++			if (v & START_PIN_U3_RX) {
++				wake_uart++;
++				uart_hold = true;
++				uart_hold_since = readl_relaxed(regs[MSTIM] + MSTIM_COUNTER);
++			}
+ 			for (i = 0; i < PLL_LOCK_POLLS && !pll_locked(); i++)
+ 				;
+ 			if (!pll_locked()) {
+-- 
+2.53.0
+

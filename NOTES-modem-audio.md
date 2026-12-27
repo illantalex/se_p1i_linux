@@ -1953,9 +1953,39 @@ both ears; the user's voice, played back, clear and loud enough, and from the he
 finger on it muffled it). Without a headset the microphone gives rms 15, with speech 375 to 1900.
 
 A call over Wi-Fi on the same day was good, with the switch to the headset and back to the earpiece at
-plug-in and plug-out. The first plug-in of that call was missed: the reading was still the headset's from
-before USB, as above (the headset had not been plugged in and out since). Asking the modem for the present reading would solve it (`ISystemConnector` methods
-3 and 5 are candidates, not tried).
+plug-in and plug-out. The first plug-in of that call was missed. The reading may still have been the
+headset's from before USB, as above (the headset had not been plugged in and out since), or the report was
+lost in STOP mode before the call (12.46). Asking the modem for the present reading may help
+(`ISystemConnector` methods 3 and 5 are candidates, not tried).
+
+## 12.46 The modem's own messages in STOP mode (kernel #233, 2026-12-27)
+
+With the display off and on battery, about half of the headset's plug-ins and plug-outs were not reported.
+The modem did send them: at each missing one the UART's interrupt count rose by 8 (by 1 for a good frame),
+and no valid frame came out. The modem sends such messages without a CTS edge; the first start bit ends
+STOP (START controller, `U3_RX`). Nothing is pending then until some bytes are in, so the next idle period
+entered STOP again in the middle of the frame.
+
+Symbian's `PowerControlExtension.dll` (`0xf840a7d4`) does not enter STOP while a UART's clock runs
+(`UART_CLKMODE` `0x40054004`, bit 14: any of them). UART3 is in the automatic clock mode, its clock runs only
+while it has something to do. `pnx4008-idle` now does the same with UART3's own bit (18; the console's UART
+always runs), and stays out of STOP for 50 ms after `U3_RX` ended one. Counters: `wake_uart`, `stop_uart`,
+`stop_hold`. `db2001_modem.debug=1` logs the received bytes with their line status.
+
+On the phone, display off, on battery: 4 of 4 changes of the headset and 6 presses of the power key with their
+releases arrived, no byte with a line error; 9 of about 830 STOPs were ended by the UART.
+
+**RTS (GPO_17, low = ready)** was tried first and is not the way: with RTS high at rest, the power key was
+reported once and then no more, and the phone rebooted into Symbian (the log is lost). What `bridgedrv.ldd`
+does, from its code:
+
+1. With the first bytes of a frame, RTS high. If the frame is not complete yet, low again.
+2. The complete frame is handed on. With nothing to send, the break ends (`0xf8385118`).
+3. CTS goes low: the break is set again. CTS goes high: RTS low.
+
+So RTS is low at rest, as Linux has it, and each received frame is followed by a short wake-up of the modem.
+`db2001-modem` does not do that wake-up. Whether the modem misses it is not known; it is the first thing to try if
+the power key is still not reported after hours on battery.
 
 ## 13. File map
 

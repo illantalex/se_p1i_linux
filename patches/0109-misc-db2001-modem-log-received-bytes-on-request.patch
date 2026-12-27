@@ -1,0 +1,114 @@
+From 2208bebc907dcc7e7c20890214885c8d94aaee83 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sun, 27 Dec 2026 11:38:05 +0100
+Subject: [PATCH 109/109] misc: db2001-modem: log received bytes on request
+
+The parameter "debug" logs what comes in from the modem, each byte with
+the line status it was read with. Frames with a wrong checksum are dropped
+by the service without a trace, so this is the way to see damaged ones.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/misc/db2001-modem.c | 37 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+
+diff --git a/drivers/misc/db2001-modem.c b/drivers/misc/db2001-modem.c
+index 2be0ee57c..bcc434d0c 100644
+--- a/drivers/misc/db2001-modem.c
++++ b/drivers/misc/db2001-modem.c
+@@ -35,6 +35,10 @@
+  * in (break off, a second after a frame, 50 ms after a wake-up or the last byte), a CPU latency
+  * PM QoS request keeps the idle code out of STOP.
+  *
++ * The modem also sends without a wake-up. pnx4008-idle then stays out of STOP by itself.
++ *
++ * The parameter "debug" logs what comes in, with the line status of each byte.
++ *
+  * Receive overruns (in the UART or in the driver's buffer) are counted in sysfs: overruns.
+  */
+ 
+@@ -74,6 +78,11 @@
+ #define DB2001_WAKE_MAX		3000	/* for it to wake up */
+ #define DB2001_TAIL		50	/* awake after the last byte or a wake-up */
+ #define DB2001_SETTLE		100	/* after a frame, CTS goes high: 3 to 26 seen */
++#define DB2001_SEEN		64	/* bytes for a line of the log */
++
++static bool debug;
++module_param(debug, bool, 0644);
++MODULE_PARM_DESC(debug, "log received bytes and their line status");
+ 
+ struct db2001_modem {
+ 	void __iomem *base;
+@@ -100,6 +109,9 @@ struct db2001_modem {
+ 	struct pm_qos_request qos;	/* while the line is awake */
+ 	struct delayed_work asleep_work;
+ 	ktime_t awake_until;
++	struct delayed_work log_work;	/* debug */
++	unsigned int seen_len;
++	u8 seen[DB2001_SEEN], seen_lsr[DB2001_SEEN];
+ 	struct miscdevice misc;
+ };
+ 
+@@ -168,6 +180,23 @@ static void db2001_asleep_work(struct work_struct *work)
+ 		cpu_latency_qos_remove_request(&m->qos);
+ }
+ 
++static void db2001_log_work(struct work_struct *work)
++{
++	struct db2001_modem *m = container_of(work, struct db2001_modem, log_work.work);
++	u8 bytes[DB2001_SEEN], lsr[DB2001_SEEN];
++	unsigned long flags;
++	unsigned int n;
++
++	spin_lock_irqsave(&m->lock, flags);
++	n = m->seen_len;
++	memcpy(bytes, m->seen, n);
++	memcpy(lsr, m->seen_lsr, n);
++	m->seen_len = 0;
++	spin_unlock_irqrestore(&m->lock, flags);
++	pr_info("db2001-modem: rx %*ph\n", n, bytes);
++	pr_info("db2001-modem: st %*ph\n", n, lsr);
++}
++
+ /* The break off and on again; only from line_work */
+ static void db2001_wake_up(struct db2001_modem *m)
+ {
+@@ -326,6 +355,10 @@ static irqreturn_t db2001_irq(int irq, void *data)
+ 		}
+ 		do {
+ 			c = db2001_in(m, UART_RX);
++			if (debug && m->seen_len < DB2001_SEEN) {
++				m->seen[m->seen_len] = c;
++				m->seen_lsr[m->seen_len++] = lsr;
++			}
+ 			if (!kfifo_put(&m->rx, c))
+ 				m->overruns++;
+ 		} while ((lsr = db2001_in(m, UART_LSR)) & UART_LSR_DR);
+@@ -334,6 +367,8 @@ static irqreturn_t db2001_irq(int irq, void *data)
+ 
+ 	if (ret == IRQ_HANDLED) {
+ 		db2001_stay_awake(m, DB2001_TAIL);
++		if (debug)
++			queue_delayed_work(m->wq, &m->log_work, msecs_to_jiffies(DB2001_TAIL));
+ 		wake_up(&m->wait);
+ 	}
+ 	return ret;
+@@ -393,6 +428,7 @@ static int db2001_release(struct inode *inode, struct file *file)
+ 	db2001_out(m, UART_IER, 0);
+ 	spin_unlock_irqrestore(&m->lock, flags);
+ 	free_irq(m->irq, m);
++	cancel_delayed_work_sync(&m->log_work);
+ 	cancel_delayed_work_sync(&m->asleep_work);
+ 	if (cpu_latency_qos_request_active(&m->qos))
+ 		cpu_latency_qos_remove_request(&m->qos);
+@@ -564,6 +600,7 @@ static int db2001_probe(struct platform_device *pdev)
+ 	mutex_init(&m->write_lock);
+ 	INIT_DELAYED_WORK(&m->line_work, db2001_line_work);
+ 	INIT_DELAYED_WORK(&m->asleep_work, db2001_asleep_work);
++	INIT_DELAYED_WORK(&m->log_work, db2001_log_work);
+ 	m->wq = alloc_ordered_workqueue("db2001-modem", WQ_HIGHPRI);
+ 	if (!m->wq)
+ 		return -ENOMEM;
+-- 
+2.53.0
+

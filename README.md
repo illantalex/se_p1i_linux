@@ -285,10 +285,12 @@ memory layout. A few things that matter when porting further:
 - The display controller (DUM) refreshes the panel from Symbian's framebuffer at
   `0x81000000` by itself whenever it is written, so a reserved region plus
   `simple-framebuffer` is enough.
-- STOP mode (`pnx4008-idle`, only with the display off) stops UART3's clock: the modem's
-  frames were lost then, so `db2001-modem` keeps idle out of STOP while the line is awake.
-  After a few minutes on battery the modem itself stops reporting the power key (no CTS, no
-  frame; plugging in the charger brings a press). The keypad still wakes the phone, which
+- STOP mode (`pnx4008-idle`, only with the display off) stops UART3's clock, and the modem's
+  frames were lost then. So `db2001-modem` keeps idle out of STOP around its own frames, and
+  `pnx4008-idle` stays out of it while the UART receives (the modem also sends unasked; its
+  first start bit ends STOP). Before that, the power key was no longer reported after a few
+  minutes on battery; whether it now is after hours is not tested. The keypad wakes the phone
+  too, which
   [fbshell](https://github.com/illantalex/fbshell) uses: any key brings the display back on
   its lock screen.
 - The earpiece and the built-in microphone hang on the modem's analog chip (N2000), not on
