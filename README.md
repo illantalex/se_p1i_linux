@@ -189,6 +189,8 @@ other routes also 16, 24 and 48 kHz):
     arecord -D hw:0,0 -f S16_LE -r 8000 -c 1 -d 10 me.wav
 
 The FM radio is refused while `Earpiece`, `Speakerphone` or `Headset` is selected.
+While it plays (`Audio Source` `FM`), the capture device records it instead of the
+microphone, 48 kHz stereo only (`-r 48000 -c 2`).
 
 A test call between the phone and the PC over USB (`p1icall.c`; not encrypted):
 

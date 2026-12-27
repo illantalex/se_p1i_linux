@@ -1,0 +1,239 @@
+From 981f3d9f90ab7a8030344af028212d478c6228e8 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sun, 27 Dec 2026 21:10:22 +0100
+Subject: [PATCH] ALSA: pnx4008-dsp: record the FM radio
+
+While Audio Source is FM, opening the capture device failed with EBUSY,
+as line in is the radio's. Record the radio then: put its slot on the
+recording path besides the music path and start message 83 with the
+format it has there, 48 kHz stereo. The radio plays on.
+
+The microphone's and the calls' captures are as before.
+
+Tested on the P1i: 5 s take 5.2 s, no block is lost or repeated, and a
+station recorded with the headset as the antenna is clear and in stereo.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sound/arm/pnx4008-dsp.c | 96 ++++++++++++++++++++++++++++++-----------
+ 1 file changed, 72 insertions(+), 24 deletions(-)
+
+diff --git a/sound/arm/pnx4008-dsp.c b/sound/arm/pnx4008-dsp.c
+index d8911b9ba..589c01bc5 100644
+--- a/sound/arm/pnx4008-dsp.c
++++ b/sound/arm/pnx4008-dsp.c
+@@ -61,9 +61,10 @@
+  * 24 or 48 kHz, to the shared buffer at 0x2e00 in two halves of 5 ms (40 samples at 8 kHz) and
+  * raises its semaphore 6 for each. The capture PCM device reads that: on every semaphore 6 the
+  * half the DSP has just filled (the one that changed since the last; the other holds at most the
+- * first samples of the next). Playback and capture run together (not with the FM radio, which
+- * needs line in).
++ * first samples of the next). Playback and capture run together.
+  * The modem's loop is not set here: without it the capture runs and is silent.
++ * While Audio Source is FM, line in is the radio's, and so is the capture: 48 kHz stereo,
++ * besides listening. The source is fixed while a capture is open.
+  *
+  * Earpiece: it hangs on the modem's analog chip as well. The third route plays through the
+  * DSP's voice stream (slot 1 on the second path) to its digital link to the modem, as Symbian
+@@ -206,9 +207,10 @@
+ #define CAPTURE_AREA	0x2e00	/* shared buffer offset of the capture's two halves */
+ #define CAPTURE_HALVES	200	/* a second, at every rate: 5 ms, 40 frames at 8 kHz, 16-bit mono */
+ #define CAPTURE_FRAMES	(8000 / CAPTURE_HALVES)
+-#define CAPTURE_BYTES_MAX (2 * 2 * 48000 / CAPTURE_HALVES)
++#define CAPTURE_BYTES_MAX (2 * 4 * 48000 / CAPTURE_HALVES)	/* 48 kHz stereo */
+ #define MSG_CAPTURE	83	/* start the raw capture: area, format */
+-#define CAPTURE_MONO	0x100	/* its format, with the rate index (as message 46's) */
++#define CAPTURE_MONO	0x100	/* its format, with the rate index (as message 46's); 0 stereo */
++#define CAPTURE_FM	8	/* 48 kHz stereo */
+ #define INPUT_GAIN_SHARED	0x83c	/* message 31's block for the input, as Symbian's */
+ /*
+  * Audio block +0x7c, the clock of the line input: 48 kHz / n, computed as Symbian does. The DSP
+@@ -216,7 +218,7 @@
+  */
+ #define CODEC_INPUT_CLK(rate) ({ u32 _n = 48000 / (rate); \
+ 				 (2 * _n - 1) << 24 | 0xf0000 | _n << 8; })
+-#define CAPTURE_BUFFER_MAX	(256 * 1024)	/* 2.7 s at 48 kHz */
++#define CAPTURE_BUFFER_MAX	(256 * 1024)	/* 2.7 s at 48 kHz mono */
+ /* The mapped parameter window: shared buffer + 0x400 to 0xbff */
+ #define PARAMS_OFF	0x400
+ #define STATUS_OFF	(0x440 - PARAMS_OFF)	/* DSP status block */
+@@ -312,6 +314,7 @@ struct pnx4008_dsp {
+ 	unsigned int cap_period;	/* bytes since the last period */
+ 	unsigned int cap_half;		/* the half copied last */
+ 	unsigned int cap_rate;		/* the rate it was started at */
++	unsigned int cap_samples;	/* per half: a frame has two with the FM radio */
+ 	bool cap_running;
+ 	bool capture_live;		/* the capture runs along with the PCM stream */
+ 	bool mic_left;			/* Symbian's capture still runs, without a PCM stream */
+@@ -500,16 +503,16 @@ static void pnx4008_dsp_fill(struct pnx4008_dsp *dsp, struct snd_pcm_runtime *ru
+ static void pnx4008_dsp_capture_copy(struct pnx4008_dsp *dsp, struct snd_pcm_runtime *runtime)
+ {
+ 	unsigned int buffer = snd_pcm_lib_buffer_bytes(dsp->capture);
+-	unsigned int frames = dsp->cap_rate / CAPTURE_HALVES, bytes = 2 * frames;
++	unsigned int samples = dsp->cap_samples, bytes = 2 * samples;
+ 	unsigned int i, diff[2] = { 0, 0 }, half, part;
+ 	u16 *cur = dsp->cap_cur;
+ 
+ 	memcpy_fromio(cur, dsp->cap_area, 2 * bytes);
+-	for (i = 0; i < 2 * frames; i++)
+-		diff[i / frames] += cur[i] != dsp->cap_prev[i];
++	for (i = 0; i < 2 * samples; i++)
++		diff[i / samples] += cur[i] != dsp->cap_prev[i];
+ 	half = diff[0] == diff[1] ? dsp->cap_half ^ 1 : diff[1] > diff[0];
+ 	memcpy(dsp->cap_prev, cur, 2 * bytes);
+-	cur += half * frames;
++	cur += half * samples;
+ 	part = min(bytes, buffer - dsp->cap_pos);
+ 	memcpy(runtime->dma_area + dsp->cap_pos, cur, part);
+ 	memcpy(runtime->dma_area, (u8 *)cur + part, bytes - part);
+@@ -1048,7 +1051,7 @@ static void pnx4008_dsp_amps(struct pnx4008_dsp *dsp, int dac, int spk, int hp)
+ /* The route's amplifier on, unless only the microphone is in use */
+ static void pnx4008_dsp_amps_on(struct pnx4008_dsp *dsp)
+ {
+-	bool on = !dsp->capture || dsp->substream || dsp->voice;
++	bool on = !dsp->capture || dsp->substream || dsp->voice || dsp->source == SOURCE_FM;
+ 
+ 	pnx4008_dsp_amps(dsp, on,
+ 			 on && (dsp->route == ROUTE_SPEAKER || dsp->route == ROUTE_SPEAKERPHONE),
+@@ -1811,18 +1814,64 @@ static void pnx4008_dsp_uplink_stop(struct pnx4008_dsp *dsp)
+ }
+ 
+ /*
+- * The route is fixed while a capture is open, so both see the same dsp->voice. The modem's
+- * link only has 8 kHz.
++ * Record the FM radio while it plays: slot 2, line in, is on the music path already
++ * (pnx4008_dsp_set_source); put it on the recording path as well and start message 83 with
++ * the format that has, 48 kHz stereo. The gains and the codec's input stay the radio's.
++ */
++static int pnx4008_dsp_fm_capture_start(struct pnx4008_dsp *dsp)
++{
++	int ret;
++
++	apbp_wr(dsp, APBP_PCLEAR, CAPTURE_SEM);
++	apbp_wr(dsp, APBP_PMASK, apbp_rd(dsp, APBP_PMASK) & ~CAPTURE_SEM);
++	dsp->capture_live = true;	/* the gain block and the FEV include the capture */
++	ret = pnx4008_dsp_set_gain(dsp);
++	if (!ret)
++		ret = pnx4008_dsp_msg(dsp, MSG_SLOT_PATH, 0x0002, 2);
++	if (!ret)
++		ret = pnx4008_dsp_msg(dsp, MSG_CAPTURE, CAPTURE_AREA, CAPTURE_FM);
++	if (!ret)
++		ret = pnx4008_dsp_fev_outputs(dsp, dsp->route);
++	return ret;
++}
++
++/* The radio plays on */
++static void pnx4008_dsp_fm_capture_stop(struct pnx4008_dsp *dsp)
++{
++	int ret;
++
++	dsp->capture_live = false;
++	ret = pnx4008_dsp_fev_outputs(dsp, dsp->route);
++	if (!ret)
++		ret = pnx4008_dsp_msg(dsp, MSG_SLOT_PATH, 0x0002, 0);
++	if (!ret)
++		ret = pnx4008_dsp_set_gain(dsp);
++	apbp_wr(dsp, APBP_PMASK, apbp_rd(dsp, APBP_PMASK) | CAPTURE_SEM);
++	apbp_wr(dsp, APBP_PCLEAR, CAPTURE_SEM);
++	if (ret)
++		dev_warn(dsp->dev, "cannot stop recording the radio (%d)\n", ret);
++}
++
++/*
++ * The source and whether the route is one for calls are fixed while a capture is open, so
++ * start and stop see the same. The modem's link only has 8 kHz, the radio only 48 kHz.
+  */
+ static int pnx4008_dsp_mic_start(struct pnx4008_dsp *dsp, unsigned int rate)
+ {
+ 	dsp->cap_rate = rate;
++	dsp->cap_samples = rate / CAPTURE_HALVES;
++	if (dsp->source == SOURCE_FM) {
++		dsp->cap_samples *= 2;
++		return pnx4008_dsp_fm_capture_start(dsp);
++	}
+ 	return dsp->voice ? pnx4008_dsp_uplink_start(dsp) : pnx4008_dsp_capture_start(dsp, rate);
+ }
+ 
+ static void pnx4008_dsp_mic_stop(struct pnx4008_dsp *dsp)
+ {
+-	if (dsp->voice)
++	if (dsp->source == SOURCE_FM)
++		pnx4008_dsp_fm_capture_stop(dsp);
++	else if (dsp->voice)
+ 		pnx4008_dsp_uplink_stop(dsp);
+ 	else
+ 		pnx4008_dsp_capture_stop(dsp);
+@@ -1836,7 +1885,7 @@ static const struct snd_pcm_hardware pnx4008_dsp_capture_hw = {
+ 	.rate_min = 8000,
+ 	.rate_max = 48000,
+ 	.channels_min = 1,
+-	.channels_max = 1,
++	.channels_max = 1,	/* 2 for the FM radio */
+ 	.buffer_bytes_max = CAPTURE_BUFFER_MAX,
+ 	.period_bytes_min = 2 * CAPTURE_FRAMES,
+ 	.period_bytes_max = CAPTURE_BUFFER_MAX / 2,
+@@ -1870,10 +1919,6 @@ static int pnx4008_dsp_capture_open(struct snd_pcm_substream *substream)
+ 		return -ENODEV;
+ 	cancel_delayed_work_sync(&dsp->standby_work);
+ 	mutex_lock(&dsp->power_lock);
+-	if (dsp->source != SOURCE_PCM) {
+-		ret = -EBUSY;		/* line in is the FM radio's */
+-		goto unlock;
+-	}
+ 	dsp->capture = substream;	/* amplifiers off if nothing plays */
+ 	if (dsp->mic_left)
+ 		ret = pnx4008_dsp_mic_left_stop(dsp);
+@@ -1882,7 +1927,7 @@ static int pnx4008_dsp_capture_open(struct snd_pcm_substream *substream)
+ 	else
+ 		pnx4008_dsp_amps_on(dsp);
+ 	if (!ret) {
+-		ret = pnx4008_dsp_mic_start(dsp, 8000);
++		ret = pnx4008_dsp_mic_start(dsp, dsp->source == SOURCE_FM ? 48000 : 8000);
+ 		/* while playing, the poll timer acknowledges the semaphore: no check then */
+ 		if (!ret && !READ_ONCE(dsp->running) &&
+ 		    readw_poll_timeout(dsp->apbp + APBP_SEM, v, v & CAPTURE_SEM, 1000, 100000) &&
+@@ -1901,7 +1946,6 @@ static int pnx4008_dsp_capture_open(struct snd_pcm_substream *substream)
+ 		if (!dsp->asleep)
+ 			pnx4008_dsp_amps_on(dsp);
+ 	}
+-unlock:
+ 	mutex_unlock(&dsp->power_lock);
+ 	if (ret) {
+ 		pnx4008_dsp_schedule_standby(dsp);
+@@ -1909,8 +1953,13 @@ static int pnx4008_dsp_capture_open(struct snd_pcm_substream *substream)
+ 	}
+ 
+ 	runtime->hw = pnx4008_dsp_capture_hw;
+-	if (dsp->voice)
++	if (dsp->source == SOURCE_FM) {
++		runtime->hw.rate_min = 48000;
++		runtime->hw.channels_min = 2;
++		runtime->hw.channels_max = 2;
++	} else if (dsp->voice) {
+ 		runtime->hw.rate_max = 8000;
++	}
+ 	ret = snd_pcm_hw_constraint_list(runtime, 0, SNDRV_PCM_HW_PARAM_RATE,
+ 					 &pnx4008_dsp_capture_rate_list);
+ 	if (ret >= 0)
+@@ -1930,7 +1979,7 @@ static int pnx4008_dsp_capture_open(struct snd_pcm_substream *substream)
+ 	return 0;
+ }
+ 
+-/* The capture runs since the open, at 8 kHz: another rate starts it anew */
++/* The capture runs since the open, at 8 kHz (the radio: 48): another rate starts it anew */
+ static int pnx4008_dsp_capture_prepare(struct snd_pcm_substream *substream)
+ {
+ 	struct pnx4008_dsp *dsp = snd_pcm_substream_chip(substream);
+@@ -1964,8 +2013,7 @@ static int pnx4008_dsp_capture_trigger(struct snd_pcm_substream *substream, int
+ 		spin_lock(&dsp->lock);
+ 		/* a signal pending from before is no new half: start from the next one */
+ 		apbp_wr(dsp, APBP_PCLEAR, CAPTURE_SEM);
+-		memcpy_fromio(dsp->cap_prev, dsp->cap_area,
+-			      4 * (dsp->cap_rate / CAPTURE_HALVES));
++		memcpy_fromio(dsp->cap_prev, dsp->cap_area, 4 * dsp->cap_samples);
+ 		dsp->cap_running = true;
+ 		spin_unlock(&dsp->lock);
+ 		hrtimer_start(&dsp->timer, ns_to_ktime(POLL_NS), HRTIMER_MODE_REL);
+-- 
+2.53.0
+

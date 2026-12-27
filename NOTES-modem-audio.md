@@ -2023,6 +2023,30 @@ input clocked at 8 kHz on a 48 kHz path (not listened to again with the new valu
 
 The call routes stay at 8 kHz: they record from the PCM link to the modem, not from the line input.
 
+## 12.48 Recording the FM radio (kernel #237, 2026-12-27)
+
+While `Audio Source` is FM, the ALSA capture device records the radio, 48 kHz stereo only, and the radio
+plays on. Slot 2 (line in) is on the music path already; the recording needs three messages more:
+
+- 8 `(0x0002, 2)`: slot 2 on the recording path as well. The DSP takes one slot on both.
+- 83 `(0x2e00, 8)`: rate index 8, high byte 0 = stereo. A half is 5 ms, 240 frames of 4 bytes.
+- The FEV with the capture's bits, source `0x0800` as before; and the gain block's fourth word, as for the microphone.
+
+Stopping is the FEV without those bits and 8 `(0x0002, 0)`. The codec's input and its clock (12.47) stay the
+radio's. The source cannot be changed during a capture.
+
+Tests: 5 s of data in 5.2 s, no repeated or silent block in 1000 (noise, no antenna). With the headset as antenna
+the user recorded 66 s of a station: clear, without dropouts; the difference of the channels is 6 to 14 dB below
+their sum, so it is stereo. fbshell's radio app takes about 42% of the CPU while it records into Opus.
+
+**Open: message 6 without a reply.** After two of the user's recordings the log had `message 6: no reply
+(PSTS 0300)`, once with `standby failed (-110): DSP left running` (then there is no STOP mode until the next
+standby), and once most likely as they started another recording, 8 s after the last: the radio app showed that
+it cannot record. Not new: seen on 2026-12-13 and 2026-12-26 too. 21 rounds of radio on, route change, recording, radio
+off, with USB connected: none. Guess, not tested: on battery the idle code goes to direct run (13 MHz bus) while
+the DSP is awake and no stream is open, also while the driver waits for the reply.
+`/sys/module/pnx4008_idle/parameters/enable` = N would show it.
+
 ## 13. File map
 
 | Path | Relevance |
