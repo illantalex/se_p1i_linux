@@ -183,7 +183,8 @@ key, LEDs, radio, earpiece). It starts at boot; `db2001modem status` shows what 
 
 The earpiece is loud since patch 0101: start at `Playback Volume` 2 before holding it to the ear.
 
-The microphone works there too, also while playing (8 kHz mono only):
+The microphone works there too, also while playing (mono, 8 kHz only; with the
+other routes also 16, 24 and 48 kHz):
 
     arecord -D hw:0,0 -f S16_LE -r 8000 -c 1 -d 10 me.wav
 

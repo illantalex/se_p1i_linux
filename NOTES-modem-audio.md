@@ -890,6 +890,9 @@ at its end Symbian only switches `POWER_ON` off. Candidates: method 34 (`SetupMp
 35, `TXPGA1`/`RXPGA1`, `IAudioChannel` method 19 opens, a profile load. These are the
 requests Linux still has to learn, and what to look for in the modem firmware.
 
+(See 12.47: the 8 kHz stage below is most likely the codec's line input, clocked at 8 kHz by the value
+`0x0b0f0600` of `0x400e807c`, not the modem.)
+
 **The robotic sound is an 8 kHz signal without reconstruction filtering.** A recording of the
 speaker made with another device (`rom_dump/mic/rec/`, 5.8 s silent, 17.7 s talking; decoded
 `rec1.wav`, `rec2.wav`):
@@ -1990,6 +1993,35 @@ So RTS is low at rest, as Linux has it, and each received frame is followed by a
 `db2001-modem` does not do that wake-up, and the modem does not seem to miss it: after 6.5 hours (the user's
 test, 2026-12-27) the power key still worked. So the old "the modem stops reporting the power key after a few
 minutes" was most likely this loss in STOP mode too.
+
+## 12.47 Recording at 16, 24 and 48 kHz (kernel #236, 2026-12-27)
+
+**The built-in microphone delivers sound up to at least 12 kHz.** Recording was limited to 8 kHz only by
+our settings. Three things have to agree:
+
+- Message 83's format: rate index in the low byte (0, 3, 5, 8 = 8, 16, 24, 48 kHz; any other is refused
+  with `0x0353`), high byte 1 = mono, 0 = stereo. The halves at `0x2e00` are 5 ms at every rate.
+- Message 80 with the same rate index.
+- **`0x400e807c`, the clock of the codec's line input: 48 kHz / n**, value
+  `(2n - 1) << 24 | 0xf0000 | n << 8`, as Symbian's `dspextension.dll` computes it (n = 1 to 6). `0x0b0f0600` is n = 6,
+  8 kHz; the FM radio's `0x010f0100` is n = 1, 48 kHz. The DSP does not write this register.
+
+Kernel #235 had only the first two: the larger halves were filled with 8000 samples a second (4 s at
+16, 24 and 48 kHz took 8, 12 and 24 s). With the register set by the driver (#236), 4 s take 4.2 s at every rate.
+
+Test: noise bursts from the laptop's loudspeaker, recorded at 48 kHz mono (level per band, 16-bit units):
+
+| Burst | Its band without sound | During the burst |
+|---|---|---|
+| 1-3 kHz | 35 | 1100 |
+| 5-7 kHz | 18 | 1200 |
+| 9-12 kHz | 19 | 1600 |
+
+No burst shows up in another's band, so these are no images of a lower rate. The levels include the laptop's
+loudspeaker and are no frequency response. This most likely explains 12.9: the monitor played a line
+input clocked at 8 kHz on a 48 kHz path (not listened to again with the new value).
+
+The call routes stay at 8 kHz: they record from the PCM link to the modem, not from the line input.
 
 ## 13. File map
 

@@ -1,0 +1,323 @@
+From 2b46009fb27ea3f8e47f48dbb38a29368e675ed1 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sun, 27 Dec 2026 20:25:27 +0100
+Subject: [PATCH] ALSA: pnx4008-dsp: capture at 16, 24 and 48 kHz
+
+The microphone was only captured at 8 kHz. The DSP also takes the rate
+indices for 16, 24 and 48 kHz in messages 80 and 83, with halves of 5 ms
+at each. It does not set the clock of the codec's line input, though
+(audio block +0x7c, 48 kHz / n), which was left at 8 kHz: write it as
+Symbian does.
+
+The capture still starts at 8 kHz in open, and anew in prepare for another
+rate. The call routes stay at 8 kHz, which is all the modem's link has.
+
+Tested on the P1i: 4 s take 4.2 s at every rate, and at 48 kHz noise at
+1-3, 5-7 and 9-12 kHz arrives through the built-in microphone, each only
+in its own band.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sound/arm/pnx4008-dsp.c | 141 +++++++++++++++++++++++++++-------------
+ 1 file changed, 97 insertions(+), 44 deletions(-)
+
+diff --git a/sound/arm/pnx4008-dsp.c b/sound/arm/pnx4008-dsp.c
+index a5c5d787b..d8911b9ba 100644
+--- a/sound/arm/pnx4008-dsp.c
++++ b/sound/arm/pnx4008-dsp.c
+@@ -57,11 +57,12 @@
+  * route and volume.
+  *
+  * Capture: the microphone hangs on the modem's analog chip, which Symbian has loop it to the
+- * codec's line input (the modem's HIFI_ALOOP); the DSP then writes it, 8 kHz 16-bit mono, to
+- * the shared buffer at 0x2e00 in two halves of 40 samples and raises its semaphore 6 for
+- * each. The capture PCM device reads that: on every semaphore 6 the half the DSP has just
+- * filled (the one that changed since the last; the other holds at most the first samples of
+- * the next). Playback and capture run together (not with the FM radio, which needs line in).
++ * codec's line input (the modem's HIFI_ALOOP); the DSP then writes it, 16-bit mono at 8, 16,
++ * 24 or 48 kHz, to the shared buffer at 0x2e00 in two halves of 5 ms (40 samples at 8 kHz) and
++ * raises its semaphore 6 for each. The capture PCM device reads that: on every semaphore 6 the
++ * half the DSP has just filled (the one that changed since the last; the other holds at most the
++ * first samples of the next). Playback and capture run together (not with the FM radio, which
++ * needs line in).
+  * The modem's loop is not set here: without it the capture runs and is silent.
+  *
+  * Earpiece: it hangs on the modem's analog chip as well. The third route plays through the
+@@ -203,19 +204,25 @@
+ #define STREAM_SEM	BIT(2)	/* area 0 semaphore, both directions */
+ #define CAPTURE_SEM	BIT(6)	/* raw capture from the microphone (message 83, area 0x2e00) */
+ #define CAPTURE_AREA	0x2e00	/* shared buffer offset of the capture's two halves */
+-#define CAPTURE_FRAMES	40	/* per half: 5 ms at 8 kHz, 16-bit mono */
+-#define CAPTURE_BYTES	(2 * 2 * CAPTURE_FRAMES)
++#define CAPTURE_HALVES	200	/* a second, at every rate: 5 ms, 40 frames at 8 kHz, 16-bit mono */
++#define CAPTURE_FRAMES	(8000 / CAPTURE_HALVES)
++#define CAPTURE_BYTES_MAX (2 * 2 * 48000 / CAPTURE_HALVES)
+ #define MSG_CAPTURE	83	/* start the raw capture: area, format */
+-#define CAPTURE_FORMAT	0x100	/* 8 kHz mono (as message 46's 0x100) */
++#define CAPTURE_MONO	0x100	/* its format, with the rate index (as message 46's) */
+ #define INPUT_GAIN_SHARED	0x83c	/* message 31's block for the input, as Symbian's */
+-#define CODEC_INPUT_MIC	0x0b0f0600	/* audio block +0x7c: the modem's line (microphone) */
+-#define CAPTURE_BUFFER_MAX	(64 * 1024)	/* 4 s */
++/*
++ * Audio block +0x7c, the clock of the line input: 48 kHz / n, computed as Symbian does. The DSP
++ * leaves it alone; with n = 6 it captures 8000 samples a second whatever rate it was told.
++ */
++#define CODEC_INPUT_CLK(rate) ({ u32 _n = 48000 / (rate); \
++				 (2 * _n - 1) << 24 | 0xf0000 | _n << 8; })
++#define CAPTURE_BUFFER_MAX	(256 * 1024)	/* 2.7 s at 48 kHz */
+ /* The mapped parameter window: shared buffer + 0x400 to 0xbff */
+ #define PARAMS_OFF	0x400
+ #define STATUS_OFF	(0x440 - PARAMS_OFF)	/* DSP status block */
+ #define STATUS_LINE_IN_RATE	8	/* its halfword 4: line-in rate index, 8 with FM */
+ #define SLOT_TYPES_FM	0x0408	/* message 7: slot 1 ARM PCM (8), slot 2 line in (4) */
+-#define CODEC_INPUT_FM	0x010f0100	/* audio block +0x7c as Symbian's FM radio has it */
++#define CODEC_INPUT_FM	0x010f0100	/* the same as Symbian's FM radio has it: 48 kHz */
+ #define DSPPLL_LOCK	BIT(0)	/* DSPPLLCTRL: PLL locked */
+ #define FEV_WORDS	6	/* the FEV at shared buffer + 0x810 */
+ #define FEV_SHARED_OFF	0x810
+@@ -257,6 +264,14 @@ static const struct snd_pcm_hw_constraint_list pnx4008_dsp_rate_list = {
+ 	.list = pnx4008_dsp_rates,
+ };
+ 
++/* Those message 83 takes */
++static const unsigned int pnx4008_dsp_capture_rates[] = { 8000, 16000, 24000, 48000 };
++
++static const struct snd_pcm_hw_constraint_list pnx4008_dsp_capture_rate_list = {
++	.count = ARRAY_SIZE(pnx4008_dsp_capture_rates),
++	.list = pnx4008_dsp_capture_rates,
++};
++
+ struct pnx4008_dsp {
+ 	struct device *dev;
+ 	void __iomem *apbp;
+@@ -296,10 +311,12 @@ struct pnx4008_dsp {
+ 	unsigned int cap_pos;		/* bytes into the ALSA buffer */
+ 	unsigned int cap_period;	/* bytes since the last period */
+ 	unsigned int cap_half;		/* the half copied last */
++	unsigned int cap_rate;		/* the rate it was started at */
+ 	bool cap_running;
+ 	bool capture_live;		/* the capture runs along with the PCM stream */
+ 	bool mic_left;			/* Symbian's capture still runs, without a PCM stream */
+-	u16 cap_prev[2 * CAPTURE_FRAMES];
++	u16 cap_prev[CAPTURE_BYTES_MAX / 2];
++	u16 cap_cur[CAPTURE_BYTES_MAX / 2];	/* only used by the poll */
+ 	struct pm_qos_request cap_qos;
+ };
+ 
+@@ -482,20 +499,25 @@ static void pnx4008_dsp_fill(struct pnx4008_dsp *dsp, struct snd_pcm_runtime *ru
+  */
+ static void pnx4008_dsp_capture_copy(struct pnx4008_dsp *dsp, struct snd_pcm_runtime *runtime)
+ {
+-	u16 cur[2 * CAPTURE_FRAMES];
+-	unsigned int i, diff[2] = { 0, 0 }, half;
++	unsigned int buffer = snd_pcm_lib_buffer_bytes(dsp->capture);
++	unsigned int frames = dsp->cap_rate / CAPTURE_HALVES, bytes = 2 * frames;
++	unsigned int i, diff[2] = { 0, 0 }, half, part;
++	u16 *cur = dsp->cap_cur;
+ 
+-	memcpy_fromio(cur, dsp->cap_area, CAPTURE_BYTES);
+-	for (i = 0; i < 2 * CAPTURE_FRAMES; i++)
+-		diff[i / CAPTURE_FRAMES] += cur[i] != dsp->cap_prev[i];
++	memcpy_fromio(cur, dsp->cap_area, 2 * bytes);
++	for (i = 0; i < 2 * frames; i++)
++		diff[i / frames] += cur[i] != dsp->cap_prev[i];
+ 	half = diff[0] == diff[1] ? dsp->cap_half ^ 1 : diff[1] > diff[0];
+-	memcpy(dsp->cap_prev, cur, CAPTURE_BYTES);
+-	memcpy(runtime->dma_area + dsp->cap_pos, cur + half * CAPTURE_FRAMES, CAPTURE_BYTES / 2);
++	memcpy(dsp->cap_prev, cur, 2 * bytes);
++	cur += half * frames;
++	part = min(bytes, buffer - dsp->cap_pos);
++	memcpy(runtime->dma_area + dsp->cap_pos, cur, part);
++	memcpy(runtime->dma_area, (u8 *)cur + part, bytes - part);
+ 	dsp->cap_half = half;
+-	dsp->cap_pos += CAPTURE_BYTES / 2;
+-	if (dsp->cap_pos >= snd_pcm_lib_buffer_bytes(dsp->capture))
+-		dsp->cap_pos = 0;
+-	dsp->cap_period += CAPTURE_BYTES / 2;
++	dsp->cap_pos += bytes;
++	if (dsp->cap_pos >= buffer)
++		dsp->cap_pos -= buffer;
++	dsp->cap_period += bytes;
+ }
+ 
+ /* Both directions: semaphore 2 for a playback half, 6 for a capture half */
+@@ -1647,7 +1669,7 @@ static const struct snd_kcontrol_new pnx4008_dsp_volume_ctl = {
+ /*
+  * Start the raw capture along with the PCM stream and the route, which stay as they are (the
+  * DSP takes silence from the stream while nothing plays): slot 2 = line in (message 7; the
+- * DSP forgets it when line in stops) and line in started at 8 kHz (message 80, rate index 0),
++ * DSP forgets it when line in stops) and line in started at the capture's rate (message 80),
+  * then as Symbian starts its own capture: the input's gain (message 31), slot 2 on the
+  * recording path (message 8, with the PCM slot kept on the music path), message 83 with the
+  * area, the FEV with the capture's bits. Message 80 has the DSP set up the codec's line input
+@@ -1655,12 +1677,15 @@ static const struct snd_kcontrol_new pnx4008_dsp_volume_ctl = {
+  * captures nothing.
+  * The modem's loop from the microphone (HIFI_ALOOP) is not set here.
+  */
+-static int pnx4008_dsp_capture_start(struct pnx4008_dsp *dsp)
++static int pnx4008_dsp_capture_start(struct pnx4008_dsp *dsp, unsigned int rate)
+ {
+-	int ret;
++	int ret, index;
+ 
+ 	if (!dsp->params || !dsp->audio || !dsp->codec_input)
+ 		return -ENODEV;
++	for (index = 0; index < ARRAY_SIZE(pnx4008_dsp_rates); index++)
++		if (pnx4008_dsp_rates[index] == rate)
++			break;
+ 	/* Line in still running from the FM radio would keep the radio's converter gain */
+ 	if (dsp->line_in) {
+ 		ret = pnx4008_dsp_fev_source(dsp, FEV_SRC_PCM_ONLY);
+@@ -1670,19 +1695,19 @@ static int pnx4008_dsp_capture_start(struct pnx4008_dsp *dsp)
+ 	}
+ 	apbp_wr(dsp, APBP_PCLEAR, CAPTURE_SEM);
+ 	apbp_wr(dsp, APBP_PMASK, apbp_rd(dsp, APBP_PMASK) & ~CAPTURE_SEM);
+-	writel(CODEC_INPUT_MIC, dsp->codec_input);
++	writel(CODEC_INPUT_CLK(dsp->cap_rate), dsp->codec_input);
+ 	dsp->capture_live = true;	/* the gain block and the FEV include the capture */
+ 	ret = pnx4008_dsp_line_in_params(dsp, LINE_IN_GAIN_MIC, 0);
+ 	if (!ret)
+ 		ret = pnx4008_dsp_msg(dsp, MSG_SLOT_TYPE, 0x0408, 0);
+ 	if (!ret)
+-		ret = pnx4008_dsp_msg(dsp, MSG_LINE_IN, 0, 1);
++		ret = pnx4008_dsp_msg(dsp, MSG_LINE_IN, index, 1);
+ 	if (!ret)
+ 		ret = pnx4008_dsp_set_gain(dsp);
+ 	if (!ret)
+ 		ret = pnx4008_dsp_msg(dsp, MSG_SLOT_PATH, 0x0001, 2);
+ 	if (!ret)
+-		ret = pnx4008_dsp_msg(dsp, MSG_CAPTURE, CAPTURE_AREA, CAPTURE_FORMAT);
++		ret = pnx4008_dsp_msg(dsp, MSG_CAPTURE, CAPTURE_AREA, CAPTURE_MONO | index);
+ 	writew(FEV_SRC_PCM, dsp->params + FEV_OFF + 2);
+ 	if (!ret)
+ 		ret = pnx4008_dsp_fev_outputs(dsp, dsp->route);
+@@ -1754,7 +1779,7 @@ static int pnx4008_dsp_uplink_start(struct pnx4008_dsp *dsp)
+ 	if (!ret)
+ 		ret = pnx4008_dsp_uplink_params(dsp, voice_route(dsp->route)->uplink);
+ 	if (!ret)
+-		ret = pnx4008_dsp_msg(dsp, MSG_CAPTURE, CAPTURE_AREA, CAPTURE_FORMAT);
++		ret = pnx4008_dsp_msg(dsp, MSG_CAPTURE, CAPTURE_AREA, CAPTURE_MONO);
+ 	if (!ret)
+ 		ret = pnx4008_dsp_msg(dsp, MSG_SLOT_PATH, SLOT_VOICE, PATH_UPLINK);
+ 	if (!ret)
+@@ -1785,10 +1810,14 @@ static void pnx4008_dsp_uplink_stop(struct pnx4008_dsp *dsp)
+ 		dev_warn(dsp->dev, "cannot stop the uplink (%d)\n", ret);
+ }
+ 
+-/* The route is fixed while a capture is open, so both see the same dsp->voice */
+-static int pnx4008_dsp_mic_start(struct pnx4008_dsp *dsp)
++/*
++ * The route is fixed while a capture is open, so both see the same dsp->voice. The modem's
++ * link only has 8 kHz.
++ */
++static int pnx4008_dsp_mic_start(struct pnx4008_dsp *dsp, unsigned int rate)
+ {
+-	return dsp->voice ? pnx4008_dsp_uplink_start(dsp) : pnx4008_dsp_capture_start(dsp);
++	dsp->cap_rate = rate;
++	return dsp->voice ? pnx4008_dsp_uplink_start(dsp) : pnx4008_dsp_capture_start(dsp, rate);
+ }
+ 
+ static void pnx4008_dsp_mic_stop(struct pnx4008_dsp *dsp)
+@@ -1803,16 +1832,16 @@ static const struct snd_pcm_hardware pnx4008_dsp_capture_hw = {
+ 	.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
+ 		SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER,
+ 	.formats = SNDRV_PCM_FMTBIT_S16_LE,
+-	.rates = SNDRV_PCM_RATE_8000,
++	.rates = SNDRV_PCM_RATE_KNOT,
+ 	.rate_min = 8000,
+-	.rate_max = 8000,
++	.rate_max = 48000,
+ 	.channels_min = 1,
+ 	.channels_max = 1,
+ 	.buffer_bytes_max = CAPTURE_BUFFER_MAX,
+-	.period_bytes_min = CAPTURE_BYTES / 2,
++	.period_bytes_min = 2 * CAPTURE_FRAMES,
+ 	.period_bytes_max = CAPTURE_BUFFER_MAX / 2,
+ 	.periods_min = 2,
+-	.periods_max = CAPTURE_BUFFER_MAX / (CAPTURE_BYTES / 2),
++	.periods_max = CAPTURE_BUFFER_MAX / (2 * CAPTURE_FRAMES),
+ };
+ 
+ static int pnx4008_dsp_capture_close(struct snd_pcm_substream *substream)
+@@ -1853,7 +1882,7 @@ static int pnx4008_dsp_capture_open(struct snd_pcm_substream *substream)
+ 	else
+ 		pnx4008_dsp_amps_on(dsp);
+ 	if (!ret) {
+-		ret = pnx4008_dsp_mic_start(dsp);
++		ret = pnx4008_dsp_mic_start(dsp, 8000);
+ 		/* while playing, the poll timer acknowledges the semaphore: no check then */
+ 		if (!ret && !READ_ONCE(dsp->running) &&
+ 		    readw_poll_timeout(dsp->apbp + APBP_SEM, v, v & CAPTURE_SEM, 1000, 100000) &&
+@@ -1880,9 +1909,17 @@ static int pnx4008_dsp_capture_open(struct snd_pcm_substream *substream)
+ 	}
+ 
+ 	runtime->hw = pnx4008_dsp_capture_hw;
+-	/* whole halves: a half never wraps at the buffer's end */
+-	ret = snd_pcm_hw_constraint_integer(runtime, SNDRV_PCM_HW_PARAM_PERIODS);
+-	if (!ret)
++	if (dsp->voice)
++		runtime->hw.rate_max = 8000;
++	ret = snd_pcm_hw_constraint_list(runtime, 0, SNDRV_PCM_HW_PARAM_RATE,
++					 &pnx4008_dsp_capture_rate_list);
++	if (ret >= 0)
++		ret = snd_pcm_hw_constraint_integer(runtime, SNDRV_PCM_HW_PARAM_PERIODS);
++	/* a period is at least one half */
++	if (ret >= 0)
++		ret = snd_pcm_hw_constraint_minmax(runtime, SNDRV_PCM_HW_PARAM_PERIOD_TIME,
++						   USEC_PER_SEC / CAPTURE_HALVES, UINT_MAX);
++	if (ret >= 0)
+ 		ret = snd_pcm_hw_constraint_step(runtime, 0, SNDRV_PCM_HW_PARAM_PERIOD_SIZE,
+ 						 CAPTURE_FRAMES);
+ 	cpu_latency_qos_add_request(&dsp->cap_qos, 0);
+@@ -1893,13 +1930,27 @@ static int pnx4008_dsp_capture_open(struct snd_pcm_substream *substream)
+ 	return 0;
+ }
+ 
++/* The capture runs since the open, at 8 kHz: another rate starts it anew */
+ static int pnx4008_dsp_capture_prepare(struct snd_pcm_substream *substream)
+ {
+ 	struct pnx4008_dsp *dsp = snd_pcm_substream_chip(substream);
++	unsigned int rate = substream->runtime->rate;
++	int ret = 0;
+ 
++	pnx4008_dsp_timer_sync(dsp);
++	mutex_lock(&dsp->power_lock);
++	if (rate != dsp->cap_rate) {
++		pnx4008_dsp_mic_stop(dsp);
++		ret = pnx4008_dsp_mic_start(dsp, rate);
++		if (ret)
++			dsp->cap_rate = 0;	/* tried again by the next prepare */
++		else
++			msleep(20);	/* as in the open */
++	}
++	mutex_unlock(&dsp->power_lock);
+ 	dsp->cap_pos = 0;
+ 	dsp->cap_period = 0;
+-	return 0;
++	return ret;
+ }
+ 
+ static int pnx4008_dsp_capture_trigger(struct snd_pcm_substream *substream, int cmd)
+@@ -1913,7 +1964,8 @@ static int pnx4008_dsp_capture_trigger(struct snd_pcm_substream *substream, int
+ 		spin_lock(&dsp->lock);
+ 		/* a signal pending from before is no new half: start from the next one */
+ 		apbp_wr(dsp, APBP_PCLEAR, CAPTURE_SEM);
+-		memcpy_fromio(dsp->cap_prev, dsp->cap_area, CAPTURE_BYTES);
++		memcpy_fromio(dsp->cap_prev, dsp->cap_area,
++			      4 * (dsp->cap_rate / CAPTURE_HALVES));
+ 		dsp->cap_running = true;
+ 		spin_unlock(&dsp->lock);
+ 		hrtimer_start(&dsp->timer, ns_to_ktime(POLL_NS), HRTIMER_MODE_REL);
+@@ -2001,7 +2053,8 @@ static int pnx4008_dsp_probe(struct platform_device *pdev)
+ 			return PTR_ERR(dsp->params);
+ 		dsp->shared = res->start - PARAMS_OFF;
+ 		/* the capture's halves, in the same internal SRAM */
+-		dsp->cap_area = devm_ioremap(dev, dsp->shared + CAPTURE_AREA, CAPTURE_BYTES);
++		dsp->cap_area = devm_ioremap(dev, dsp->shared + CAPTURE_AREA,
++					     CAPTURE_BYTES_MAX);
+ 	}
+ 	/* Optional: the codec registers and the amplifiers, for routes and standby */
+ 	if (platform_get_resource(pdev, IORESOURCE_MEM, 4)) {
+-- 
+2.53.0
+
