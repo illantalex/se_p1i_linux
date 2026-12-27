@@ -1951,7 +1951,11 @@ here) with method 3 and the arguments u8 reading of the socket's identification 
 Tested with `hstest.sh` (runs by itself, as the headset takes the USB socket): beeps at volume 2 and 4 in
 both ears; the user's voice, played back, clear and loud enough, and from the headset's microphone (a
 finger on it muffled it). Without a headset the microphone gives rms 15, with speech 375 to 1900.
-Not tested yet: a call, and the switch at plug-in during one.
+
+A call over Wi-Fi on the same day was good, with the switch to the headset and back to the earpiece at
+plug-in and plug-out. The first plug-in of that call was missed: the reading was still the headset's from
+before USB, as above (the headset had not been plugged in and out since). Asking the modem for the present reading would solve it (`ISystemConnector` methods
+3 and 5 are candidates, not tried).
 
 ## 13. File map
 
