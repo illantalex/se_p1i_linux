@@ -1,0 +1,73 @@
+From 3e64206b10ad21462612e883454d6b5fa792dad3 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sun, 27 Dec 2026 10:35:18 +0100
+Subject: [PATCH] net: wireless: bgw200: put every group key in the first key
+ slot
+
+SetKeys has room for four keys, and the driver chose the place by the key
+index, as Symbian's driver appears to do. The module only takes the first
+one: a group key with index 2 ended up in the second place and decrypted
+nothing. Every broadcast then counted as a receive error, and DHCP got no
+answer. hostapd alternates between the indices 1 and 2 at each group
+rekey (every 24 hours here), so it came and went by the day.
+
+Always use the first place. Tested on the P1i against hostapd with six
+group rekeys, three with each index: all broadcasts arrive and DHCP gets
+an address each time. Before, places 2 to 4 failed with both indices.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/net/wireless/bgw200.c | 15 +++++++--------
+ 1 file changed, 7 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/net/wireless/bgw200.c b/drivers/net/wireless/bgw200.c
+index a52aca7da..a76b1d888 100644
+--- a/drivers/net/wireless/bgw200.c
++++ b/drivers/net/wireless/bgw200.c
+@@ -1214,28 +1214,27 @@ static int bgw_disconnect(struct wiphy *wiphy, struct net_device *ndev, u16 reas
+ }
+ 
+ /*
+- * SetKeys (DPddSetKeysCmd): header (20, 15, 0), 4 slots of 60 bytes, one used per message;
+- * from the slot start: [13] key, [45] key length (32-bit), [49] 1 = group key, [50] 1 =
+- * pairwise key, [55] address, [61] receive sequence counter (8 bytes), [69] cipher suite
+- * (32-bit, 4 = CCMP). Slot = key index - 1 for a group key, 0 for the pairwise key.
++ * SetKeys (DPddSetKeysCmd): header (20, 15, 0), then room for 4 keys of 60 bytes, of which the
++ * module only takes the first: a group key in another place decrypts nothing, whatever its
++ * index. [13] key, [45] key length (32-bit), [49] 1 = group key, [50] 1 = pairwise key, [55]
++ * address, [61] receive sequence counter (8 bytes), [69] cipher suite (32-bit, 4 = CCMP).
+  */
+ static int bgw_add_key(struct wiphy *wiphy, struct net_device *ndev, int link_id,
+ 		       u8 key_index, bool pairwise, const u8 *mac_addr,
+ 		       struct key_params *params)
+ {
+ 	struct bgw200 *bgw = bgw_from_wiphy(wiphy);
+-	unsigned int slot = pairwise ? 0 : (key_index ? key_index - 1 : 0);
+ 	struct sk_buff *skb;
+ 	u8 *e;
+ 
+-	if (params->cipher != WLAN_CIPHER_SUITE_CCMP || params->key_len != 16 || slot > 3 ||
++	if (params->cipher != WLAN_CIPHER_SUITE_CCMP || params->key_len != 16 ||
+ 	    params->seq_len > 8)
+ 		return -EOPNOTSUPP;
+ 	skb = bgw_msg_alloc(BGW_SETKEYS_LEN, BGW_KIND_MLME);
+ 	if (!skb)
+ 		return -ENOMEM;
+ 	bgw_msg_header(skb->data, BGW_CLASS_MLME, BGW_SUB_SETKEYS, 0);
+-	e = skb->data + BGW_KEY_SLOT * slot;
++	e = skb->data;
+ 	memcpy(e + 13, params->key, 16);
+ 	e[45] = 16;
+ 	e[49] = !pairwise;
+@@ -1247,7 +1246,7 @@ static int bgw_add_key(struct wiphy *wiphy, struct net_device *ndev, int link_id
+ 	if (params->seq)
+ 		memcpy(e + 61, params->seq, params->seq_len);
+ 	e[69] = 4;
+-	bgw_dbg(bgw, "%s key %u (slot %u)\n", pairwise ? "pairwise" : "group", key_index, slot);
++	bgw_dbg(bgw, "%s key %u\n", pairwise ? "pairwise" : "group", key_index);
+ 	bgw_queue(bgw, skb);
+ 	return 0;
+ }
+-- 
+2.53.0
+

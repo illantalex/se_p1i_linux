@@ -756,9 +756,8 @@ static void send_frame(const uint8_t *da, const uint8_t *sa, uint16_t type, cons
  * SetKeys (DPddSetKeysCmd f8429890): header (20, 15, 0), 4 slots of 60 bytes, one used per
  * message; from the slot start: [13] key, [45] key length (32-bit), [49] 1 = group key,
  * [50] 1 = pairwise key, [55] address, [61] receive sequence counter (8 bytes), [69] cipher
- * suite (32-bit, 802.11 suite type, 4 = CCMP). The slot is the key index - 1 for a group key
- * (index 1 -> slot 0), slot 0 for the pairwise key. Verified against hostapd: unicast and
- * broadcast frames arrive decrypted.
+ * suite (32-bit, 802.11 suite type, 4 = CCMP). Always slot 0: a group key in another slot
+ * decrypts nothing, whatever its index (measured against hostapd, 2026-12-27).
  */
 static void set_key(int slot, int pairwise, const uint8_t *key, const uint8_t *addr,
 		    const uint8_t *rsc)
@@ -1049,7 +1048,7 @@ static int wpa(const uint8_t *ap, unsigned int ch, const char *ssid, int secs)
 			if (gtk_idx >= 0 && gtk_len == 16) {
 				static const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 
-				set_key(gtk_idx ? gtk_idx - 1 : 0, 0, gtk, bcast, gtk_rsc);
+				set_key(0, 0, gtk, bcast, gtk_rsc);
 				if (poll_until(1000, 17))
 					printf("  no answer to SetKeys (group)\n");
 				else
