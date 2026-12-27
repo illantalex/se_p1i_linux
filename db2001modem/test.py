@@ -40,6 +40,11 @@ def notification(obj, method, *vals):
     return b"\x16\0" + struct.pack("<IIII", 12, obj, len(a) + 4, method) + a
 
 
+
+def accessory(obj, reading):
+    return b"\x16\0" + struct.pack("<IIII", 12, obj, 9, 3) + bytes([reading, 0, 0, 0, 0])
+
+
 class Modem(threading.Thread):
     """the driver and the modem behind it: whole frames in, answers out"""
 
@@ -229,6 +234,18 @@ def test_start_and_status():
     p.modem.to_send += [notification(4, 3, 45), notification(0x21, 3, 45)]
     time.sleep(0.8)
     check("level notification", p.read("run/p1i-battery").startswith("level=45\n"))
+    check("accessory not known at first", "accessory=unknown\n" in p.read("run/p1i-battery"))
+    for reading, name in ((0x1d, "headset"), (0xfe, "none"), (0x36, "headset"), (0x60, "other"), (0xff, "none")):
+        p.modem.to_send += [accessory(0x2e, reading), accessory(4, 45)]
+        time.sleep(0.5)
+        s = p.read("run/p1i-battery")
+        check("accessory 0x%02x: %s" % (reading, name), "accessory=%s\naccessory_id=0x%02x\n" % (name, reading) in s, s)
+    p.modem.to_send += [accessory(0x2e, 0x1d), notification(4, 8, 1, 0)]
+    time.sleep(0.5)
+    check("headset, no charger", "accessory=headset\n" in p.read("run/p1i-battery"))
+    p.modem.to_send += [notification(4, 8, 0, 0)]
+    time.sleep(0.5)
+    check("USB plugged in: not known any more", "accessory=unknown\n" in p.read("run/p1i-battery"))
     check("a second service refuses", p.start(settle=False) == 1 and "already" in p.read("err"), p.read("err"))
     check("radio on", p.ask("radio", "on") == (0, "radio on\n"))
     check("nothing broken", not p.modem.broken, p.modem.broken)
@@ -271,12 +288,18 @@ def test_speakerphone():
     first = p.sent(n)
     r2 = p.ask("earpiece", "on", "handset_call")
     second = p.sent(n + len(first))
+    r4 = p.ask("earpiece", "on", "phf_1_vid")
+    third = p.sent(n + len(first) + len(second))
+    r5 = p.ask("earpiece", "on", "phf_9")
     r3 = p.ask("earpiece", "off")
     check("answers", r[0] == r2[0] == r3[0] == 0, (r, r2, r3))
     check("from off: all of it", methods(first) == [21, 27, 28, 34, 22, 35], methods(first))
     check("the profile's file", "/farfield_call.apf".encode("utf-16le") in first[0]
           and "/handset_call.apf".encode("utf-16le") in second[0])
     check("another profile: all of it too", methods(second) == [21, 27, 28, 34, 22, 35], methods(second))
+    check("the headset's profile", r4[0] == 0 and "/phf_1_vid.apf".encode("utf-16le") in third[0]
+          and methods(third) == [21, 27, 28, 34, 22, 35], (r4, methods(third)))
+    check("an unknown profile is refused", r5[0] != 0 and "profile" in "".join(map(str, r5)), r5)
     check("state", "earpiece=off\n" in p.ask("status")[1])
     check("nothing broken", not p.modem.broken, p.modem.broken)
     check("stop", p.stop())

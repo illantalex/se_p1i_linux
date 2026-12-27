@@ -1,16 +1,21 @@
 #!/bin/sh
-# call.sh [-s] PEER_ADDRESS [VOLUME] [p1icall options...] -- a test call with a PC through the
+# call.sh [-s|-H] PEER_ADDRESS [VOLUME] [p1icall options...] -- a test call with a PC through the
 # earpiece and the microphone (p1icall.c): sets the earpiece up (ear-path.sh, about 2 s), calls
 # until Ctrl-C (over ssh: ssh -t) or for -d SECONDS, then puts the route and the volume back.
-# -s: the loudspeaker instead (default volume 4). ear-path.sh on|speaker switches during the call.
-# NOT ENCRYPTED: over USB only.
+# -s: the loudspeaker instead (default volume 4). -H: a wired headset (default volume 4, over
+# Wi-Fi: it takes the USB socket). ear-path.sh on|speaker|headset switches during the call.
+# A headset plugged in or out during the call switches to it and back by itself.
+# NOT ENCRYPTED: over USB, or a Wi-Fi network of your own.
 # VOLUME: "Playback Volume" meanwhile, default 8 (4 to 12 are comfortable at the ear; Symbian's
 # calls are near 18). On the PC, with headphones: p1icall-pc -a pulse 192.168.7.2
 MODE=on VOL=8
-[ "$1" != -s ] || { MODE=speaker VOL=4; shift; }
+case $1 in
+-s) MODE=speaker VOL=4; shift ;;
+-H) MODE=headset VOL=4; shift ;;
+esac
 case $1 in
 [0-9]*) PEER=$1; shift ;;
-*) sed -n '2,8s/^# \{0,1\}//p' "$0"; exit 1 ;;
+*) sed -n '2,10s/^# \{0,1\}//p' "$0"; exit 1 ;;
 esac
 case $1 in [0-9]*) VOL=$1; shift ;; esac
 D=$(cd "$(dirname "$0")" && pwd)
@@ -29,10 +34,33 @@ fi
 trap : INT TERM HUP
 p1icall -a alsa "$@" "$PEER" &
 CALL=$!
+# Plugged in: the headset, out: what the call began with (after -H: the earpiece). Only a
+# change counts, as the service does not know what was plugged in before it started
+acc() { sed -n 's/^accessory=//p' /run/p1i-battery; }
+# With the volumes of a call begun that way
+HVOL=4 BACK=$MODE BVOL=$VOL
+[ $MODE != headset ] || { HVOL=$VOL BACK=on BVOL=8; }
+(
+	trap 'exit 0' TERM
+	LAST=$(acc)
+	while sleep 1; do
+		A=$(acc)
+		[ "$A" != "$LAST" ] && [ -n "$A" ] || continue
+		LAST=$A
+		case $A in
+		headset) vol "$HVOL"; ear headset ;;
+		none) ear $BACK && vol "$BVOL" ;;
+		esac || echo "the switch failed: accessory $A" >&2
+	done
+) &
+WATCH=$!
 wait $CALL
 R=$?
 kill -TERM $CALL 2>/dev/null
 wait $CALL 2>/dev/null
+# a switch that has begun ends first
+kill -TERM $WATCH 2>/dev/null
+wait $WATCH 2>/dev/null
 vol "$OLD"
 ear off || { echo "the earpiece did not switch off cleanly: /tmp/call-off.log" >&2; exit 1; }
 # 128 and more: only the signal that ended the wait

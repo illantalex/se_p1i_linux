@@ -11,6 +11,11 @@
  * for 3 s: reboot, which ends in Symbian. A short press switches the display, unless fbshell
  * runs (/run/fbshell.pid) and does it itself.
  *
+ * Accessory: a notification with method 3 and one byte, the reading of the socket's
+ * identification pin (its object number may vary), when something is plugged in or out:
+ * accessory=none, headset or other in the status. Unknown at the start, and from when USB or a
+ * charger is plugged in: the modem does not report the headset that came out before.
+ *
  * Indicator LED and vibrator: LED class devices through uleds, red:indicator, green:indicator
  * and vibrator, brightness 0 or 1. At most one call per LED every 0.5 s. The vibrator repeats
  * its pattern until it is stopped, and never less than 2 s after the start: a stop sooner
@@ -38,7 +43,14 @@
 #define OBJ_SIGNAL	0x20	/* and 0x08 repeats this one */
 #define OBJ_SIGNAL2	0x08
 #define TYPE_LEVEL	3
+#define TYPE_NO_CHARGER	8	/* 0: USB or a charger is plugged in */
 #define KEY_METHOD	3
+#define ACCESSORY_METHOD 3
+#define ACCESSORY_ARGS	5	/* u8 reading, u32 0 */
+#define ID_PHF_1	0x16	/* to 0x22: Symbian's headset PHF_1; 0x33 to 0x3f: PHF_2 */
+#define ID_PHF_2	0x33
+#define ID_SPAN		0x0c
+#define ID_NONE		0xf9	/* and more */
 #define KEY_EVENT_DOWN	0
 #define KEY_EVENT_UP	3
 #define KEYCODE_POWER	0x65
@@ -95,6 +107,19 @@ static int record_valid, record_refused;
 static double record_at, status_at, empty_since, power_down_at;
 static unsigned int warned;
 static int uinput_fd = -1;
+static int accessory = -1;	/* the identification pin's reading */
+
+static const char *accessory_name(void)
+{
+	if (accessory < 0)
+		return "unknown";
+	if (accessory >= ID_NONE)
+		return "none";
+	if ((accessory >= ID_PHF_1 && accessory <= ID_PHF_1 + ID_SPAN) ||
+	    (accessory >= ID_PHF_2 && accessory <= ID_PHF_2 + ID_SPAN))
+		return "headset";
+	return "other";
+}
 
 static void print_status(FILE *f)
 {
@@ -122,6 +147,9 @@ static void print_status(FILE *f)
 			overruns = 0;
 		fclose(o);
 	}
+	fprintf(f, "accessory=%s\n", accessory_name());
+	if (accessory >= 0)
+		fprintf(f, "accessory_id=0x%02x\n", accessory);
 	fprintf(f, "overruns=%lu\n", overruns);
 	fprintf(f, "modem=%s\n", opa_trouble() ? opa_trouble() : "ok");
 }
@@ -253,6 +281,10 @@ void phone_notification(uint32_t object, uint32_t method, const uint8_t *args, i
 		return;
 	} else if (object == OBJ_SIGNAL || object == OBJ_SIGNAL2) {
 		m = 1;
+	} else if (method == ACCESSORY_METHOD && n == ACCESSORY_ARGS) {
+		accessory = args[0];
+		write_status();
+		return;
 	} else {
 		return;
 	}
@@ -260,6 +292,8 @@ void phone_notification(uint32_t object, uint32_t method, const uint8_t *args, i
 		values[m][method] = (int32_t)value;
 		seen[m][method] = 1;
 	}
+	if (m == 0 && method == TYPE_NO_CHARGER && !value)
+		accessory = -1;
 	if (m == 0 && method == TYPE_LEVEL && value <= 100)
 		level = value;
 	write_status();

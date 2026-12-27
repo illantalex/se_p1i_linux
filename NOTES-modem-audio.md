@@ -1912,6 +1912,47 @@ earpiece 3.9. Heard by the user. With the processing on, 42 were left after abou
 A test call with the PC over USB (`call.sh -s`, 2026-12-26) was good; the user on the voice: "cut
 correctly". Judged by ear, not measured.
 
+## 12.45 The wired headset (kernel #226, 2026-12-27)
+
+A fifth value of "Playback Route", Headset: the headphones with the headset's own microphone, which the
+modem's analogue chip digitises (`AUXI3P/N`), otherwise as the other call routes. Symbian's row
+`0x000108xx` (PHF_1, VoIP):
+
+| | Headset |
+|---|---|
+| modem profile | `phf_1_vid.apf` (present on the P1i, though not in the M600's file list) |
+| message 16 / 18 | `phf_1_vid.aat` / `u_phf_1.aat` |
+| message 50 | `0x0108` |
+| message 70 | `(0x0201, 1)`: DACSelect 2 |
+| FEV with the uplink | `0020 2100 0680 4b88 0 07f0` (by the rule in 12.44) |
+| amplifier | headphones |
+
+`ear-path.sh headset`, `call.sh -H`. Symbian's other type, PHF_2, has its own files (`phf_2_vid.*`, 3 dB
+less gain); the driver has only those of PHF_1.
+
+**What is plugged in** the modem reports by itself, as Symbian subscribed before the handover
+(`ICBSystemConnector`, from `AccessoryHandler.aps` and `OpaClient.dll`): a notification (object `0x2e`
+here) with method 3 and the arguments u8 reading of the socket's identification pin, u32 0.
+
+| Reading | `AccessoryHandler.aps` `0xf81a3962` |
+|---|---|
+| `00`-`06` | level 0 |
+| `16`-`22` | 1: PHF_1 (the test headset: `1d`) |
+| `33`-`3f` | 2: PHF_2 |
+| `4f`-`5b`, `6b`-`77`, `88`-`94` | 3, 4, 5 |
+| `f9`-`ff` | 9: nothing (seen: `fe`, `ff`) |
+
+- With USB plugged in soon after the headset came out there was no report of that. The next plug-in after
+  USB was then not reported either, probably because the reading had not changed. So the service's
+  `accessory=` goes to `unknown` when USB or a charger comes (battery type 8 = 0).
+- **The button** (`buttonhandler.aps`): method 4, u32 type 1, u32 state 0 pressed or 2 released. Symbian asks
+  for it (`ISystemConnector` method 6) only once a headset is in, so none came. Not done.
+
+Tested with `hstest.sh` (runs by itself, as the headset takes the USB socket): beeps at volume 2 and 4 in
+both ears; the user's voice, played back, clear and loud enough, and from the headset's microphone (a
+finger on it muffled it). Without a headset the microphone gives rms 15, with speech 375 to 1900.
+Not tested yet: a call, and the switch at plug-in during one.
+
 ## 13. File map
 
 | Path | Relevance |

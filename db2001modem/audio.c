@@ -6,16 +6,17 @@
  *   earpiece on [PROFILE]                       the profile, both mutes off, the link to the
  *                                               DSP, POWER_ON, method 35; off: the way back.
  *                                               handset_call (default), farfield_call (a call
- *                                               on the loudspeaker) or handset_play. All of
- *                                               it for a change of profile too: loading one
- *                                               silences microphone and earpiece until then
+ *                                               on the loudspeaker), phf_1_vid (on a wired
+ *                                               headset) or handset_play. All of it for a
+ *                                               change of profile too: loading one silences
+ *                                               microphone and earpiece until then
  *   microphone on|off                           the modem's microphone to the SoC's line in
  *   call OBJECT METHOD [ARG...]                 any one call (experiments; a wrong one can
  *                                               hang the modem). OBJECT: name, IID or address in
  *                                               opa.txt. ARG: u32:N u16:N u8:N str:TEXT
  *
- * The ALSA route is the caller's: "Playback Route" Earpiece or Speakerphone after "on", back
- * before "off".
+ * The ALSA route is the caller's: "Playback Route" Earpiece, Speakerphone or Headset after
+ * "on", back before "off".
  */
 
 #include <stdio.h>
@@ -150,8 +151,11 @@ static void run_step(void)
 
 void audio_command(struct client *c, int argc, char **argv)
 {
+	static const char *const profiles[] = {
+		"handset_call", "farfield_call", "phf_1_vid", "handset_play", NULL
+	};
 	const struct opa_object *loader, *device;
-	const char *error, *profile = "handset_call";
+	const char *error, *profile = profiles[0];
 	uint32_t callback;
 	int on, i;
 
@@ -186,14 +190,16 @@ void audio_command(struct client *c, int argc, char **argv)
 	on = argc >= 2 && !strcmp(argv[1], "on");
 	if (argc < 2 || (!on && strcmp(argv[1], "off")) || argc > (which == EARPIECE && on ? 3 : 2)) {
 		client_end(c, "error usage: %s", which == EARPIECE ?
-			   "earpiece on [handset_call|farfield_call|handset_play] | off" : "microphone on|off");
+			   "earpiece on [handset_call|farfield_call|phf_1_vid|handset_play] | off" :
+			   "microphone on|off");
 		return;
 	}
 	if (argc == 3)
 		profile = argv[2];
-	if (strcmp(profile, "handset_call") && strcmp(profile, "farfield_call") &&
-	    strcmp(profile, "handset_play")) {
-		client_end(c, "error profile: handset_call, farfield_call or handset_play");
+	for (i = 0; profiles[i] && strcmp(profile, profiles[i]); i++)
+		;
+	if (!profiles[i]) {
+		client_end(c, "error profile: handset_call, farfield_call, phf_1_vid or handset_play");
 		return;
 	}
 	error = opa_audio(&loader, &callback, &device);

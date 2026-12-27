@@ -1,0 +1,178 @@
+From 60dacd323053febfb67e2b0076814501444d7bca Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sun, 27 Dec 2026 09:57:42 +0100
+Subject: [PATCH] ALSA: arm: pnx4008-dsp: headset route for calls
+
+"Playback Route" gets a fifth value, Headset: a wired headset with its own
+microphone in a call. As the speakerphone it plays the voice stream at
+8 kHz through the DSP's DAC, but on the headphones' output and amplifier;
+the microphone comes over the modem link. The filters and the uplink table
+are those of Symbian's VoIP call for its headset type PHF_1.
+
+A switch between two call routes now also sets the parameter word at 0x940,
+as a complete route change does.
+
+The modem needs the profile phf_1_vid for it, which is up to user space.
+Tested on the P1i: beeps in both ears, and a recording from the headset's
+microphone. Not tested yet: a call, and a switch during one.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sound/arm/pnx4008-dsp.c | 59 ++++++++++++++++++++++++++++++++---------
+ 1 file changed, 47 insertions(+), 12 deletions(-)
+
+diff --git a/sound/arm/pnx4008-dsp.c b/sound/arm/pnx4008-dsp.c
+index b4ce8e50e..a5c5d787b 100644
+--- a/sound/arm/pnx4008-dsp.c
++++ b/sound/arm/pnx4008-dsp.c
+@@ -137,6 +137,7 @@
+ #define VOICE_BUFFER_MAX (32 * 1024)	/* 2 s */
+ #define OUTPUT_EARPIECE	0x1500	/* message 70: output type 5, the link to the modem */
+ #define OUTPUT_SPEAKERPHONE 0x0101	/* type 1, the DSP's own DAC to the rear speaker */
++#define OUTPUT_HEADSET	0x0201	/* type 2, the same to the headphones */
+ #define GAIN_VOICE_SHARED 0x82c	/* the voice stream's gain block for message 31 */
+ #define FILTER_WORDS	120	/* message 16's block */
+ #define VOICE_FILTER_OFF 0x400	/* in area 0, beyond the voice stream's halves */
+@@ -281,7 +282,7 @@ struct pnx4008_dsp {
+ 	void __iomem *audio;		/* audio block codec registers, NULL if not mapped */
+ 	void __iomem *codec_input;	/* audio block +0x7c, NULL if not mapped */
+ 	struct gpio_desc *dac_gpio, *spk_gpio, *hp_gpio;	/* optional */
+-	unsigned int route;		/* ROUTE_SPEAKER, _HEADPHONES or _EARPIECE */
++	unsigned int route;		/* ROUTE_SPEAKER and so on */
+ 	bool voice;			/* slot 1 is the voice stream (a voice route) */
+ 	unsigned int volume;		/* percent of the DSP's full output gain */
+ 	bool line_in;			/* line in runs (Symbian's FM radio, or ours) */
+@@ -303,7 +304,7 @@ struct pnx4008_dsp {
+ };
+ 
+ enum { SOURCE_PCM, SOURCE_FM };
+-enum { ROUTE_SPEAKER, ROUTE_HEADPHONES, ROUTE_EARPIECE, ROUTE_SPEAKERPHONE };
++enum { ROUTE_SPEAKER, ROUTE_HEADPHONES, ROUTE_EARPIECE, ROUTE_SPEAKERPHONE, ROUTE_HEADSET };
+ 
+ /* The routes for calls: on the voice stream, clocked by the modem, with the uplink */
+ static bool route_is_voice(unsigned int route)
+@@ -775,6 +776,17 @@ static const u16 speakerphone_uplink[LINE_IN_WORDS] = {
+ 	0x0000, 0x0000, 0x0000, 0x0a0a, 0x0200, 0x0000, 0x0000, 0x4012,
+ };
+ 
++/* And on a wired headset of Symbian's type PHF_1 (u_phf_1.aat) */
++static const u16 headset_uplink[LINE_IN_WORDS] = {
++	0xffff, 0x2000, 0x1c52, 0x0001, 0xfffb, 0x6000, 0x7fff, 0x0000,
++	0x0000, 0x01b7, 0xffff, 0x0047, 0x01f4, 0x0011, 0x0c00, 0x1000,
++	0x0005, 0x0006, 0x5bfb, 0xa86d, 0xf5bf, 0x0423, 0x0224, 0xffa2,
++	0x0005, 0x0000, 0xfffd, 0xade1, 0x13bb, 0x0258, 0x200a, 0x0002,
++	0x0046, 0x1f62, 0xa0f2, 0x2779, 0x0000, 0x9f47, 0x299c, 0x8fd5,
++	0x3289, 0x0000, 0x8582, 0x3d1c, 0x851e, 0x3d84, 0x0001, 0x0000,
++	0x0000, 0x0000, 0x0000, 0x0000, 0x0200, 0x0000, 0x0000, 0x4012,
++};
++
+ static int pnx4008_dsp_uplink_params(struct pnx4008_dsp *dsp, const u16 *words)
+ {
+ 	void __iomem *table = dsp->params + LINE_IN_SHARED - PARAMS_OFF;
+@@ -1018,7 +1030,7 @@ static void pnx4008_dsp_amps_on(struct pnx4008_dsp *dsp)
+ 
+ 	pnx4008_dsp_amps(dsp, on,
+ 			 on && (dsp->route == ROUTE_SPEAKER || dsp->route == ROUTE_SPEAKERPHONE),
+-			 on && dsp->route == ROUTE_HEADPHONES);
++			 on && (dsp->route == ROUTE_HEADPHONES || dsp->route == ROUTE_HEADSET));
+ }
+ 
+ /*
+@@ -1063,11 +1075,31 @@ static const u16 speakerphone_filter[FILTER_WORDS] = {
+ 	0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x4010,
+ };
+ 
++/* And for a wired headset (phf_1_vid.aat): gain 2436 / 512, two filters */
++static const u16 headset_filter[FILTER_WORDS] = {
++	0x0003, 0x0000, 0x2000, 0x2000, 0x0984, 0x0984, 0x3c90, 0x3c90,
++	0x7fff, 0x7fff, 0xfffb, 0x0050, 0x0002, 0x1449, 0x7fff, 0x0001,
++	0xf855, 0x1507, 0xecb6, 0x05b5, 0x00c8, 0xff57, 0x001b, 0xffff,
++	0x0003, 0x9ccb, 0x2544, 0xafd5, 0x115a, 0xfffd, 0xfbc5, 0xff8a,
++	0xb11c, 0x156c, 0xfffb, 0x02d2, 0x0472, 0x96ce, 0x2b3a, 0x0000,
++	0x8b5d, 0x3524, 0x8421, 0x3c25, 0x0009, 0x0000, 0x0000, 0x0000,
++	0x0000, 0xec5a, 0x1730, 0xf6b0, 0x0110, 0x003a, 0xffed, 0x0002,
++	0x0000, 0x0002, 0xa5e7, 0x1a1a, 0xbc32, 0x0ce7, 0xffff, 0x045d,
++	0x017c, 0xe298, 0x09d0, 0xffff, 0xe1c0, 0x0421, 0xaaf3, 0x20f4,
++	0xffff, 0x9440, 0x33d2, 0x8f6d, 0x365b, 0x0003, 0x0000, 0x0000,
++	0x0000, 0x0000, 0x4000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
++	0x0000, 0x0000, 0x0001, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
++	0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
++	0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
++	0x0000, 0x0000, 0x0000, 0x1a1a, 0x0000, 0x0000, 0x0000, 0x4010,
++};
++
+ /*
+  * What the voice routes differ in. The FEV's bits follow Symbian's rule (M3SAudioDevMgr.dll):
+- * a filter that does nothing in the tables is not enabled, so the loudspeaker has IIR2_primary
+- * (0x0200 in halfword 3) and EQ_uplink (0x0200 in halfword 5) in addition. The link to the
+- * modem runs at 8 kHz, the DAC at 48 kHz: without the right table (src) it stays silent.
++ * a filter that does nothing in the tables is not enabled, so the loudspeaker and the headset
++ * have IIR2_primary (0x0200 in halfword 3) and EQ_uplink (0x0200 in halfword 5) in addition.
++ * The link to the modem runs at 8 kHz, the DAC at 48 kHz: without the right table (src) it
++ * stays silent.
+  */
+ struct voice_route {
+ 	const u16 *filter;	/* message 16 */
+@@ -1083,6 +1115,8 @@ static const struct voice_route voice_routes[] = {
+ 	  0x4988, 0x05f0 },
+ 	{ speakerphone_filter, speakerphone_uplink, OUTPUT_SPEAKERPHONE, SLOT_VOICE | 0x08,
+ 	  0x4b88, 0x07f0 },
++	{ headset_filter, headset_uplink, OUTPUT_HEADSET, SLOT_VOICE | 0x08,
++	  0x4b88, 0x07f0 },
+ };
+ 
+ static const struct voice_route *voice_route(unsigned int route)
+@@ -1207,7 +1241,7 @@ static int pnx4008_dsp_voice_start(struct pnx4008_dsp *dsp, unsigned int route)
+ }
+ 
+ /*
+- * From one voice route to the other, also during a call: the voice stream and the uplink go
++ * From one voice route to another, also during a call: the voice stream and the uplink go
+  * on, only the outputs, filters and gains change. The modem's profile is not the driver's.
+  */
+ static int pnx4008_dsp_voice_switch(struct pnx4008_dsp *dsp, unsigned int route)
+@@ -1216,6 +1250,7 @@ static int pnx4008_dsp_voice_switch(struct pnx4008_dsp *dsp, unsigned int route)
+ 	int ret;
+ 
+ 	pnx4008_dsp_amps(dsp, 1, 0, 0);
++	pnx4008_dsp_shared32(dsp, 0x940, route == ROUTE_SPEAKERPHONE ? 0 : 0x20200000);
+ 	ret = pnx4008_dsp_fev_route(dsp, 0, 0, vr->fev5);
+ 	if (!ret)
+ 		ret = pnx4008_dsp_voice_filter(dsp, vr->filter);
+@@ -1258,12 +1293,12 @@ static int pnx4008_dsp_voice_stop(struct pnx4008_dsp *dsp)
+  * output's filter coefficients (0x85c block, message 16) and 0x940, message 52, the
+  * outputs (message 70), the FEV of the route, unmuted, the output's gain (message 31),
+  * its amplifier on. DAC_ON stays on throughout. The earpiece as the headphones, but on the
+- * voice stream and with both amplifiers off; the speakerphone as the speaker, but on the
+- * voice stream.
++ * voice stream and with both amplifiers off; the speakerphone as the speaker and the headset
++ * as the headphones, but on the voice stream.
+  */
+ static int pnx4008_dsp_set_route(struct pnx4008_dsp *dsp, unsigned int route)
+ {
+-	bool hp = route == ROUTE_HEADPHONES || route == ROUTE_EARPIECE;
++	bool hp = route != ROUTE_SPEAKER && route != ROUTE_SPEAKERPHONE;
+ 	int ret;
+ 
+ 	if (!dsp->audio)
+@@ -1493,7 +1528,7 @@ static void pnx4008_dsp_schedule_standby(struct pnx4008_dsp *dsp)
+ static int pnx4008_dsp_route_info(struct snd_kcontrol *kctl, struct snd_ctl_elem_info *uinfo)
+ {
+ 	static const char *const names[] = {
+-		"Speaker", "Headphones", "Earpiece", "Speakerphone"
++		"Speaker", "Headphones", "Earpiece", "Speakerphone", "Headset"
+ 	};
+ 
+ 	return snd_ctl_enum_info(uinfo, 1, ARRAY_SIZE(names), names);
+@@ -1513,7 +1548,7 @@ static int pnx4008_dsp_route_put(struct snd_kcontrol *kctl, struct snd_ctl_elem_
+ 	unsigned int route = uctl->value.enumerated.item[0];
+ 	int ret = 0;
+ 
+-	if (route > ROUTE_SPEAKERPHONE)
++	if (route > ROUTE_HEADSET)
+ 		return -EINVAL;
+ 	/*
+ 	 * A route change wakes a DSP in standby (the wake-up sets the route): the FM radio
+-- 
+2.53.0
+

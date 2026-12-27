@@ -172,6 +172,7 @@ playing or recording meanwhile; needs `other/opa_apf.txt` from this start's hand
     aplay -D plughw:0,0 speech.wav                        # 8 kHz mono, converted by plughw
     mpg123 -m -r 8000 -e s16 -o alsa -a plughw:0,0 song.mp3
     /root/mic/ear-path.sh speaker                         # the loudspeaker, as in a hands-free call
+    /root/mic/ear-path.sh headset                         # a wired headset and its microphone
     /root/mic/ear-path.sh off                             # back to the route before
 
 The modem's side of it is done by `db2001modem`, the service that owns the line to the modem (battery, power
@@ -186,7 +187,7 @@ The microphone works there too, also while playing (8 kHz mono only):
 
     arecord -D hw:0,0 -f S16_LE -r 8000 -c 1 -d 10 me.wav
 
-The FM radio is refused while `Earpiece` or `Speakerphone` is selected.
+The FM radio is refused while `Earpiece`, `Speakerphone` or `Headset` is selected.
 
 A test call between the phone and the PC over USB (`p1icall.c`; not encrypted):
 
