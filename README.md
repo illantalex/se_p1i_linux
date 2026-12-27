@@ -289,8 +289,7 @@ memory layout. A few things that matter when porting further:
   frames were lost then. So `db2001-modem` keeps idle out of STOP around its own frames, and
   `pnx4008-idle` stays out of it while the UART receives (the modem also sends unasked; its
   first start bit ends STOP). Before that, the power key was no longer reported after a few
-  minutes on battery; whether it now is after hours is not tested. The keypad wakes the phone
-  too, which
+  minutes on battery; now it still works after 6.5 hours. The keypad wakes the phone too, which
   [fbshell](https://github.com/illantalex/fbshell) uses: any key brings the display back on
   its lock screen.
 - The earpiece and the built-in microphone hang on the modem's analog chip (N2000), not on

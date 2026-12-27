@@ -1984,8 +1984,9 @@ does, from its code:
 3. CTS goes low: the break is set again. CTS goes high: RTS low.
 
 So RTS is low at rest, as Linux has it, and each received frame is followed by a short wake-up of the modem.
-`db2001-modem` does not do that wake-up. Whether the modem misses it is not known; it is the first thing to try if
-the power key is still not reported after hours on battery.
+`db2001-modem` does not do that wake-up, and the modem does not seem to miss it: after 6.5 hours (the user's
+test, 2026-12-27) the power key still worked. So the old "the modem stops reporting the power key after a few
+minutes" was most likely this loss in STOP mode too.
 
 ## 13. File map
 
