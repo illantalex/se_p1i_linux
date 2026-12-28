@@ -266,9 +266,13 @@ static int msg(unsigned int type, unsigned int sub, uint16_t p0, uint16_t p1)
 	wr(CMD(1), p0);
 	wr(CMD(0), (type & 0xFF) | (sub & 0xF) << 12);
 
-	for (i = 0; i < 2000 && !(rd(PSTS) & PSTS_REP0); i++)
+	/*
+	 * Since kernel #245 the driver's interrupt reads the reply first and switches PCFG_REP0_IE
+	 * off; the registers keep their values.
+	 */
+	for (i = 0; i < 2000 && !(rd(PSTS) & PSTS_REP0) && (rd(PCFG) & PCFG_REP0_IE); i++)
 		delay_us(1000);
-	if (!(rd(PSTS) & PSTS_REP0)) {
+	if (!(rd(PSTS) & PSTS_REP0) && (rd(PCFG) & PCFG_REP0_IE)) {
 		printf("msg %u: no reply within 2 s (PSTS %04x)\n", type, rd(PSTS));
 		return -1;
 	}

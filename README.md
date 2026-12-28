@@ -48,7 +48,7 @@ panel itself, so it relies on starting from Symbian.
 | `initramfs-init.sh` | `/init`: switches to a Linux root on the Memory Stick (partition 2) if there is one, else runs the BusyBox system |
 | `mkdebian.sh` | Builds a minimal Debian armel root (sysvinit) as a tarball, on the PC |
 | `docker-build.sh`, `docker/` | The same builds in a container: only Docker needed on the PC |
-| `debian-overlay/` | Files `mkdebian.sh` adds to Debian: `p1i-usbmode` (Fast-Port USB device/host switch), `p1i-lte` (LTE modem network) |
+| `debian-overlay/` | Files `mkdebian.sh` adds to Debian: `p1i-usbmode` (Fast-Port USB device/host switch), `p1i-lte` (LTE modem network), `asound.conf` (ALSA's rate converter) |
 | `capture.sh` | Runs a command on the phone's serial shell and saves the output on the PC |
 | `pc-usbnet.sh` | On the PC: addresses and NAT for the phone's USB network |
 | `sendfile.sh` | Copies a file from the PC to the phone over the serial shell (base64, md5-checked) |
@@ -191,6 +191,10 @@ other routes also 16, 24 and 48 kHz):
 The FM radio is refused while `Earpiece`, `Speakerphone` or `Headset` is selected.
 While it plays (`Audio Source` `FM`), the capture device records it instead of the
 microphone, 48 kHz stereo only (`-r 48000 -c 2`).
+
+Two sounds can play at once, such as a tone during music: a second player gets the
+DSP's second input by itself. Not together with a recording, the radio or a call
+("busy"). `debian-overlay/etc/asound.conf` selects a fast rate converter for it.
 
 A test call between the phone and the PC over USB (`p1icall.c`; not encrypted):
 

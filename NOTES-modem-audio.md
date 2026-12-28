@@ -2117,6 +2117,44 @@ wake-up alone (patch 0118). Both amplifier GPIOs are low after booting, and the 
 loudspeaker and a test call worked. The old experiment `fm-listen.sh` goes past the driver and should now stay silent
 (not tried); the driver's own FM source switches the amplifier on.
 
+## 12.53 Two sounds at once (kernel #248, 2026-12-28)
+
+The DSP has a second playback input: slot 2 of type 2 (`ARM_PCM2`), shared buffer `0x1e00`, semaphore 3 in both
+directions, always 48 kHz stereo (960-byte halves). Found in the firmware, then tried in the emulator and on the phone
+with `dsptool`. The order while music plays:
+
+| Step | What | Values |
+|---|---|---|
+| 1 | message 7, slot types | `(0x0200, 0)` |
+| 2 | message 47, buffer and format | `(0x1e00, 8)` |
+| 3 | message 8, slot paths | `(0x0200, 0)` |
+| 4 | message 50, rate | `(0x108 + 16 * index, 0)` |
+| 5 | gain | message 31, block `0x81c`: lower halves music, upper halves second sound |
+| 6 | FEV | source `0x0300`, route halfwords with `0x0200` and `0x0008` (speaker `02ce 803c`, headphones `0280 48bc`) |
+
+- A 0 for slot 1 in messages 7 and 8 leaves the music alone; `0x0208` and `0x0201` stop it.
+- FEV source `0x0100` switches the second input off, and the DSP then forgets slot 2's type: all steps again each time.
+- Message 8 refuses format 7 and message 50 refuses 11025, 22050 and 44100 Hz (status 3). That leaves 8, 12, 16, 24,
+  32 and 48 kHz.
+
+The driver offers it as a second ALSA playback substream (patch 0119). A second player gets it from `hw:0,0` or the
+default device without any configuration. Slot 2 is also the line input of the microphone and the FM radio, so the
+second sound and a recording, the radio or a call exclude each other ("busy").
+
+Measured on #248, with a 44.1 kHz stream beside it: beeps at 48, 24 and 8 kHz at the right pace, the first stream
+stopped and started again at 48 kHz meanwhile, Headphones and back, a recording before and after. The CPU cost of a
+fixed job rose from 4.58 s to 4.89 s with one silent stream and to 5.30 s with two.
+
+The user heard the beeps (44.1, 48 and 8 kHz files) over the music app, and music together with a recorded file. The
+FM radio and a loudspeaker call still work.
+
+A 44.1 kHz sound on the second stream needs ALSA's rate converter. The standard one (speexrate_medium) is too slow for
+the phone: 2 s of sound took 20 s, with underruns. With `linear` they take 2.2 s, so `debian-overlay/etc/asound.conf`
+selects it.
+
+`dsptool` said "no reply" on kernels since #245, because the driver's interrupt reads the reply first; it now takes
+the switched-off reply interrupt as the answer.
+
 ## 13. File map
 
 | Path | Relevance |
