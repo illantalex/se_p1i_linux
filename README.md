@@ -193,8 +193,9 @@ While it plays (`Audio Source` `FM`), the capture device records it instead of t
 microphone, 48 kHz stereo only (`-r 48000 -c 2`).
 
 Two sounds can play at once, such as a tone during music: a second player gets the
-DSP's second input by itself. Not together with a recording, the radio or a call
-("busy"). `debian-overlay/etc/asound.conf` selects a fast rate converter for it.
+DSP's second input by itself, and during a call the driver mixes the two. Not together
+with the radio or a recording outside a call ("busy").
+`debian-overlay/etc/asound.conf` selects a fast rate converter for it.
 
 `Equalizer` has Symbian's eleven settings, from `Normal` to `Mega Bass`; the DSP does the
 filtering:

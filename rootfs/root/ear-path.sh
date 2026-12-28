@@ -9,8 +9,15 @@
 # off puts the route back first: without the modem's clock playback there stops.
 # ROUTE=0 leaves the route alone.
 cd "$(dirname "$0")" || exit 1
-# The driver's route: a playing or recording program must be closed first
-route() { amixer -q -c0 cset name='Playback Route' "$1" || { echo "cannot set the route $1" >&2; return 1; }; }
+# The driver's route: a playing or recording program must be closed first. A short sound, such as a
+# message's, is waited for (3 s)
+route() {
+	for i in 1 2 3 4 5 6; do
+		amixer -q -c0 cset name='Playback Route' "$1" 2>/dev/null && return
+		sleep 0.5
+	done
+	amixer -q -c0 cset name='Playback Route' "$1" || { echo "cannot set the route $1" >&2; return 1; }
+}
 case $1 in
 on|speaker|headset)
 	case $1 in

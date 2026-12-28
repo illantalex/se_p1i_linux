@@ -32,7 +32,9 @@ if ! ear $MODE; then
 fi
 # Ctrl-C ends p1icall; the rest still has to run
 trap : INT TERM HUP
-p1icall -a alsa "$@" "$PEER" &
+# Real-time priority: its 30 ms of sound in reserve run out while another program starts, such as
+# the player of a message's sound
+chrt -f 10 p1icall -a alsa "$@" "$PEER" &
 CALL=$!
 # Plugged in: the headset, out: what the call began with (after -H: the earpiece). Only a
 # change counts, as the service does not know what was plugged in before it started

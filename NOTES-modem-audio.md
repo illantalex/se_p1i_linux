@@ -2139,7 +2139,7 @@ with `dsptool`. The order while music plays:
 
 The driver offers it as a second ALSA playback substream (patch 0119). A second player gets it from `hw:0,0` or the
 default device without any configuration. Slot 2 is also the line input of the microphone and the FM radio, so the
-second sound and a recording, the radio or a call exclude each other ("busy").
+second sound and a recording, the radio or a call exclude each other ("busy"; for calls see 12.55).
 
 Measured on #248, with a 44.1 kHz stream beside it: beeps at 48, 24 and 8 kHz at the right pace, the first stream
 stopped and started again at 48 kHz meanwhile, Headphones and back, a recording before and after. The CPU cost of a
@@ -2194,6 +2194,35 @@ the voice routes it is only remembered. fbshell: Settings, Sound, Equalizer.
 **Radio and player.** A player could open the PCM device while `Audio Source` was `FM` and was refused only at
 `prepare`. If it kept the device open, the radio could not switch back to `PCM` at its end ("playback open"), and all
 playback was refused from then on. Since #251 the open is refused (patch 0121).
+
+## 12.55 A second sound during a call (kernel #252, 2026-12-28)
+
+In a call all three DSP slots are in use: slot 1 the voice, slot 2 the uplink's loopback (type 8), slot 3 the
+microphone. So the DSP has no input left for a tone, and the driver adds the two playback substreams itself (patch
+0122): on the call routes both are 8 kHz mono and share slot 1, 40 samples at a time, limited to 16 bits. Either one
+may start or end first. A second player needs `plughw:0,0` or the default device for other formats. A third sound is
+"busy", and so is a second recording.
+
+`ear-path.sh` waits up to 3 s for the route change, because it is refused while a sound plays: a message's tone would
+otherwise have made a call fail to begin.
+
+Two test calls over USB on the loudspeaker (34 s each): beeps at 8 kHz mono and 48 kHz stereo, five short starts, to
+the earpiece and back during a beep, beeps over the beginning and the end of the call. The user heard the PC's low
+tone and the beeps. `p1icall` counted its dropouts:
+
+| `p1icall` | Dropouts | Blocks skipped |
+|---|---|---|
+| normal priority | 31 | 49 |
+| real-time priority (`chrt -f 10`) | 1 | 3 |
+
+- So `call.sh` now starts it with `chrt -f 10`. Its 30 ms in reserve are too little while another program starts.
+- A player without microphone, codec or network, but with the same buffer and a similar CPU load, waited up to 33 ms
+  beside starts of `aplay` on ALSA's null device, which makes no sound, and up to 23 ms beside real beeps. At
+  real-time priority it was 6.6 ms. That points to the CPU, not to the mixing.
+- The one dropout left came between 5 and 10 s, when the first beeps started. Not looked into.
+
+Outside calls the second sound still runs through the DSP (12.53); its test passed again on #252, this time without
+the recordings.
 
 ## 13. File map
 
