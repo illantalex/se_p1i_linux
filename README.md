@@ -215,6 +215,11 @@ sent, which adds up to a beacon interval to the first ping. In standby with the 
 the phone then draws about 31 mA, against 160 mA with `iw dev wlan0 set power_save off`
 and 23 mA with `wlan0` down. The driver's `ps_timeout_ms` parameter sets the delay.
 
+When the access point goes away without a word, the module reports state `0x07` after about 3 s
+and `wpa_supplicant` looks for it again (since kernel #247; before, the phone stayed "connected"
+and the module at full power, about 200 mA). Five refused power save requests in a row count as
+a lost connection too.
+
 The module is 802.11b only, so access points that offer only g/n rates stay invisible. Only
 CCMP is supported (no TKIP, WEP or WPA3). The driver polls the module from a kernel thread
 (1 ms while there is traffic, 20 ms when idle, about 0.4% CPU); `bgw200.debug=1` logs the

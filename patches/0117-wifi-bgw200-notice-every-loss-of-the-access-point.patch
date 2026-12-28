@@ -1,0 +1,117 @@
+From b8915ce7d0e4ffd9d2cba7b7012ad6c35541b3df Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Mon, 28 Dec 2026 13:34:52 +0100
+Subject: [PATCH 117/118] wifi: bgw200: notice every loss of the access point
+
+When the access point goes away without a word, the module reports state
+0x07, and the driver took only 0x94 as the end of a connection. The network
+stayed up without a packet, and the module answered each power save request
+with full power: about 200 mA instead of 31 mA for as long as it lasted.
+
+Take 0x07 as a lost connection too, as Symbian's driver does, and five
+refused power save requests in a row. wpa_supplicant then connects again.
+
+Tested on the P1i by cutting off the access point's radio: state 0x07 came
+after about 3 s, and the phone was back 5 s after the access point. The
+refused requests did not occur in the tests of this version.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/net/wireless/bgw200.c | 46 ++++++++++++++++++++++++++++++-----
+ 1 file changed, 40 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/net/wireless/bgw200.c b/drivers/net/wireless/bgw200.c
+index a76b1d888..78074aae9 100644
+--- a/drivers/net/wireless/bgw200.c
++++ b/drivers/net/wireless/bgw200.c
+@@ -106,8 +106,12 @@
+ 
+ #define BGW_EVENT_READY		5
+ 
+-/* register 18: join/association state */
++/*
++ * register 18: join/association state. Symbian's PDD takes 7 and 0x94 alike, as the end of a
++ * connection (7 also ends a failed join), 4 and 5 as dozing and 6 as full power.
++ */
+ #define BGW_STATE_ASSOCIATED	0x01
++#define BGW_STATE_FULL_POWER	0x06
+ #define BGW_STATE_FAILED	0x07
+ #define BGW_STATE_JOINED	0x26
+ #define BGW_STATE_DISCONNECTED	0x94
+@@ -142,6 +146,7 @@
+ #define BGW_RX_MAX		8192
+ #define BGW_TXQ_STOP		16
+ #define BGW_TXQ_WAKE		4
++#define BGW_PS_REFUSED_MAX	5
+ #define BGW_TXDONE_TIMEOUT	msecs_to_jiffies(500)
+ #define BGW_CMD_TIMEOUT		msecs_to_jiffies(2000)
+ #define BGW_SCAN_TIMEOUT	msecs_to_jiffies(20000)
+@@ -212,6 +217,7 @@ struct bgw200 {
+ 	unsigned long cmd_deadline;
+ 	bool ps;				/* the module is in power save */
+ 	bool ps_enabled;			/* power save wanted (cfg80211) */
++	unsigned int ps_refused;		/* times in a row it stayed at full power */
+ 	unsigned long last_traffic;
+ 	u8 *rx;
+ 
+@@ -714,12 +720,36 @@ static void bgw_connect_done(struct bgw200 *bgw, u16 status)
+ 	bgw->bss = NULL;	/* the reference went with it */
+ 	if (status == WLAN_STATUS_SUCCESS) {
+ 		bgw->conn = BGW_CONNECTED;
++		bgw->ps_refused = 0;
+ 		netif_carrier_on(bgw->ndev);
+ 	} else {
+ 		bgw->conn = BGW_IDLE;
+ 	}
+ }
+ 
++/* called with the lock held */
++static void bgw_lost(struct bgw200 *bgw)
++{
++	bgw->conn = BGW_IDLE;
++	netif_carrier_off(bgw->ndev);
++	cfg80211_disconnected(bgw->ndev, WLAN_REASON_UNSPECIFIED, NULL, 0, false, GFP_KERNEL);
++}
++
++/*
++ * The answer to a power save request: a module that has lost its access point stays at full
++ * power (about 200 mA). Try again, and take it as the end of the connection after a few times.
++ * Called with the lock held.
++ */
++static void bgw_ps_refused(struct bgw200 *bgw)
++{
++	bgw->ps = false;
++	bgw->last_traffic = jiffies;
++	if (++bgw->ps_refused < BGW_PS_REFUSED_MAX)
++		return;
++	dev_info(bgw->dev, "no power save any more: connection lost\n");
++	bgw_lost(bgw);
++}
++
+ static void bgw_state(struct bgw200 *bgw, unsigned int state)
+ {
+ 	bgw_dbg(bgw, "state 0x%02x\n", state);
+@@ -729,11 +759,15 @@ static void bgw_state(struct bgw200 *bgw, unsigned int state)
+ 			bgw_connect_done(bgw, WLAN_STATUS_SUCCESS);
+ 		else if (state == BGW_STATE_FAILED || state == BGW_STATE_DISCONNECTED)
+ 			bgw_connect_done(bgw, WLAN_STATUS_UNSPECIFIED_FAILURE);
+-	} else if (bgw->conn == BGW_CONNECTED && state == BGW_STATE_DISCONNECTED) {
+-		bgw->conn = BGW_IDLE;
+-		netif_carrier_off(bgw->ndev);
+-		cfg80211_disconnected(bgw->ndev, WLAN_REASON_UNSPECIFIED, NULL, 0, false,
+-				      GFP_KERNEL);
++	} else if (bgw->conn == BGW_CONNECTED) {
++		if (state == BGW_STATE_DISCONNECTED || state == BGW_STATE_FAILED) {
++			dev_info(bgw->dev, "connection lost (state 0x%02x)\n", state);
++			bgw_lost(bgw);
++		} else if (bgw->ps && state == BGW_STATE_FULL_POWER) {
++			bgw_ps_refused(bgw);
++		} else if (bgw->ps) {
++			bgw->ps_refused = 0;
++		}
+ 	}
+ 	mutex_unlock(&bgw->lock);
+ }
+-- 
+2.53.0
+

@@ -2105,6 +2105,18 @@ and primes a running stream anew: 18 opens and closes during playback at 48, 44.
 - Installed on the phone 2026-12-27 (patches 0114-0116). The kernel needs the device tree with this interrupt: with an
   older one the driver does not bind, so the two go together (backups `/boot/*.239`).
 
+## 12.52 No pops at boot (kernel #247, 2026-12-28)
+
+The user still heard 2 or 3 pops while Linux booted. From the code: the driver's probe set the route and with it the
+amplifier on, the standby 10 s later off, `alsactl`'s restore of the route on again, the next standby off again. The
+amplifier is an NCP2892B, whose pop suppression wants 1 uF at its bypass pin or a differential input (datasheet); the
+P1i has 220 nF and a single-ended input, so software can only switch it less often.
+
+Since #247 it comes on only for a playback stream, the voice stream or the FM source, not for a route change or a
+wake-up alone (patch 0118). Both amplifier GPIOs are low after booting, and the user heard no pops. Music on the
+loudspeaker and a test call worked. The old experiment `fm-listen.sh` goes past the driver and should now stay silent
+(not tried); the driver's own FM source switches the amplifier on.
+
 ## 13. File map
 
 | Path | Relevance |

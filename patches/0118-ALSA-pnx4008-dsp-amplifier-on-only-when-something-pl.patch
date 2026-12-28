@@ -1,0 +1,53 @@
+From 46f3da5d07ab8edc9804c7784bd5441d99ffdd1e Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Mon, 28 Dec 2026 13:34:52 +0100
+Subject: [PATCH 118/118] ALSA: pnx4008-dsp: amplifier on only when something
+ plays
+
+The probe and the restored mixer settings at boot switched the loudspeaker's
+amplifier on, and the standby 10 s later off again: two or three pops at
+each boot. Switch it on only for a playback stream, the voice stream or the
+FM radio, and on the change to the FM source.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sound/arm/pnx4008-dsp.c | 13 ++++++++++---
+ 1 file changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/sound/arm/pnx4008-dsp.c b/sound/arm/pnx4008-dsp.c
+index 93983c35d..2c895e44e 100644
+--- a/sound/arm/pnx4008-dsp.c
++++ b/sound/arm/pnx4008-dsp.c
+@@ -984,8 +984,11 @@ static int pnx4008_dsp_source_put(struct snd_kcontrol *kctl, struct snd_ctl_elem
+ 		ret = dsp->asleep ? pnx4008_dsp_wake(dsp) : 0;
+ 	if (!ret)
+ 		ret = pnx4008_dsp_set_source(dsp, source);
+-	if (!ret)
++	if (!ret) {
+ 		WRITE_ONCE(dsp->source, source);
++		if (source == SOURCE_FM)
++			pnx4008_dsp_amps_on(dsp);
++	}
+ 	mutex_unlock(&dsp->power_lock);
+ 	if (READ_ONCE(dsp->source) == SOURCE_PCM)
+ 		pnx4008_dsp_schedule_standby(dsp);
+@@ -1134,10 +1137,14 @@ static void pnx4008_dsp_amps(struct pnx4008_dsp *dsp, int dac, int spk, int hp)
+ 	dsp->dac_on = dac;
+ }
+ 
+-/* The route's amplifier on, unless only the microphone is in use */
++/*
++ * The route's amplifier on if something is to be heard. Not for a route change or wake-up
++ * alone (the probe, alsactl's restore at boot): each switching pops, as the NCP2892's pop
++ * suppression wants 1 uF at its bypass pin or a differential input, and has neither here.
++ */
+ static void pnx4008_dsp_amps_on(struct pnx4008_dsp *dsp)
+ {
+-	bool on = !dsp->capture || dsp->substream || dsp->voice || dsp->source == SOURCE_FM;
++	bool on = dsp->substream || dsp->voice || dsp->source == SOURCE_FM;
+ 
+ 	pnx4008_dsp_amps(dsp, on,
+ 			 on && (dsp->route == ROUTE_SPEAKER || dsp->route == ROUTE_SPEAKERPHONE),
+-- 
+2.53.0
+
