@@ -1,0 +1,38 @@
+From 87485f456ab39148c07e2ec2e93192b786873f23 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Mon, 28 Dec 2026 19:29:08 +0100
+Subject: [PATCH 124/125] Bluetooth: hci_ldisc: Philips BGB204 refuses Read
+ Stored Link Key
+
+The chip lists the command as supported but answers it with "command
+disallowed", and hci0 did not come up. Set the quirk for manufacturer 37,
+which is looked at when user space sets HCI_UART_VND_DETECT.
+
+Tested on the P1i: hci0 comes up and plays music over A2DP.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/bluetooth/hci_ldisc.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/drivers/bluetooth/hci_ldisc.c b/drivers/bluetooth/hci_ldisc.c
+index 865112e96..655f1f631 100644
+--- a/drivers/bluetooth/hci_ldisc.c
++++ b/drivers/bluetooth/hci_ldisc.c
+@@ -454,6 +454,13 @@ static int hci_uart_setup(struct hci_dev *hdev)
+ 		btbcm_check_bdaddr(hdev);
+ 		break;
+ #endif
++	case 37:
++		/*
++		 * Philips, seen on the BGB204: Read Stored Link Key is in its list of
++		 * supported commands, but refused as disallowed
++		 */
++		set_bit(HCI_QUIRK_BROKEN_STORED_LINK_KEY, &hdev->quirks);
++		break;
+ 	default:
+ 		break;
+ 	}
+-- 
+2.53.0
+

@@ -2264,6 +2264,64 @@ the file. AAC and AMR were not tried.
 Measured on the way: ordinary playback takes 1008 bytes (252 frames) per interrupt at every rate from 8 to 48 kHz,
 so the driver's block size is right.
 
+## 12.57 Bluetooth headphones: music plays (trial kernel #254, 2026-12-28)
+
+Music plays in stereo from Linux on a pair of Bluetooth headphones (A2DP). The DSP has no part in it: `mpg123`
+decodes, `bluealsa` encodes to SBC, both on the ARM. So the DSP's equalizer, its second input and the mixer's
+Playback Volume do not apply. Kernel #254 is not installed; #252 still is.
+
+**The chip.** A Philips BGB204 S02 (Bluetooth 1.2, manufacturer 37) on UART7, the high-speed UART at `0x4001C000`,
+interrupt line 24, 13 MHz / 14 / (RATE + 1). Reset is GPO_08 (low), RTS to the chip GPO_22 (low = ready), CTS the
+UART's own pin. After its reset it speaks HCI over H4 at 115200 baud; without the reset pulse it does not answer.
+Its PCM lines for call audio go to the DSP's PCM2 port and are not tried yet (it reports SCO MTU 0:0).
+
+**Vendor commands** (tried):
+
+| Command | Effect |
+|---|---|
+| `0xFC0F` | firmware version as text |
+| `0xFC09` | baud rate: 0x20 = 921600, 0x00 = 460800, 0x01 = 230400, 0x02 = 115200; answered at the new one |
+| `0xFD14` | firmware patch: block number, up to 254 bytes; the last block is 0xFF. Survives HCI_Reset, not the reset pin; the HCI revision goes from 1f98 to 2a98 |
+| `0xFC4A 01` | seems to share the air with the Wi-Fi chip; here it stops all Bluetooth traffic at once. Do not send it |
+
+The patch is Symbian's `PatchFile_2LLP_1_3_PatchId03.fdw`; it is not in this repository. The `.ofs` settings files
+next to it are for firmware 1.0 and 1.2, not for this chip's 1.3.
+
+**Setup.** `btbgb` (reset, baud rate, patch, line discipline), Debian's `bluez` and `bluez-alsa-utils`. `bluez`
+depends on udev, which would rename devices, so it was repacked without that. No secure simple pairing in Bluetooth
+1.2: the headphones ask for a PIN (0000), so an agent has to be registered. `btmgmt pair -c 3 -t 0 ADDRESS` pairs
+without BlueZ's discovery, which would ask every device around for its name.
+
+    btbgb &                              # 460800 baud, loads /lib/firmware/bgb204_s02.fdw if it is there
+    bluetoothctl power on
+    bluealsa -p a2dp-source --sbc-quality=medium &
+    bluetoothctl connect ADDRESS; hciconfig hci0 noscan
+    mpg123 -f 583 -o alsa -a bluealsa:DEV=ADDRESS,PROFILE=a2dp SONG
+
+**Loudness.** The headphones have a volume of their own, 0 to 127, and started at 127. The phone can set it (property
+`Volume` of BlueZ's `MediaTransport1`). With it at 110, -45 dB in the samples was quiet, -35 dB (`mpg123 -f 583`)
+comfortable, and -25 dB audible without wearing them. Start at -35 dB, never at full scale.
+
+**Load**, at medium quality: 230 to 250 kbit/s on air, `bluealsa` 13 % and `mpg123` 26 % of the CPU, 45 % in all. That
+was with a conversion from 48 to 44.1 kHz; without it the load was not measured.
+
+**Gaps.** The first hours had gaps and crackling. Then five parts of 41 s and a run of 15 minutes had none, by ear.
+The cause is not proven. What differed in the bad runs:
+
+- `--a2dp-force-audio-cd`: 44.1 kHz for a 48 kHz song, so `mpg123` converted the rate;
+- measurements running on the phone beside the music (`btmon`, `hcitool`);
+- the chip's AFH channel assessment (`0x0C49 01`), switched on in some of them;
+- lost bytes from the chip (below) earlier in the same session.
+
+Not the cause, by listening or by test: distance, page scan, 921600 baud by itself, `mpg123` and the card, the
+data rate, the radio (a PC read RSSI 0 and link quality 255), the way to the chip (900 KB without a wrong byte).
+The time the chip takes to acknowledge packets (mean 8 ms, now and then 150 ms) says nothing about what is heard.
+
+**Open.** At 921600 baud the receive FIFO overruns now and then (once in 3700 blocks of 252 bytes, never in 1650 at
+460800), and what follows is read as garbage. Twice the adapter was lost during music ("hardware error 0x20", then
+the chip was back at 115200); both times at 921600, a connection is likely but not shown. `btbgb` does not
+notice it. Also open: the phone's own address (now the chip's default), calls, sleep mode, the player.
+
 ## 13. File map
 
 | Path | Relevance |
@@ -2288,4 +2346,5 @@ so the driver's block size is right.
 | `p1i_kernel/rootfs/root/opa.sh`, `p1imodem.c` | OPA/CAIF tools from before it, for experiments |
 | `p1i_kernel/rootfs/root/mic-loop.sh`, `opa-apf.sh`, `opa-profile.sh` | Microphone loop from Linux with this boot's callback (12.24) |
 | `p1i_kernel/linux/sound/arm/pnx4008-dsp.c` | Current ALSA/DSP ownership and capture/playback restrictions |
+| `p1i_kernel/btbgb.c` | Starts the Bluetooth chip as hci0 (12.57) |
 | `p1i_kernel/dsptool.c`, `NOTES-dsp.md` | DSP tooling and shared-memory/message background |

@@ -1,0 +1,127 @@
+From fd41421bb7dcd689c5565e7d53ba6e4a3c70618a Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Mon, 28 Dec 2026 19:29:08 +0100
+Subject: [PATCH 123/125] serial: lpc32xx_hs: hardware flow control, and the
+ PNX4008
+
+The PNX4008 has the LPC32xx's high-speed UARTs. On the P1i one of them leads
+to the Bluetooth chip, with CTS on the UART's own pin and RTS on a GPIO.
+
+With "uart-has-rtscts" the transmitter waits for CTS by itself when CRTSCTS
+is set; "rts-gpios" gives the RTS line. Without the properties nothing
+changes.
+
+Tested on the P1i: 900 KB to the Bluetooth chip at 921600 baud and back
+without a wrong byte on the way to it. On the way back the receive FIFO
+overran once; at 460800 baud it did not.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/tty/serial/Kconfig      |  4 ++--
+ drivers/tty/serial/lpc32xx_hs.c | 26 ++++++++++++++++++++++++--
+ 2 files changed, 26 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/tty/serial/Kconfig b/drivers/tty/serial/Kconfig
+index 434f83168..1874bcfa8 100644
+--- a/drivers/tty/serial/Kconfig
++++ b/drivers/tty/serial/Kconfig
+@@ -674,13 +674,13 @@ config SERIAL_SH_SCI_DMA
+ 
+ config SERIAL_HS_LPC32XX
+ 	tristate "LPC32XX high speed serial port support"
+-	depends on ARCH_LPC32XX || COMPILE_TEST
++	depends on ARCH_LPC32XX || ARCH_MULTI_V5 || COMPILE_TEST
+ 	depends on OF
+ 	select SERIAL_CORE
+ 	help
+ 	  Support for the LPC32XX high speed serial ports (up to 900kbps).
+ 	  Those are UARTs completely different from the Standard UARTs on the
+-	  LPC32XX SoC.
++	  LPC32XX SoC. The PNX4008 has the same ones.
+ 	  Choose M or Y here to build this driver.
+ 
+ config SERIAL_HS_LPC32XX_CONSOLE
+diff --git a/drivers/tty/serial/lpc32xx_hs.c b/drivers/tty/serial/lpc32xx_hs.c
+index ed47f4768..3e133be27 100644
+--- a/drivers/tty/serial/lpc32xx_hs.c
++++ b/drivers/tty/serial/lpc32xx_hs.c
+@@ -21,6 +21,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/delay.h>
+ #include <linux/nmi.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/io.h>
+ #include <linux/irq.h>
+ #include <linux/of.h>
+@@ -86,6 +87,8 @@
+ 
+ struct lpc32xx_hsuart_port {
+ 	struct uart_port port;
++	struct gpio_desc *rts;	/* the receiver's flow control, not a pin of the UART */
++	bool has_cts;		/* U7_HCTS is wired */
+ };
+ 
+ #define FIFO_READ_LIMIT 128
+@@ -378,7 +381,10 @@ static unsigned int serial_lpc32xx_tx_empty(struct uart_port *port)
+ static void serial_lpc32xx_set_mctrl(struct uart_port *port,
+ 				     unsigned int mctrl)
+ {
+-	/* No signals are supported on HS UARTs */
++	struct lpc32xx_hsuart_port *p = container_of(port, struct lpc32xx_hsuart_port, port);
++
++	/* The HS UARTs have no such signals of their own; RTS may be a GPIO */
++	gpiod_set_value(p->rts, !!(mctrl & TIOCM_RTS));
+ }
+ 
+ /* port->lock is held by caller and interrupts are disabled.  */
+@@ -501,6 +507,7 @@ static void serial_lpc32xx_set_termios(struct uart_port *port,
+ 				       struct ktermios *termios,
+ 				       const struct ktermios *old)
+ {
++	struct lpc32xx_hsuart_port *p = container_of(port, struct lpc32xx_hsuart_port, port);
+ 	unsigned long flags;
+ 	unsigned int baud, quot;
+ 	u32 tmp;
+@@ -509,7 +516,9 @@ static void serial_lpc32xx_set_termios(struct uart_port *port,
+ 	termios->c_cflag &= ~(CSIZE | CSTOPB | PARENB | PARODD);
+ 	termios->c_cflag |= CS8;
+ 
+-	termios->c_cflag &= ~(HUPCL | CMSPAR | CLOCAL | CRTSCTS);
++	termios->c_cflag &= ~(HUPCL | CMSPAR | CLOCAL);
++	if (!p->has_cts)
++		termios->c_cflag &= ~CRTSCTS;
+ 
+ 	baud = uart_get_baud_rate(port, termios, old, 0,
+ 				  port->uartclk / 14);
+@@ -524,8 +533,16 @@ static void serial_lpc32xx_set_termios(struct uart_port *port,
+ 		tmp &= ~(LPC32XX_HSU_RX_INT_EN | LPC32XX_HSU_ERR_INT_EN);
+ 	else
+ 		tmp |= LPC32XX_HSU_RX_INT_EN | LPC32XX_HSU_ERR_INT_EN;
++	/* The transmitter waits for CTS by itself */
++	tmp &= ~(LPC32XX_HSU_HCTS_EN | LPC32XX_HSU_HCTS_INV);
++	if (termios->c_cflag & CRTSCTS)
++		tmp |= LPC32XX_HSU_HCTS_EN | LPC32XX_HSU_HCTS_INV;
+ 	writel(tmp, LPC32XX_HSUART_CTRL(port->membase));
+ 
++	port->status &= ~(UPSTAT_AUTOCTS | UPSTAT_AUTORTS);
++	if (termios->c_cflag & CRTSCTS)
++		port->status |= UPSTAT_AUTOCTS;
++
+ 	writel(quot, LPC32XX_HSUART_RATE(port->membase));
+ 
+ 	uart_update_timeout(port, termios->c_cflag, baud);
+@@ -657,6 +674,11 @@ static int serial_hs_lpc32xx_probe(struct platform_device *pdev)
+ 	p->port.mapbase = res->start;
+ 	p->port.membase = NULL;
+ 
++	p->has_cts = of_property_read_bool(pdev->dev.of_node, "uart-has-rtscts");
++	p->rts = devm_gpiod_get_optional(&pdev->dev, "rts", GPIOD_OUT_LOW);
++	if (IS_ERR(p->rts))
++		return dev_err_probe(&pdev->dev, PTR_ERR(p->rts), "no RTS GPIO\n");
++
+ 	ret = platform_get_irq(pdev, 0);
+ 	if (ret < 0)
+ 		return ret;
+-- 
+2.53.0
+

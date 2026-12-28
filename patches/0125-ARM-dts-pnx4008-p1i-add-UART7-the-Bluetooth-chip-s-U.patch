@@ -1,0 +1,42 @@
+From 96f3646f3b80c7ad9ebeb7ca286dc103d1033e96 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Mon, 28 Dec 2026 19:29:09 +0100
+Subject: [PATCH 125/125] ARM: dts: pnx4008-p1i: add UART7, the Bluetooth
+ chip's UART
+
+A Philips BGB204 is on the high-speed UART at 0x4001c000. The chip's reset,
+GPO_08, is left to user space (btbgb).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ arch/arm/boot/dts/pnx4008-p1i.dts | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/arch/arm/boot/dts/pnx4008-p1i.dts b/arch/arm/boot/dts/pnx4008-p1i.dts
+index a99a80c69..5f88509f0 100755
+--- a/arch/arm/boot/dts/pnx4008-p1i.dts
++++ b/arch/arm/boot/dts/pnx4008-p1i.dts
+@@ -293,6 +293,20 @@ uart5: serial@40090000 {
+ 			status = "okay";
+ 		};
+ 
++		/*
++		 * UART7, a high-speed UART (13 MHz / 14 / n): the Bluetooth chip, a Philips
++		 * BGB204 (HCI over H4, 115200 baud after its reset). CTS is the UART's own;
++		 * RTS is GPO_22 (low = the phone is ready), and GPO_08 (BT_RST#, low = reset)
++		 * is left to user space. Its clock, 0x40004084, is on as Symbian leaves it.
++		 */
++		uart7: serial@4001c000 {
++			compatible = "nxp,lpc3220-hsuart";
++			reg = <0x4001c000 0x1000>;
++			interrupts = <24 IRQ_TYPE_LEVEL_HIGH>;
++			uart-has-rtscts;
++			rts-gpios = <&gpio 5 22 GPIO_ACTIVE_LOW>;
++		};
++
+ 		/*
+ 		 * UART6 is the IrDA UART; the payload stub sets UART_CTRL bit 5 (IrDA modulator
+ 		 * bypass) and its clocks, so it works as a plain 16550. Wired via the removed
+-- 
+2.53.0
+
