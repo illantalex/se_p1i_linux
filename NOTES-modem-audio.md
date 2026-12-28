@@ -2224,6 +2224,46 @@ tone and the beeps. `p1icall` counted its dropouts:
 Outside calls the second sound still runs through the DSP (12.53); its test passed again on #252, this time without
 the recordings.
 
+## 12.56 MP3 decoding in the DSP: runs, but sounds wrong (2026-12-28, stopped)
+
+With `dsptool` on kernel #252 the DSP decodes MP3s of 48 and 44.1 kHz (128 kbit/s and variable) to the end in real
+time: 1440 bytes about every 90 ms. By ear, on the loudspeaker, every run through the DSP was "unclean, a bit
+robotic", and the same song through `mpg123` was good. The cause was not found, and the work was stopped there.
+Nothing of it is in the driver; music stays with `mpg123`.
+
+The sequence, with the ALSA device held open but idle at 48 kHz so that the amplifiers are on (messages as type
+`(p0, p1)`):
+
+1. FEV with source 0, route kept (`0 0 ce 8034 0 0` for the loudspeaker).
+2. 7 `(4, 0)`: slot 1 is MP3, and the DSP loads its MP3 module. 32 `(0x2d0, 0x1000)`: 0x2d0 16-bit words per half, at
+   shared `+0x1000`. 8 `(1, 0)`. 49 `(0x108 + 16 * rate index, 0)`: 0x188 for 48 kHz, 0x178 for 44.1 kHz.
+3. Both 1440-byte halves filled with plain MP3 bytes (no ID3 tag), then PSEM 2.
+4. Only now FEV source `0x0001`. The DSP raises semaphore 2 once it has copied a half; refill that half.
+
+Back to ordinary sound: an FEV of six zeros (without it the firmware stays in its MP3 mode), then 16, 17, 31, 52,
+46 `(0x1000, 8)`, 7 `(8, 0)`, 8, 49, 70 `(0, 0x101)` and the FEV of the route with source `0x0100`.
+
+Why the earlier tries stalled after two halves: slot type 8 (PCM) instead of 4, the decoder started before its data
+was there, halves of 720 bytes instead of 720 words, and since #245 the driver's interrupt taking semaphore 2 from
+`dsptool play` (fixed: `play` now masks it; `PLAY_TIMES=1` prints the ms between requests).
+
+Checked and not the cause:
+
+| Suspect | Result |
+|---|---|
+| 5 ms output blocks late and repeated | the firmware's sign for it (semaphore bit 1) came 0 times in 4 s |
+| lost or added time | none: four halves of a steady file take 360 ms, exactly 15 frames |
+| the DSP's clock | the same register value as in Symbian |
+| equalizer, volume | off; one output gain for both paths |
+| the firmware and the sequence | in an emulator on the PC they decode the same file cleanly |
+
+So something on the real chip differs from the emulation. A test that would show what is prepared but was not run:
+three steady tones and a song, recorded with a microphone through `mpg123` and through the DSP, and compared with
+the file. AAC and AMR were not tried.
+
+Measured on the way: ordinary playback takes 1008 bytes (252 frames) per interrupt at every rate from 8 to 48 kHz,
+so the driver's block size is right.
+
 ## 13. File map
 
 | Path | Relevance |

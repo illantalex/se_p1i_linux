@@ -155,7 +155,8 @@ last column are inferred from later experiments; they are not firmware symbol na
 ### This is not the complete runtime interface
 
 The initial table has no entries for decimal messages **32, 34 or 38**, used by early MP3
-and PCM-start experiments. That absence alone does not prove those IDs unsupported.
+and PCM-start experiments. (Corrected 2026-12-28: they are in a second table at data word
+`0x2b0`: 32 for MP3, 34 probably for AAC, 38 probably for AMR. 32 works, see section 12.)
 
 Startup handlers also call into routines supplied by `DspCodecModule.bin`, so a scan of only `DspStartupData.bin` cannot establish the final capabilities of a
 running DSP. The correct wording is **“not present in the initial registry”**, not
@@ -439,20 +440,10 @@ can itself cause data loss or a false “no data” result.
 
 ### MP3
 
-A real MP3 was streamed through `dsptool play`, but the run still stalled after two halves,
-as recorded by commit `0a945954`. This ruled out “the input was only a synthetic sine” as
-the explanation. It did not establish working on-DSP decode or isolate the complete cause.
-
-The old message-32 framing candidates and `DspCodecModule.bin` are useful evidence, but
-there is no verified standalone sequence covering:
-
-* source/slot selection and message ordering;
-* runtime module initialization;
-* MP3 frame boundaries and buffer cadence;
-* output path and calibration;
-* end-of-file and decoder-state handling.
-
-The working alternative is software decoding on ARM followed by the verified raw PCM path.
+Since 2026-12-28 the DSP decodes real MP3s to the end in real time, but the sound is "a bit
+robotic" beside `mpg123`, and the cause was not found. The sequence, why the earlier runs
+stalled after two halves (commit `0a945954`) and what was ruled out: `NOTES-modem-audio.md`
+12.56. Music uses software decoding on the ARM and the PCM path.
 
 ### AAC, AMR-NB/WB, G.723.1 and encoded recording
 
@@ -499,7 +490,7 @@ names and values but still require mapping into the correct message and FEV sequ
 | Raw `play` has no format/rate model | Byte copier at `dsptool.c:510-579` | Valid messages fed with invalid content/cadence | Confirmed |
 | `tone` assumes 48 kHz | Sine generator and pacing calculation | Wrong pitch/timing expectations at other rates | Confirmed |
 | No ownership with ALSA/`miccap`/other processes | `/dev/mem` direct access throughout tool | Race, duplicate acknowledgements and cached-state divergence | Confirmed |
-| Standalone MP3 still stalls | Commit `0a945954` and experiments 10–18 | No working on-DSP MP3 demonstration | Reported |
+| Standalone MP3 runs but sounds robotic | `NOTES-modem-audio.md` 12.56 | Not used; the stall after two halves is solved | Confirmed by ear, cause unknown |
 | AAC/AMR/voice/encoded/mixed modes unverified | FEV definitions but no validated host recipes | Unsupported by current tooling, not necessarily by firmware | Confirmed tooling gap; firmware capability unresolved |
 
 ## 14. Recommended validation order

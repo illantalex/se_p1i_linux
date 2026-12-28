@@ -593,7 +593,7 @@ static int play(volatile uint16_t *sh, int area, unsigned int half, int semin, i
 	}
 	base = sh + area_off[area] / 2;
 	old_pmask = rd(PMASK);
-	wr(PMASK, 0xbff8);
+	wr(PMASK, old_pmask | 1 << semin);	/* or the driver's interrupt (#245) takes the requests */
 	left = slots;	/* slots still to play after the end of the file */
 	for (cur = 0; cur < (unsigned int)slots; cur++)
 		play_fill(base + cur * half / 2, f, half);
@@ -617,6 +617,8 @@ static int play(volatile uint16_t *sh, int area, unsigned int half, int semin, i
 			continue;
 		}
 		wr(PCLEAR, 1 << semin);
+		if (getenv("PLAY_TIMES"))	/* ms since the last request */
+			fprintf(stderr, "%ld ", now_ms() - last);
 		last = now_ms();
 		if (!play_fill(base + cur * half / 2, f, half))
 			left--;
