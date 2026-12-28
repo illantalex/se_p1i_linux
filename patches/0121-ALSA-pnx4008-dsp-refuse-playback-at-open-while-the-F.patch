@@ -1,0 +1,69 @@
+From 87214950283cdc73590379e65072aa5562c5e5f8 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Mon, 28 Dec 2026 15:18:35 +0100
+Subject: [PATCH 121/121] ALSA: pnx4008-dsp: refuse playback at open while the
+ FM radio plays
+
+A player could open the PCM device while Audio Source was FM and was only
+refused in prepare. If it kept the device open, the radio could not switch
+the source back at its end, and all playback was refused from then on.
+Refuse the open instead, and check for open streams under the lock when the
+source changes.
+
+Tested on the P1i: radio on, music started, radio off, music started again.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sound/arm/pnx4008-dsp.c | 19 ++++++++++---------
+ 1 file changed, 10 insertions(+), 9 deletions(-)
+
+diff --git a/sound/arm/pnx4008-dsp.c b/sound/arm/pnx4008-dsp.c
+index 40250f326..d368e6f1e 100644
+--- a/sound/arm/pnx4008-dsp.c
++++ b/sound/arm/pnx4008-dsp.c
+@@ -761,8 +761,13 @@ static int pnx4008_dsp_open(struct snd_pcm_substream *substream)
+ 
+ 	cancel_delayed_work_sync(&dsp->standby_work);
+ 	mutex_lock(&dsp->power_lock);
+-	/* slot 2 is the microphone's or the radio's, or the route has no music path to mix with */
+-	if (second && (dsp->capture || dsp->source != SOURCE_PCM || route_is_voice(dsp->route)))
++	/*
++	 * Not with the FM radio on the music path: refused only later, a player that keeps the
++	 * device open would hold the source at FM after the radio's end. Slot 2 may also be the
++	 * microphone's, and the voice routes have no music path to mix with.
++	 */
++	if (dsp->source != SOURCE_PCM ||
++	    (second && (dsp->capture || route_is_voice(dsp->route))))
+ 		ret = -EBUSY;
+ 	else if (dsp->mic_left)
+ 		ret = pnx4008_dsp_mic_left_stop(dsp);
+@@ -837,10 +842,6 @@ static int pnx4008_dsp_prepare(struct snd_pcm_substream *substream)
+ 	struct pnx4008_dsp_stream *s = pnx4008_dsp_stream(substream);
+ 	int ret;
+ 
+-	if (READ_ONCE(dsp->source) != SOURCE_PCM) {
+-		dev_warn(dsp->dev, "Audio Source is FM: set it to PCM to play\n");
+-		return -EBUSY;
+-	}
+ 	s->pos = 0;
+ 	s->period = 0;
+ 	/* the voice stream's format is set with the route */
+@@ -1052,12 +1053,12 @@ static int pnx4008_dsp_source_put(struct snd_kcontrol *kctl, struct snd_ctl_elem
+ 		return -EINVAL;
+ 	if (source == READ_ONCE(dsp->source))
+ 		return 0;
+-	if (dsp->main.substream || dsp->second.substream)
+-		return -EBUSY;		/* playback open: its stream would stop */
+ 	/* a DSP in standby is restarted first (FM keeps it awake, PCM lets it sleep again) */
+ 	cancel_delayed_work_sync(&dsp->standby_work);
+ 	mutex_lock(&dsp->power_lock);
+-	if (dsp->capture || dsp->second.substream || route_is_voice(dsp->route))
++	if (dsp->main.substream || dsp->second.substream)
++		ret = -EBUSY;		/* playback open: its stream would stop */
++	else if (dsp->capture || route_is_voice(dsp->route))
+ 		ret = -EBUSY;		/* line in is the microphone's, or has no way out */
+ 	else if (dsp->mic_left)
+ 		ret = pnx4008_dsp_mic_left_stop(dsp);
+-- 
+2.53.0
+

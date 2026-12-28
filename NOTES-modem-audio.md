@@ -2155,6 +2155,46 @@ selects it.
 `dsptool` said "no reply" on kernels since #245, because the driver's interrupt reads the reply first; it now takes
 the switched-off reply interrupt as the answer.
 
+## 12.54 The equalizer (kernel #251, 2026-12-28)
+
+The DSP has an equalizer on the music path, "User EQU" in `suzifev.h` (FEV halfword 3, `0x0020`). The music routes'
+FEVs (`0x8034`, `0x48b4`) always had it on, with a neutral setting. Message 52 sets it, `(16, 0x0ba4)`:
+
+| Halfword | Meaning |
+|---|---|
+| 0 | gain, `0x2000` = none |
+| 1 | shift |
+| 2 to 5 | first filter: b1, b2, a1, a2 (`0x4000` = 1; b0 is 1) |
+| 6 | shift |
+| 7 to 10 | second filter |
+| 11 | shift |
+| 12 to 14 | 0 |
+| 15 | `0x4034`, the message number, checked by the DSP |
+
+The words are the third and fourth stage of a filter block like those of message 16 (names in the `.aat` files); the
+firmware makes the first part neutral at start-up. It runs at 48 kHz on slot 1's stream, before the second sound is
+mixed in, so that one is not filtered.
+
+Symbian's eleven settings are a table in `M3SAudioPolicyMgr.dll`; the names and their order come from
+`Dlg_Equalizer.dll` and `cppsystemsounds.RSC`: 0 Normal, 1 Classical, 2 Jazz, 3 Dance, 4 Party, 5 Pop, 6 Rock, 7 Spoken
+word, 8 Loudness, 9 Mega Bass, 10 Treble boost. Gain against Normal in dB:
+
+| | 60 Hz | 500 Hz | 2 kHz | 12 kHz |
+|---|---|---|---|---|
+| Mega Bass | +7.7 | -1.8 | -1.5 | +2.7 |
+| Rock | -0.6 | -10.2 | -5.2 | +1.3 |
+| Pop | -2.9 | +2.6 | -0.6 | -3.8 |
+
+The firmware's filter code, run in the emulator, gives the calculated curves for all eleven within 0.3 dB. The user
+tried all of them on the phone with headphones and the FM radio: fine, no clicks when switching.
+
+The driver has it as the mixer control "Equalizer" (patch 0120). It is set again after standby and a route change; on
+the voice routes it is only remembered. fbshell: Settings, Sound, Equalizer.
+
+**Radio and player.** A player could open the PCM device while `Audio Source` was `FM` and was refused only at
+`prepare`. If it kept the device open, the radio could not switch back to `PCM` at its end ("playback open"), and all
+playback was refused from then on. Since #251 the open is refused (patch 0121).
+
 ## 13. File map
 
 | Path | Relevance |

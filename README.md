@@ -196,6 +196,11 @@ Two sounds can play at once, such as a tone during music: a second player gets t
 DSP's second input by itself. Not together with a recording, the radio or a call
 ("busy"). `debian-overlay/etc/asound.conf` selects a fast rate converter for it.
 
+`Equalizer` has Symbian's eleven settings, from `Normal` to `Mega Bass`; the DSP does the
+filtering:
+
+    amixer -c0 cset name='Equalizer' 'Mega Bass'
+
 A test call between the phone and the PC over USB (`p1icall.c`; not encrypted):
 
     ./p1icall-pc -a pulse 192.168.7.2                     # on the PC, with headphones

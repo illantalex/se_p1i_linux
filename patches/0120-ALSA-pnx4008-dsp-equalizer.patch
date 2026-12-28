@@ -1,0 +1,223 @@
+From b6a3ddbe7c9c5808810d2325ccae1231cf9db961 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Mon, 28 Dec 2026 15:18:35 +0100
+Subject: [PATCH 120/121] ALSA: pnx4008-dsp: equalizer
+
+The DSP has an equalizer on the music path, set with message 52 and always
+on with a neutral setting so far. Add a mixer control "Equalizer" with the
+eleven settings of Symbian's sounds dialog. The driver sets it again after
+standby and a route change.
+
+Tested on the P1i with music and the FM radio, on the loudspeaker and with
+headphones: all settings, changed while playing, without clicks.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sound/arm/pnx4008-dsp.c | 136 +++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 120 insertions(+), 16 deletions(-)
+
+diff --git a/sound/arm/pnx4008-dsp.c b/sound/arm/pnx4008-dsp.c
+index 1e2be1f91..40250f326 100644
+--- a/sound/arm/pnx4008-dsp.c
++++ b/sound/arm/pnx4008-dsp.c
+@@ -42,10 +42,9 @@
+  * one with Symbian's FM radio playing.
+  *
+  * After a handover with no stream at all (D:\other\nostream.txt, radio off) the DSP is
+- * idle, and the driver sets up the PCM stream itself: the same switch, after the parameter
+- * block that message 52 checks (Symbian keeps it constant in the shared buffer; without it
+- * the DSP refuses the route's message 52). If Symbian had put the DSP into standby (its
+- * PLL off), it is restarted first (pnx4008_dsp_restart).
++ * idle, and the driver sets up the PCM stream itself: the same switch, after the equalizer's
++ * block, which message 52 checks (it wants the message number in the last halfword). If Symbian
++ * had put the DSP into standby (its PLL off), it is restarted first (pnx4008_dsp_restart).
+  *
+  * The driver owns the output stage: DAC_ON and the speaker and headphone amplifiers
+  * (GPIOs), the codec's output mute registers, and the "Playback Route" (Speaker,
+@@ -54,7 +53,8 @@
+  * (amplifiers off, message 3 (1), PLLs off), so the system can use STOP mode; the next
+  * playback or route change resumes it as Symbian does (message 3 (2), no reset, so the
+  * DSP keeps what Symbian set up at boot), or restarts it if that fails, and restores
+- * route and volume.
++ * route, volume and equalizer. The "Equalizer" control offers Symbian's settings; the DSP
++ * filters the music path (slot 1) with it, not the second sound.
+  *
+  * Capture: the microphone hangs on the modem's analog chip, which Symbian has loop it to the
+  * codec's line input (the modem's HIFI_ALOOP); the DSP then writes it, 16-bit mono at 8, 16,
+@@ -253,7 +253,7 @@
+ #define FEV_WORDS	6	/* the FEV at shared buffer + 0x810 */
+ #define FEV_SHARED_OFF	0x810
+ #define FEV_OFF		(FEV_SHARED_OFF - PARAMS_OFF)
+-#define MSG_BLOCK52	52	/* message 52: 16 halfwords at shared buffer + 0xba4 */
++#define MSG_BLOCK52	52	/* the equalizer: 16 halfwords at shared buffer + 0xba4 */
+ #define BLOCK52_SHARED	0xba4
+ #define BLOCK52_OFF	(BLOCK52_SHARED - PARAMS_OFF)
+ #define BLOCK52_WORDS	16
+@@ -345,6 +345,7 @@ struct pnx4008_dsp {
+ 	unsigned int route;		/* ROUTE_SPEAKER and so on */
+ 	bool voice;			/* slot 1 is the voice stream (a voice route) */
+ 	unsigned int volume;		/* percent of the DSP's full output gain */
++	unsigned int equalizer;		/* index in equalizers[] */
+ 	bool dac_on;			/* the converter for the amplifiers */
+ 	bool line_in;			/* line in runs (Symbian's FM radio, or ours) */
+ 	bool can_sleep;			/* the restart works: standby allowed */
+@@ -1177,21 +1178,77 @@ static int pnx4008_dsp_restart(struct pnx4008_dsp *dsp)
+ }
+ 
+ /*
+- * An idle DSP (no stream left by Symbian): message 52's block as Symbian keeps it (0x2000,
+- * zeros, and the message number in the last halfword), then slot 1 as PCM on the music
+- * path.
++ * The equalizer of the music path, message 52: a gain (0x2000: none), then two second-order
++ * filters at 48 kHz, each a shift, b1, b2, a1 and a2 (0x4000: 1; b0 is 1), and a last shift;
++ * three zeros and the message number follow. The FEV of the music routes has it on (User EQU,
++ * 0x0020 in halfword 3). These are the settings of Symbian's sounds dialog
++ * (M3SAudioPolicyMgr.dll), in its order.
+  */
+-static int pnx4008_dsp_idle_setup(struct pnx4008_dsp *dsp)
++#define EQUALIZER_WORDS	12
++
++static const char *const equalizer_names[] = {
++	"Normal", "Classical", "Jazz", "Dance", "Party", "Pop", "Rock", "Spoken Word",
++	"Loudness", "Mega Bass", "Treble Boost",
++};
++
++static const u16 equalizers[][EQUALIZER_WORDS] = {
++	/* Normal */
++	{ 0x2000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
++	  0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000 },
++	/* Classical */
++	{ 0x2861, 0xfffd, 0x4176, 0x033a, 0x14d9, 0x04db,
++	  0x0000, 0xb7c8, 0x2351, 0xaf62, 0x22ad, 0x0002 },
++	/* Jazz */
++	{ 0x4000, 0xfffd, 0x054c, 0x0ac1, 0xfabe, 0x023f,
++	  0x0000, 0x820e, 0x3dfc, 0x82e0, 0x3d2f, 0x0002 },
++	/* Dance */
++	{ 0x4000, 0xfffd, 0xa7cc, 0x1918, 0x073e, 0x0005,
++	  0x0000, 0xf134, 0x0bf3, 0xa5da, 0x1a7a, 0x0002 },
++	/* Party */
++	{ 0x4000, 0xfffd, 0x08f7, 0x24a1, 0x1719, 0x27e4,
++	  0x0000, 0x8250, 0x3dc8, 0x8200, 0x3e0e, 0x0002 },
++	/* Pop */
++	{ 0x2d4e, 0xfffd, 0x886d, 0x37ad, 0xccdc, 0x0563,
++	  0x0000, 0xcfdd, 0x0a7f, 0x867d, 0x39ad, 0x0002 },
++	/* Rock */
++	{ 0x4000, 0xfffd, 0xc786, 0x024a, 0xdb33, 0x024c,
++	  0x0000, 0x831d, 0x3d05, 0x826b, 0x3da1, 0x0002 },
++	/* Spoken Word */
++	{ 0x4000, 0xfffd, 0xb73f, 0x227b, 0xb3cd, 0x20a8,
++	  0x0000, 0x9cfe, 0x28bd, 0x9aae, 0x2d31, 0x0002 },
++	/* Loudness */
++	{ 0x43a1, 0xffff, 0xd1cf, 0x0a2d, 0xdcf9, 0x08af,
++	  0x0000, 0x8822, 0x385f, 0x86a6, 0x39b2, 0x0000 },
++	/* Mega Bass */
++	{ 0x5061, 0xffff, 0xc8eb, 0x0063, 0xd664, 0x015c,
++	  0x0000, 0x854b, 0x3abb, 0x8117, 0x3eeb, 0x0000 },
++	/* Treble Boost */
++	{ 0x4000, 0xfffd, 0xe0a4, 0x0342, 0xd56b, 0x0715,
++	  0x0000, 0xda03, 0x0ec8, 0xf043, 0x0df6, 0x0002 },
++};
++
++static_assert(ARRAY_SIZE(equalizers) == ARRAY_SIZE(equalizer_names));
++
++static int pnx4008_dsp_set_equalizer(struct pnx4008_dsp *dsp)
+ {
+ 	void __iomem *block = dsp->params + BLOCK52_OFF;
+ 	unsigned int i;
++
++	for (i = 0; i < BLOCK52_WORDS - 1; i++)
++		writew(i < EQUALIZER_WORDS ? equalizers[dsp->equalizer][i] : 0, block + 2 * i);
++	writew(0x4000 | MSG_BLOCK52, block + 2 * i);
++	return pnx4008_dsp_msg(dsp, MSG_BLOCK52, BLOCK52_WORDS, BLOCK52_SHARED);
++}
++
++/*
++ * An idle DSP (no stream left by Symbian): the equalizer, then slot 1 as PCM on the music
++ * path.
++ */
++static int pnx4008_dsp_idle_setup(struct pnx4008_dsp *dsp)
++{
+ 	int ret;
+ 
+-	writew(0x2000, block);
+-	for (i = 1; i < BLOCK52_WORDS - 1; i++)
+-		writew(0, block + 2 * i);
+-	writew(0x4000 | MSG_BLOCK52, block + 2 * (BLOCK52_WORDS - 1));
+-	ret = pnx4008_dsp_msg(dsp, MSG_BLOCK52, BLOCK52_WORDS, BLOCK52_SHARED);
++	ret = pnx4008_dsp_set_equalizer(dsp);
+ 	if (!ret)
+ 		ret = pnx4008_dsp_set_source(dsp, SOURCE_PCM);
+ 	return ret;
+@@ -1539,7 +1596,7 @@ static int pnx4008_dsp_set_route(struct pnx4008_dsp *dsp, unsigned int route)
+ 		pnx4008_dsp_shared32(dsp, 0x874, 0x7fff0002);
+ 		pnx4008_dsp_shared32(dsp, 0x940, 0);
+ 	}
+-	ret = pnx4008_dsp_msg(dsp, MSG_BLOCK52, BLOCK52_WORDS, BLOCK52_SHARED);
++	ret = pnx4008_dsp_set_equalizer(dsp);
+ 	if (!ret)
+ 		ret = pnx4008_dsp_msg(dsp, MSG_FILTER_A, FILTER_BYTES, FILTER_A_SHARED);
+ 	if (!ret)
+@@ -1841,6 +1898,51 @@ static const struct snd_kcontrol_new pnx4008_dsp_volume_ctl = {
+ 	.tlv.p = pnx4008_dsp_volume_tlv,
+ };
+ 
++static int pnx4008_dsp_equalizer_info(struct snd_kcontrol *kctl, struct snd_ctl_elem_info *uinfo)
++{
++	return snd_ctl_enum_info(uinfo, 1, ARRAY_SIZE(equalizer_names), equalizer_names);
++}
++
++static int pnx4008_dsp_equalizer_get(struct snd_kcontrol *kctl, struct snd_ctl_elem_value *uctl)
++{
++	struct pnx4008_dsp *dsp = snd_kcontrol_chip(kctl);
++
++	uctl->value.enumerated.item[0] = READ_ONCE(dsp->equalizer);
++	return 0;
++}
++
++static int pnx4008_dsp_equalizer_put(struct snd_kcontrol *kctl, struct snd_ctl_elem_value *uctl)
++{
++	struct pnx4008_dsp *dsp = snd_kcontrol_chip(kctl);
++	unsigned int equalizer = uctl->value.enumerated.item[0], old;
++	int ret = 0;
++
++	if (equalizer >= ARRAY_SIZE(equalizers))
++		return -EINVAL;
++	mutex_lock(&dsp->power_lock);
++	old = dsp->equalizer;
++	if (equalizer == old) {
++		mutex_unlock(&dsp->power_lock);
++		return 0;
++	}
++	WRITE_ONCE(dsp->equalizer, equalizer);
++	/* In standby and on the voice routes only remembered: the next music route sets it */
++	if (!dsp->asleep && !route_is_voice(dsp->route))
++		ret = pnx4008_dsp_set_equalizer(dsp);
++	if (ret)
++		WRITE_ONCE(dsp->equalizer, old);
++	mutex_unlock(&dsp->power_lock);
++	return ret ? ret : 1;
++}
++
++static const struct snd_kcontrol_new pnx4008_dsp_equalizer_ctl = {
++	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
++	.name = "Equalizer",
++	.info = pnx4008_dsp_equalizer_info,
++	.get = pnx4008_dsp_equalizer_get,
++	.put = pnx4008_dsp_equalizer_put,
++};
++
+ /*
+  * End the second stream; the DSP forgets slot 2's type with its FEV bit. The first one goes on,
+  * as with the start. Both are called with power_lock held.
+@@ -2463,6 +2565,8 @@ static int pnx4008_dsp_probe(struct platform_device *pdev)
+ 		ret = snd_ctl_add(card, snd_ctl_new1(&pnx4008_dsp_route_ctl, dsp));
+ 		if (!ret)
+ 			ret = snd_ctl_add(card, snd_ctl_new1(&pnx4008_dsp_volume_ctl, dsp));
++		if (!ret)
++			ret = snd_ctl_add(card, snd_ctl_new1(&pnx4008_dsp_equalizer_ctl, dsp));
+ 		if (ret)
+ 			return ret;
+ 	}
+-- 
+2.53.0
+
