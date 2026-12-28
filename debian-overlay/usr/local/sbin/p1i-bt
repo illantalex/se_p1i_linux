@@ -1,0 +1,143 @@
+#!/bin/sh
+# p1i-bt -- Bluetooth headphones on the P1i
+#
+#   p1i-bt start          start the chip and the programs, connect the headphones
+#   p1i-bt connect        connect them again (btbgb calls it after each start of the chip)
+#   p1i-bt play FILE...   play MP3 files on them, each at its own sample rate
+#   p1i-bt status
+#   p1i-bt stop           stop all of it; the chip is then held in reset
+#
+# Only devices that are paired already are contacted, never others nearby: pair with btmgmt,
+# see NOTES-modem-audio.md 12.57. That and the settings below: 12.57 to 12.59.
+SPEED=460800
+# Loudness. Full scale is far too loud. LEVEL is bluealsa's own volume (0 to 127) for whatever
+# is played: 11 = -35 dB. OWN_MAX is the most that is left of the headphones' own (0 to 127).
+LEVEL=11
+OWN_MAX=110
+LOG=/var/log/p1i-bt.log
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# Without bluetoothd bluetoothctl waits for it for ever
+btctl() { s=$1; shift; timeout "$s" bluetoothctl "$@" 2>/dev/null; }
+paired() { btctl 5 devices Paired | sed -n 's/^Device \([0-9A-F:]*\) .*/\1/p'; }
+pcm() { bluealsa-cli list-pcms 2>/dev/null | grep '/a2dpsrc/sink$' | head -1; }
+props() { dbus-send --system --print-reply --dest=org.bluez "$1" "org.freedesktop.DBus.Properties.$2" \
+	string:org.bluez.MediaTransport1 string:Volume ${3:+"$3"} 2>&1; }
+
+# The headphones' own volume, lowered to OWN_MAX if it is above; empty if they have none
+own_volume() {
+	t=$(dbus-send --system --print-reply --dest=org.bluez / \
+		org.freedesktop.DBus.ObjectManager.GetManagedObjects |
+		grep -oE '/org/bluez/hci[0-9]+/dev_[0-9A-F_]+/(sep[0-9]+/)?fd[0-9]+' | tail -1)
+	[ -n "$t" ] || return
+	v=$(props "$t" Get | sed -n 's/.*uint16 //p')
+	if [ "${v:-0}" -gt $OWN_MAX ]; then
+		props "$t" Set variant:uint16:$OWN_MAX >/dev/null
+		sleep 1
+		v=$(props "$t" Get | sed -n 's/.*uint16 //p')
+	fi
+	echo "$v"
+}
+
+# Set and check the loudness of the connected headphones; fails if it stays too high
+quiet() {
+	bluealsa-cli volume "$1" $LEVEL
+	bluealsa-cli volume "$1" | grep -q "L: $LEVEL R: $LEVEL\$" || return 1
+	own=$(own_volume)
+	[ "${own:-0}" -le $OWN_MAX ]
+}
+
+# In a subshell, so that the lock ends with it
+connect() (
+	exec 9>/run/p1i-bt.lock
+	flock -n 9 || { echo "connecting already"; return 0; }
+	n=0
+	until btctl 5 show | grep -q "Powered: yes"; do
+		[ $((n += 1)) -le 15 ] || { echo "no Bluetooth adapter"; return 1; }
+		btctl 5 power on >/dev/null
+		sleep 1
+	done
+	[ -n "$(paired)" ] || { echo "no headphones are paired"; return 1; }
+	for n in 1 2 3 4 5 6; do
+		for a in $(paired); do
+			[ -n "$(pcm)" ] || btctl 14 connect "$a" >/dev/null 9>&-
+			sleep 2
+			p=$(pcm)
+			[ -n "$p" ] || continue
+			quiet "$p" || { echo "connected, but the volume cannot be set"; return 1; }
+			echo "connected, level $LEVEL, the headphones' own volume ${own:-unknown}"
+			return 0
+		done
+	done
+	echo "the headphones do not answer: are they on?"
+	return 1
+)
+
+start() {
+	[ -c /dev/ttyTX0 ] || { echo "this kernel has no Bluetooth (no /dev/ttyTX0)"; return 1; }
+	if pidof btbgb >/dev/null; then
+		connect
+		return
+	fi
+	pidof bluetoothd >/dev/null || setsid /usr/libexec/bluetooth/bluetoothd -n -E >/dev/null 2>&1 &
+	pidof bluealsa >/dev/null || setsid bluealsa -p a2dp-source --sbc-quality=medium \
+		--initial-volume=5 >/dev/null 2>&1 &
+	sleep 1
+	echo "--- $(date '+%F %T') start" > $LOG
+	setsid btbgb -x "p1i-bt connect 2>&1 | sed 's/^/p1i-bt: /' >>$LOG" $SPEED >> $LOG 2>&1 &
+	echo "starting, the headphones have to be on"
+	n=0
+	while sleep 2; do
+		r=$(sed -n 's/^p1i-bt: //p' $LOG | tail -1)
+		[ -z "$r" ] || { echo "$r"; break; }
+		pidof btbgb >/dev/null || { tail -n +2 $LOG; return 1; }
+		[ $((n += 1)) -le 60 ] || { echo "no result yet, see $LOG"; return 1; }
+	done
+	[ -n "$(pcm)" ]
+}
+
+play() {
+	[ -n "$(pcm)" ] || connect || return 1
+	for f in "$@"; do
+		p=$(pcm)
+		[ -n "$p" ] || { echo "the headphones are gone"; return 1; }
+		rate=$(mpg123 -t -n 1 -v "$f" 2>&1 | grep -oE '(44100|48000)' | head -1)
+		if [ -n "$rate" ] && ! bluealsa-cli info "$p" | grep -q "Sampling: $rate"; then
+			bluealsa-cli codec -s "$rate" "$p" SBC || echo "no $rate Hz, mpg123 converts"
+			sleep 1
+			p=$(pcm)
+		fi
+		quiet "$p" || { echo "the volume cannot be set, not playing"; return 1; }
+		a=$(echo "$p" | sed -n 's/.*dev_\([0-9A-F_]*\).*/\1/p' | tr _ :)
+		echo "$f"
+		mpg123 -q -o alsa -a "bluealsa:DEV=$a,PROFILE=a2dp" "$f" 2>>$LOG || return 1
+	done
+}
+
+status() {
+	pidof btbgb >/dev/null || { echo "off"; return; }
+	grep -E "^(hci|lost)|baud|patch" $LOG | tail -3
+	p=$(pcm)
+	[ -n "$p" ] || { echo "no headphones connected"; return; }
+	bluealsa-cli info "$p" | grep -E "Sampling|Running|^Volume"
+	echo "Headphones' own volume: $(own_volume)"
+}
+
+stop() {
+	killall -q bluealsa bluetoothd
+	# Down first: while btbgb takes the adapter away, the kernel waits 2 s for each command
+	hciconfig hci0 down 2>/dev/null
+	killall -q btbgb
+	n=0
+	while pidof btbgb >/dev/null; do
+		[ $((n += 1)) -le 20 ] || { echo "btbgb does not end"; return 1; }
+		sleep 1
+	done
+	echo "off"
+}
+
+case $1 in
+start | connect | status | stop) $1 ;;
+play) shift; [ $# -gt 0 ] || { echo "usage: p1i-bt play FILE..."; exit 1; }; play "$@" ;;
+*) sed -n '3,8s/^# *//p' "$0"; exit 1 ;;
+esac

@@ -1,18 +1,24 @@
 /*
  * btbgb.c -- start the P1i's Bluetooth chip (a Philips BGB204 on UART7) as hci0
  *
- * Usage: btbgb [-r] [SPEED]
+ * Usage: btbgb [-r] [-x COMMAND] [SPEED]
  *   Pulses the chip's reset (BT_RST#, GPO_08), puts the HCI line discipline (H4) on
  *   /dev/ttyTX0 and stays until it is killed, which takes hci0 away again and leaves the chip
  *   in reset. The chip starts at 115200 and is told to change to SPEED, 460800 by default:
  *   at 921600 lpc32xx_hs loses received bytes now and then without patch 0126.
+ *   While it stays it watches for a lost chip and starts it again, as a new hci0.
+ *   -x: run COMMAND with sh in the background each time hci0 is there.
  *   -r: only hold the chip in reset (its lowest consumption) and exit.
  *   If PATCH_FILE exists, the chip's firmware patch is loaded from it. That is Symbian's own
  *   PatchFile_2LLP_1_3_PatchId03.fdw (Z:\private\101F7989\HCI), for the BGB204 S02 only.
  *
  * Unlike btattach it asks the kernel to look at the chip's manufacturer, which it needs for
  * this chip's quirk (hci_ldisc.c, manufacturer 37).
+ *
+ * The chip can restart by itself ("hardware error 0x20"). It is then back at 115200 baud and
+ * without its patch, so the kernel's own attempt to reset it cannot reach it.
  */
+#define _GNU_SOURCE
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -20,9 +26,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 #define TTY		"/dev/ttyTX0"
@@ -39,6 +48,41 @@
 #define HCIUARTSETFLAGS		_IOW('U', 203, int)
 #define HCI_UART_H4		0
 #define HCI_UART_VND_DETECT	5
+
+/* From the kernel's hci_sock.h, so that libbluetooth is not needed */
+#define BTPROTO_HCI		1
+#define SOL_HCI			0
+#define HCI_FILTER		2
+#define HCIGETDEVINFO		_IOR('H', 211, int)
+#define HCI_EVENT_PKT		4
+#define EVT_HARDWARE_ERROR	0x10
+
+struct sockaddr_hci {
+	unsigned short family, dev, channel;
+};
+
+struct hci_filter {
+	uint32_t type_mask, event_mask[2];
+	uint16_t opcode;
+};
+
+struct hci_dev_info {
+	uint16_t dev_id;
+	char name[8];
+	uint8_t bdaddr[6];
+	uint32_t flags;
+	uint8_t type, features[8];
+	uint32_t pkt_type, link_policy, link_mode;
+	uint16_t acl_mtu, acl_pkts, sco_mtu, sco_pkts;
+	struct {
+		uint32_t err_rx, err_tx, cmd_tx, evt_rx, acl_tx, acl_rx, sco_tx, sco_rx;
+		uint32_t byte_rx, byte_tx;
+	} stat;
+};
+
+#define WATCH_S		2	/* look at the counters this often */
+#define SILENT_S	4	/* silent for so long after something was sent: ask, or give up */
+#define START_TRIES	5
 
 static volatile sig_atomic_t stop;
 
@@ -151,55 +195,20 @@ static int hci_cmd(int fd, unsigned int op, int param, speed_t code)
 	return ev[6];
 }
 
-int main(int argc, char **argv)
+static void chip_reset(volatile uint32_t *gpio)
 {
-	struct sigaction sa = { .sa_handler = on_signal };
-	int mem, fd, ret, patched, disc = N_HCI, only_reset = 0;
-	const struct speed *speed = speeds;
-	volatile uint32_t *gpio;
-	sigset_t set, old;
-	size_t i;
-
-	if (argc > 1 && !strcmp(argv[1], "-r")) {
-		only_reset = 1;
-	} else if (argc > 1) {
-		for (i = 0; i < sizeof(speeds) / sizeof(*speeds); i++)
-			if (speeds[i].baud == atoi(argv[1]))
-				break;
-		if (i == sizeof(speeds) / sizeof(*speeds)) {
-			fprintf(stderr, "usage: btbgb [-r] [115200|230400|460800|921600]\n");
-			return 1;
-		}
-		speed = &speeds[i];
-	}
-
-	mem = open("/dev/mem", O_RDWR | O_SYNC);
-	if (mem < 0) {
-		perror("/dev/mem");
-		return 1;
-	}
-	gpio = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, mem, GPIO_PHYS);
-	if (gpio == MAP_FAILED) {
-		perror("mmap");
-		return 1;
-	}
-
-	fd = open(TTY, O_RDWR | O_NOCTTY);
-	if (fd < 0) {
-		perror(TTY);
-		return 1;
-	}
-	if (ioctl(fd, TIOCEXCL) < 0) {
-		perror("TIOCEXCL");
-		return 1;
-	}
 	gpio[P3_OUTP_CLR] = BT_RST;
-	if (only_reset)
-		return 0;
+}
 
+/* Reset the chip, bring it to SPEED, patch it and make it hciN; N, or -1 */
+static int chip_start(int fd, volatile uint32_t *gpio, const struct speed *speed)
+{
+	int ret, dev, patched, disc = N_HCI;
+
+	chip_reset(gpio);
 	if (set_speed(fd, B115200) < 0) {
 		perror("tcsetattr");
-		return 1;
+		return -1;
 	}
 	usleep(50000);
 	gpio[P3_OUTP_SET] = BT_RST;
@@ -210,24 +219,190 @@ int main(int argc, char **argv)
 		ret = hci_cmd(fd, 0xfc09, speed->param, speed->code);
 		if (ret) {
 			fprintf(stderr, "the chip refuses %d baud (%d)\n", speed->baud, ret);
-			gpio[P3_OUTP_CLR] = BT_RST;
-			return 1;
+			return -1;
 		}
 	}
 	patched = load_patch(fd);
 	if (patched < 0) {
 		fprintf(stderr, "the chip refuses the patch " PATCH_FILE "\n");
-		gpio[P3_OUTP_CLR] = BT_RST;
-		return 1;
+		return -1;
 	}
 	ret = hci_cmd(fd, 0x0c03, -1, 0);	/* Reset */
 	if (ret) {
 		fprintf(stderr, "no answer at %d baud (%d)\n", speed->baud, ret);
-		gpio[P3_OUTP_CLR] = BT_RST;
+		return -1;
+	}
+
+	if (ioctl(fd, TIOCSETD, &disc) < 0 ||
+	    ioctl(fd, HCIUARTSETFLAGS, 1 << HCI_UART_VND_DETECT) < 0 ||
+	    ioctl(fd, HCIUARTSETPROTO, HCI_UART_H4) < 0) {
+		perror("HCI line discipline");
+		return -1;
+	}
+	dev = ioctl(fd, HCIUARTGETDEVICE, NULL);
+	printf("hci%d at %d baud%s\n", dev, speed->baud, patched ? ", patched" : "");
+	return dev;
+}
+
+static void run(const char *command)
+{
+	sigset_t none;
+
+	if (fork())
+		return;
+	sigemptyset(&none);
+	sigprocmask(SIG_SETMASK, &none, NULL);
+	signal(SIGCHLD, SIG_DFL);
+	setsid();
+	execl("/bin/sh", "sh", "-c", command, (char *)NULL);
+	_exit(127);
+}
+
+static time_t now(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec;
+}
+
+/*
+ * Wait until a signal comes (0) or the chip of hciDEV is lost (1). Lost is a Hardware_Error
+ * event, or a chip that is sent something and stays silent. Silence alone can be a peer out
+ * of reach, whose packets are not acknowledged, so the chip is asked for its version first.
+ * It is asked whenever silence follows traffic, once: what a lost chip was sent last may
+ * already be in the counters when its last event is, and the kernel then sends no more.
+ * While hciDEV is down only the kernel's attempts to open it send anything.
+ */
+static int watch(int dev, const sigset_t *mask)
+{
+	static const unsigned char ask[4] = { 0x01, 0x01, 0x10, 0x00 };
+	struct sockaddr_hci addr = { .family = AF_BLUETOOTH, .dev = dev };
+	struct hci_filter filter = {
+		.type_mask = 1 << HCI_EVENT_PKT,
+		.event_mask = { 1 << EVT_HARDWARE_ERROR },
+	};
+	struct hci_dev_info di = { .dev_id = dev };
+	uint32_t evt = 0, sent = 0, up = 0;
+	time_t since = 0;
+	int asked = 0, traffic = 0, ret = -1;
+	int sock = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
+
+	if (sock < 0 || setsockopt(sock, SOL_HCI, HCI_FILTER, &filter, sizeof(filter)) < 0 ||
+	    bind(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+		perror("HCI socket, a lost chip will not be noticed");
+		while (!stop)
+			sigsuspend(mask);
+		ret = 0;
+	}
+
+	while (ret < 0) {
+		struct pollfd p = { .fd = sock, .events = POLLIN };
+		struct timespec wait = { .tv_sec = WATCH_S };
+		unsigned char ev[260];
+		int n = ppoll(&p, 1, &wait, mask);
+
+		if (stop) {
+			ret = 0;
+		} else if (n > 0) {
+			n = read(sock, ev, sizeof(ev));
+			if (n >= 4)
+				printf("lost: hardware error 0x%02x\n", ev[3]);
+			else
+				printf("lost: hci%d is gone\n", dev);
+			ret = 1;
+		} else if (n == 0 && ioctl(sock, HCIGETDEVINFO, &di) == 0) {
+			uint32_t tx = di.stat.cmd_tx + di.stat.acl_tx + di.stat.sco_tx;
+
+			if (di.stat.evt_rx != evt || (di.flags & 1) != up) {
+				/* Nothing but the answer to the question is no traffic */
+				traffic = up && (di.flags & 1) && !(asked && tx == sent + 1);
+				evt = di.stat.evt_rx;
+				up = di.flags & 1;
+				sent = tx;
+				since = 0;
+				asked = 0;
+			} else if (!traffic && tx == sent) {
+				continue;
+			} else if (!since) {
+				since = now();
+			} else if (now() - since >= SILENT_S) {
+				if (asked || !up) {
+					printf("lost: no answer\n");
+					ret = 1;
+				} else if (write(sock, ask, sizeof(ask)) < 0) {
+					perror("asking the chip");
+				}
+				sent = tx;
+				asked = 1;
+				traffic = 1;
+				since = now();
+			}
+		}
+	}
+	if (sock >= 0)
+		close(sock);
+	return ret;
+}
+
+int main(int argc, char **argv)
+{
+	struct sigaction sa = { .sa_handler = on_signal };
+	int mem, fd, opt, dev, tries = 0, disc = N_TTY, only_reset = 0;
+	const struct speed *speed = speeds;
+	const char *command = NULL;
+	volatile uint32_t *gpio;
+	sigset_t set, old;
+	size_t i;
+
+	while ((opt = getopt(argc, argv, "rx:")) != -1) {
+		if (opt == 'r')
+			only_reset = 1;
+		else if (opt == 'x')
+			command = optarg;
+		else
+			goto usage;
+	}
+	if (optind < argc) {
+		for (i = 0; i < sizeof(speeds) / sizeof(*speeds); i++)
+			if (speeds[i].baud == atoi(argv[optind]))
+				break;
+		if (i == sizeof(speeds) / sizeof(*speeds))
+			goto usage;
+		speed = &speeds[i];
+	}
+
+	mem = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
+	if (mem < 0) {
+		perror("/dev/mem");
+		return 1;
+	}
+	gpio = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, mem, GPIO_PHYS);
+	if (gpio == MAP_FAILED) {
+		perror("mmap");
 		return 1;
 	}
 
-	/* Signals only while waiting below, so that none is missed */
+	fd = open(TTY, O_RDWR | O_NOCTTY | O_CLOEXEC);
+	if (fd < 0) {
+		perror(TTY);
+		return 1;
+	}
+	/* Root may open it all the same: a second btbgb would reset the first one's chip */
+	if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+		fprintf(stderr, "btbgb is running already\n");
+		return 1;
+	}
+	if (ioctl(fd, TIOCEXCL) < 0) {
+		perror("TIOCEXCL");
+		return 1;
+	}
+	if (only_reset) {
+		chip_reset(gpio);
+		return 0;
+	}
+
+	/* Signals only while waiting in watch(), so that none is missed */
 	sigemptyset(&set);
 	sigaddset(&set, SIGINT);
 	sigaddset(&set, SIGTERM);
@@ -236,23 +411,33 @@ int main(int argc, char **argv)
 	sigaction(SIGINT, &sa, NULL);
 	sigaction(SIGTERM, &sa, NULL);
 	sigaction(SIGHUP, &sa, NULL);
+	signal(SIGCHLD, SIG_IGN);
+	setvbuf(stdout, NULL, _IOLBF, 0);
 
-	if (ioctl(fd, TIOCSETD, &disc) < 0 ||
-	    ioctl(fd, HCIUARTSETFLAGS, 1 << HCI_UART_VND_DETECT) < 0 ||
-	    ioctl(fd, HCIUARTSETPROTO, HCI_UART_H4) < 0) {
-		perror("HCI line discipline");
-		gpio[P3_OUTP_CLR] = BT_RST;
-		return 1;
-	}
-	printf("hci%d at %d baud%s\n", ioctl(fd, HCIUARTGETDEVICE, NULL), speed->baud,
-	       patched ? ", patched" : "");
-	fflush(stdout);
+	do {
+		dev = chip_start(fd, gpio, speed);
+		if (dev >= 0) {
+			tries = 0;
+			if (command)
+				run(command);
+			if (!watch(dev, &old))
+				stop = 1;
+		} else if (++tries == START_TRIES) {
+			stop = 1;
+		} else {
+			sleep(1);
+		}
+		ioctl(fd, TIOCSETD, &disc);
+		sigpending(&set);
+		if (sigismember(&set, SIGINT) || sigismember(&set, SIGTERM) ||
+		    sigismember(&set, SIGHUP))
+			stop = 1;
+	} while (!stop);
 
-	while (!stop)
-		sigsuspend(&old);
+	chip_reset(gpio);
+	return dev < 0;
 
-	disc = N_TTY;
-	ioctl(fd, TIOCSETD, &disc);
-	gpio[P3_OUTP_CLR] = BT_RST;
-	return 0;
+usage:
+	fprintf(stderr, "usage: btbgb [-r] [-x COMMAND] [115200|230400|460800|921600]\n");
+	return 1;
 }

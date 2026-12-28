@@ -27,7 +27,7 @@ here. No reflashing; `reboot` returns to Symbian.
 | USB host | OHCI (full speed) on the Fast-Port, switched to and from device mode by what is plugged in (`p1i-usbmode`, below); tested: SIMCom A7672E LTE modem (RNDIS + AT ports), 6.7 Mbit/s download |
 | Serial | 8250 console on UART6 (optional, needs soldering), UART5 |
 | Wi-Fi | Philips BGW200 (802.11b only): `wlan0`, scan, open and WPA2-PSK (CCMP) networks through `wpa_supplicant`; ~450 KB/s each way, ping ~4 ms; polling (below) |
-| Bluetooth | Philips BGB204 (Bluetooth 1.2) as `hci0`, started by hand with `btbgb`: music to Bluetooth headphones (A2DP) with BlueZ and bluez-alsa; experimental, no calls yet |
+| Bluetooth | Philips BGB204 (Bluetooth 1.2) as `hci0`, started by hand with `p1i-bt start`: music to Bluetooth headphones (A2DP) with BlueZ and bluez-alsa; experimental, no calls yet |
 
 Not yet: fast or interrupt-driven Memory Stick access, camera, the GSM
 baseband, and power management. The kernel does not initialise the display controller or the
@@ -45,12 +45,12 @@ panel itself, so it relies on starting from Symbian.
 | `rootfs/` | `inittab` (shells on `ttyS0` and `tty1`), `rcS`, `root/regdump.sh` |
 | `initramfs.list` | Initramfs entries that need root to create (`/dev/console`) |
 | `gpiod-multi.c`, `memdump.c`, `evdump.c`, `p1ikbd.c`, `dsptool.c`, `miccap.c` | One static multi-call binary: libgpiod tools, a `/dev/mem` dumper, an input-event viewer, the keypad daemon, audio DSP experiments, raw microphone capture |
-| `btbgb.c` | Starts the Bluetooth chip (Philips BGB204 on UART7) as `hci0`: reset, baud rate, firmware patch, line discipline; built on its own. Experimental, see NOTES-modem-audio.md 12.57 |
+| `btbgb.c` | Starts the Bluetooth chip (Philips BGB204 on UART7) as `hci0`: reset, baud rate, firmware patch, line discipline, restart when the chip is lost; built on its own. Experimental, see NOTES-modem-audio.md 12.57 to 12.59 |
 | `bgwtool.c` | WLAN (Philips BGW200 on SPI1) from user space, the reference for the kernel driver: firmware boot, Init, scan, connect, WPA2; built on its own, used by `rootfs/root/wlanboot.sh`; not usable while the `bgw200` driver has the module |
 | `initramfs-init.sh` | `/init`: switches to a Linux root on the Memory Stick (partition 2) if there is one, else runs the BusyBox system |
 | `mkdebian.sh` | Builds a minimal Debian armel root (sysvinit) as a tarball, on the PC |
 | `docker-build.sh`, `docker/` | The same builds in a container: only Docker needed on the PC |
-| `debian-overlay/` | Files `mkdebian.sh` adds to Debian: `p1i-usbmode` (Fast-Port USB device/host switch), `p1i-lte` (LTE modem network), `asound.conf` (ALSA's rate converter) |
+| `debian-overlay/` | Files `mkdebian.sh` adds to Debian: `p1i-usbmode` (Fast-Port USB device/host switch), `p1i-lte` (LTE modem network), `p1i-bt` (Bluetooth headphones), `asound.conf` (ALSA's rate converter) |
 | `capture.sh` | Runs a command on the phone's serial shell and saves the output on the PC |
 | `pc-usbnet.sh` | On the PC: addresses and NAT for the phone's USB network |
 | `sendfile.sh` | Copies a file from the PC to the phone over the serial shell (base64, md5-checked) |

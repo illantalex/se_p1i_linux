@@ -2346,8 +2346,39 @@ every reply.
 The chip stops within a byte. Patch 0126 switches it on together with CTS whenever the port has `CRTSCTS`, which
 `btbgb` sets. A song of 186 s at 921600 baud then played clean, by ear, without an overrun or a hardware error.
 
-Not shown: that the lost bytes caused the two lost adapters or the early gaps. `btbgb` still does not recover a lost
-adapter, and still starts at 460800 baud unless told otherwise.
+Not shown: that the lost bytes caused the two lost adapters or the early gaps. `btbgb` still starts at 460800 baud
+unless told otherwise. It recovers a lost adapter since 12.59.
+
+## 12.59 Bluetooth: one start script, and a lost chip comes back (2026-12-28)
+
+**`p1i-bt`** (`debian-overlay/usr/local/sbin/`): `start`, `connect`, `play FILE...`, `status`, `stop`. It starts
+`bluetoothd`, `bluealsa` and `btbgb`, and connects the paired headphones, 10 to 15 s in all. It contacts paired
+devices only. Nothing starts it at boot. Log: `/var/log/p1i-bt.log`. `play` sets the headphones to 44.1 or 48 kHz to
+suit each song, so nothing is converted.
+
+**Loudness** now sits in `bluealsa`, so it holds for every program, not just `mpg123`: its volume 11 of 127. Measured
+with a tone of -35.0 dBFS, decoded again from the SBC packets sent: 127 leaves it at -35.0, 11 gives -70.8, 8 gives
+-75.2 dBFS. So 11 is -35 to -36 dB (the tone is only 9 steps high there, so this is not exact). `bluealsa` keeps it for each
+device. The headphones' own volume is lowered to 110 if it is above. If either cannot be read back, `play` refuses.
+
+**A lost chip.** The chip restarts by itself, is back at 115200 baud without its patch, and the kernel's attempt to
+reset it goes out at the old speed. `btbgb` now watches `hci0` and starts the chip again after
+
+- a Hardware_Error event, or
+- silence: something was sent and no event came for 4 s, nor an answer to Read_Local_Version after that. The question
+  is asked once whenever traffic ends, since a dead chip's buffers fill before the next look at the counters.
+
+It then runs the command given with `-x`, here `p1i-bt connect`. Tested on kernel #255:
+
+| Fault | Noticed after | Headphones back after |
+|---|---|---|
+| Hardware_Error 0x20, put into the line discipline with `TIOCSTI` | 1 s | 13 s |
+| chip reset with its reset line, during playback of silence | 12 s | 21 s |
+| `bluetoothctl power off`, 13 s, `power on` | not taken for a loss | |
+
+Not tested: a real fault of the chip, and headphones that go out of reach. The music does not go on by itself: the
+player ends when its device disappears. `hciconfig hci0 noscan` of 12.57 is left out, since page scan made no
+difference by ear and the headphones need it to connect by themselves.
 
 ## 13. File map
 
@@ -2373,5 +2404,6 @@ adapter, and still starts at 460800 baud unless told otherwise.
 | `p1i_kernel/rootfs/root/opa.sh`, `p1imodem.c` | OPA/CAIF tools from before it, for experiments |
 | `p1i_kernel/rootfs/root/mic-loop.sh`, `opa-apf.sh`, `opa-profile.sh` | Microphone loop from Linux with this boot's callback (12.24) |
 | `p1i_kernel/linux/sound/arm/pnx4008-dsp.c` | Current ALSA/DSP ownership and capture/playback restrictions |
-| `p1i_kernel/btbgb.c` | Starts the Bluetooth chip as hci0 (12.57) |
+| `p1i_kernel/btbgb.c` | Starts the Bluetooth chip as hci0 and starts it again when it is lost (12.57, 12.59) |
+| `p1i_kernel/debian-overlay/usr/local/sbin/p1i-bt` | Bluetooth headphones: start, connect, play, stop (12.59) |
 | `p1i_kernel/dsptool.c`, `NOTES-dsp.md` | DSP tooling and shared-memory/message background |
