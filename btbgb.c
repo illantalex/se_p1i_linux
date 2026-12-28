@@ -5,7 +5,7 @@
  *   Pulses the chip's reset (BT_RST#, GPO_08), puts the HCI line discipline (H4) on
  *   /dev/ttyTX0 and stays until it is killed, which takes hci0 away again and leaves the chip
  *   in reset. The chip starts at 115200 and is told to change to SPEED, 460800 by default:
- *   at 921600 lpc32xx_hs loses received bytes now and then.
+ *   at 921600 lpc32xx_hs loses received bytes now and then without patch 0126.
  *   -r: only hold the chip in reset (its lowest consumption) and exit.
  *   If PATCH_FILE exists, the chip's firmware patch is loaded from it. That is Symbian's own
  *   PatchFile_2LLP_1_3_PatchId03.fdw (Z:\private\101F7989\HCI), for the BGB204 S02 only.

@@ -295,9 +295,10 @@
 
 		/*
 		 * UART7, a high-speed UART (13 MHz / 14 / n): the Bluetooth chip, a Philips
-		 * BGB204 (HCI over H4, 115200 baud after its reset). CTS is the UART's own;
-		 * RTS is GPO_22 (low = the phone is ready), and GPO_08 (BT_RST#, low = reset)
-		 * is left to user space. Its clock, 0x40004084, is on as Symbian leaves it.
+		 * BGB204 (HCI over H4, 115200 baud after its reset). CTS and
+		 * RTS (low = ready) are the UART's own; without flow control the RTS pin is
+		 * GPO_22. GPO_08 (BT_RST#, low = reset) is left to user space. The UART's
+		 * clock, 0x40004084, is on as Symbian leaves it.
 		 */
 		uart7: serial@4001c000 {
 			compatible = "nxp,lpc3220-hsuart";

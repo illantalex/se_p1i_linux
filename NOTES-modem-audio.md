@@ -2317,10 +2317,37 @@ Not the cause, by listening or by test: distance, page scan, 921600 baud by itse
 data rate, the radio (a PC read RSSI 0 and link quality 255), the way to the chip (900 KB without a wrong byte).
 The time the chip takes to acknowledge packets (mean 8 ms, now and then 150 ms) says nothing about what is heard.
 
-**Open.** At 921600 baud the receive FIFO overruns now and then (once in 3700 blocks of 252 bytes, never in 1650 at
+**Open.** (The overruns are solved, see 12.58.)
+At 921600 baud the receive FIFO overruns now and then (once in 3700 blocks of 252 bytes, never in 1650 at
 460800), and what follows is read as garbage. Twice the adapter was lost during music ("hardware error 0x20", then
 the chip was back at 115200); both times at 921600, a connection is likely but not shown. `btbgb` does not
 notice it. Also open: the phone's own address (now the chip's default), calls, sleep mode, the player.
+
+## 12.58 Bluetooth: no more lost bytes at 921600 baud (trial kernel #255, 2026-12-28)
+
+The receive overruns of 12.57 came from a missing pause signal. The UART's FIFO holds 64 bytes and interrupts at 32,
+which leaves about 0.34 ms at 921600 baud. The UART can drop RTS by itself when the FIFO fills, on the same pin as
+GPO_22: bit 18 of its control register (`HRTS_EN`) hands the pin over from the GPO, bits 20:19 set the level (8, 16,
+32, 48 bytes), bit 21 inverts it (low = ready, as the chip wants). This is in the LPC32x0 manual, table 465. Symbian
+left it on, with 32 bytes (register `0x0035E9D0`); Linux did not use it.
+
+Test at 921600 baud: 248 bytes written to the chip and read back, with the receive interrupt held off for 5 ms at
+every reply.
+
+| Kernel, RTS by the UART | Rounds | Damaged | Most bytes in the FIFO |
+|---|---|---|---|
+| #254, off | 53 | 53 | 64 |
+| #254, bits set by hand, 48 bytes | 517 | 0 | 49 |
+| #254, bits set by hand, 32 bytes | 506 | 0 | 33 |
+| #254, bits set by hand, 16 bytes | 470 | 0 | 17 |
+| #255, set by the driver, 48 bytes | 682 | 0 | 49 |
+| #255, interrupt not held off | 5925 | 0 | |
+
+The chip stops within a byte. Patch 0126 switches it on together with CTS whenever the port has `CRTSCTS`, which
+`btbgb` sets. A song of 186 s at 921600 baud then played clean, by ear, without an overrun or a hardware error.
+
+Not shown: that the lost bytes caused the two lost adapters or the early gaps. `btbgb` still does not recover a lost
+adapter, and still starts at 460800 baud unless told otherwise.
 
 ## 13. File map
 

@@ -1,0 +1,159 @@
+From a345203b7a1c9b0c84ea5a910c0bbc5db963e028 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Mon, 28 Dec 2026 20:21:38 +0100
+Subject: [PATCH] serial: lpc32xx_hs: let the receiver drop RTS by itself
+
+At 921600 baud the receive FIFO of 64 bytes, which interrupts at 32, leaves
+0.34 ms before data is lost, and RTS as a GPIO does not react to it. The
+UART can drop RTS by itself at a FIFO level: HRTS_EN hands it the pin that
+is a GPO otherwise.
+
+Switch that on together with CTS when CRTSCTS is set, at 48 bytes, and add
+throttle and unthrottle, which leave the data in the FIFO.
+
+With the receive interrupt held off for 5 ms at every reply of the P1i's
+Bluetooth chip, 53 of 53 blocks of 248 bytes were damaged before and none
+of 682 after.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ arch/arm/boot/dts/pnx4008-p1i.dts |  7 ++--
+ drivers/tty/serial/lpc32xx_hs.c   | 57 ++++++++++++++++++++++++++-----
+ 2 files changed, 52 insertions(+), 12 deletions(-)
+
+diff --git a/arch/arm/boot/dts/pnx4008-p1i.dts b/arch/arm/boot/dts/pnx4008-p1i.dts
+index 5f88509f0..fb49c2cd3 100755
+--- a/arch/arm/boot/dts/pnx4008-p1i.dts
++++ b/arch/arm/boot/dts/pnx4008-p1i.dts
+@@ -295,9 +295,10 @@ uart5: serial@40090000 {
+ 
+ 		/*
+ 		 * UART7, a high-speed UART (13 MHz / 14 / n): the Bluetooth chip, a Philips
+-		 * BGB204 (HCI over H4, 115200 baud after its reset). CTS is the UART's own;
+-		 * RTS is GPO_22 (low = the phone is ready), and GPO_08 (BT_RST#, low = reset)
+-		 * is left to user space. Its clock, 0x40004084, is on as Symbian leaves it.
++		 * BGB204 (HCI over H4, 115200 baud after its reset). CTS and
++		 * RTS (low = ready) are the UART's own; without flow control the RTS pin is
++		 * GPO_22. GPO_08 (BT_RST#, low = reset) is left to user space. The UART's
++		 * clock, 0x40004084, is on as Symbian leaves it.
+ 		 */
+ 		uart7: serial@4001c000 {
+ 			compatible = "nxp,lpc3220-hsuart";
+diff --git a/drivers/tty/serial/lpc32xx_hs.c b/drivers/tty/serial/lpc32xx_hs.c
+index 3e133be27..5f06d33d3 100644
+--- a/drivers/tty/serial/lpc32xx_hs.c
++++ b/drivers/tty/serial/lpc32xx_hs.c
+@@ -87,8 +87,8 @@
+ 
+ struct lpc32xx_hsuart_port {
+ 	struct uart_port port;
+-	struct gpio_desc *rts;	/* the receiver's flow control, not a pin of the UART */
+-	bool has_cts;		/* U7_HCTS is wired */
++	struct gpio_desc *rts;	/* the GPO that shares its pin with Un_HRTS */
++	bool has_rtscts;	/* Un_HRTS and Un_HCTS are wired */
+ };
+ 
+ #define FIFO_READ_LIMIT 128
+@@ -383,7 +383,10 @@ static void serial_lpc32xx_set_mctrl(struct uart_port *port,
+ {
+ 	struct lpc32xx_hsuart_port *p = container_of(port, struct lpc32xx_hsuart_port, port);
+ 
+-	/* The HS UARTs have no such signals of their own; RTS may be a GPIO */
++	/*
++	 * Without hardware flow control the RTS pin is a GPO. With it, HRTS_EN hands
++	 * the pin to the receiver and this has no effect.
++	 */
+ 	gpiod_set_value(p->rts, !!(mctrl & TIOCM_RTS));
+ }
+ 
+@@ -428,6 +431,35 @@ static void serial_lpc32xx_stop_rx(struct uart_port *port)
+ 		LPC32XX_HSU_FE_INT), LPC32XX_HSUART_IIR(port->membase));
+ }
+ 
++/*
++ * With hardware flow control: leave the data in the FIFO, which then drops RTS.
++ * port->lock is not held.
++ */
++static void serial_lpc32xx_throttle(struct uart_port *port)
++{
++	unsigned long flags;
++	u32 tmp;
++
++	spin_lock_irqsave(&port->lock, flags);
++	tmp = readl(LPC32XX_HSUART_CTRL(port->membase));
++	tmp &= ~LPC32XX_HSU_RX_INT_EN;
++	writel(tmp, LPC32XX_HSUART_CTRL(port->membase));
++	spin_unlock_irqrestore(&port->lock, flags);
++}
++
++/* port->lock is not held.  */
++static void serial_lpc32xx_unthrottle(struct uart_port *port)
++{
++	unsigned long flags;
++	u32 tmp;
++
++	spin_lock_irqsave(&port->lock, flags);
++	tmp = readl(LPC32XX_HSUART_CTRL(port->membase));
++	tmp |= LPC32XX_HSU_RX_INT_EN;
++	writel(tmp, LPC32XX_HSUART_CTRL(port->membase));
++	spin_unlock_irqrestore(&port->lock, flags);
++}
++
+ /* port->lock is not held.  */
+ static void serial_lpc32xx_break_ctl(struct uart_port *port,
+ 				     int break_state)
+@@ -517,7 +549,7 @@ static void serial_lpc32xx_set_termios(struct uart_port *port,
+ 	termios->c_cflag |= CS8;
+ 
+ 	termios->c_cflag &= ~(HUPCL | CMSPAR | CLOCAL);
+-	if (!p->has_cts)
++	if (!p->has_rtscts)
+ 		termios->c_cflag &= ~CRTSCTS;
+ 
+ 	baud = uart_get_baud_rate(port, termios, old, 0,
+@@ -533,15 +565,20 @@ static void serial_lpc32xx_set_termios(struct uart_port *port,
+ 		tmp &= ~(LPC32XX_HSU_RX_INT_EN | LPC32XX_HSU_ERR_INT_EN);
+ 	else
+ 		tmp |= LPC32XX_HSU_RX_INT_EN | LPC32XX_HSU_ERR_INT_EN;
+-	/* The transmitter waits for CTS by itself */
+-	tmp &= ~(LPC32XX_HSU_HCTS_EN | LPC32XX_HSU_HCTS_INV);
++	/*
++	 * The transmitter waits for CTS by itself, and the receiver drops RTS by itself
++	 * once its 64 byte FIFO holds 48 bytes, however late the interrupt is served.
++	 */
++	tmp &= ~(LPC32XX_HSU_HCTS_EN | LPC32XX_HSU_HCTS_INV | LPC32XX_HSU_HRTS_EN |
++		 LPC32XX_HSU_HRTS_INV | LPC32XX_HSU_HRTS_TRIG_48B);
+ 	if (termios->c_cflag & CRTSCTS)
+-		tmp |= LPC32XX_HSU_HCTS_EN | LPC32XX_HSU_HCTS_INV;
++		tmp |= LPC32XX_HSU_HCTS_EN | LPC32XX_HSU_HCTS_INV | LPC32XX_HSU_HRTS_EN |
++		       LPC32XX_HSU_HRTS_INV | LPC32XX_HSU_HRTS_TRIG_48B;
+ 	writel(tmp, LPC32XX_HSUART_CTRL(port->membase));
+ 
+ 	port->status &= ~(UPSTAT_AUTOCTS | UPSTAT_AUTORTS);
+ 	if (termios->c_cflag & CRTSCTS)
+-		port->status |= UPSTAT_AUTOCTS;
++		port->status |= UPSTAT_AUTOCTS | UPSTAT_AUTORTS;
+ 
+ 	writel(quot, LPC32XX_HSUART_RATE(port->membase));
+ 
+@@ -635,6 +672,8 @@ static const struct uart_ops serial_lpc32xx_pops = {
+ 	.stop_tx	= serial_lpc32xx_stop_tx,
+ 	.start_tx	= serial_lpc32xx_start_tx,
+ 	.stop_rx	= serial_lpc32xx_stop_rx,
++	.throttle	= serial_lpc32xx_throttle,
++	.unthrottle	= serial_lpc32xx_unthrottle,
+ 	.break_ctl	= serial_lpc32xx_break_ctl,
+ 	.startup	= serial_lpc32xx_startup,
+ 	.shutdown	= serial_lpc32xx_shutdown,
+@@ -674,7 +713,7 @@ static int serial_hs_lpc32xx_probe(struct platform_device *pdev)
+ 	p->port.mapbase = res->start;
+ 	p->port.membase = NULL;
+ 
+-	p->has_cts = of_property_read_bool(pdev->dev.of_node, "uart-has-rtscts");
++	p->has_rtscts = of_property_read_bool(pdev->dev.of_node, "uart-has-rtscts");
+ 	p->rts = devm_gpiod_get_optional(&pdev->dev, "rts", GPIOD_OUT_LOW);
+ 	if (IS_ERR(p->rts))
+ 		return dev_err_probe(&pdev->dev, PTR_ERR(p->rts), "no RTS GPIO\n");
+-- 
+2.53.0
+
