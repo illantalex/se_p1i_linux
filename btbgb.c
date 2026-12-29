@@ -2,7 +2,7 @@
  * btbgb.c -- start the P1i's Bluetooth chip (a Philips BGB204 on UART7) as hci0
  *
  * Usage: btbgb [-o] [-x COMMAND] [SPEED]
- *   Pulses the chip's reset (BT_RST#, GPO_08), puts the HCI line discipline (H4) on
+ *   Resets the chip (if need be by BT_RST#, GPO_08), puts the HCI line discipline (H4) on
  *   /dev/ttyTX0 and stays until it is killed, which takes hci0 away again and switches the
  *   chip off. The chip starts at 115200 and is told to change to SPEED, 460800 by default:
  *   at 921600 lpc32xx_hs loses received bytes now and then without patch 0126.
@@ -18,12 +18,13 @@
  * The chip can restart by itself ("hardware error 0x20"). It is then back at 115200 baud and
  * without its patch, so the kernel's own attempt to reset it cannot reach it.
  *
- * "Off" is a chip that runs and leaves the air to the Wi-Fi chip, as Symbian does it. Fresh from
- * its reset, or held in it, it keeps the Wi-Fi chip from sending: that one then finds networks
- * but joins none. This outlasts a warm restart.
+ * Fresh from its reset, or held in it, the chip keeps the Wi-Fi chip from sending: that one then
+ * finds networks but joins none. So the chip is told to share the air, and "off" is a chip that
+ * runs and shares it, as under Symbian. A warm restart does not change the chip's state.
  */
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <net/if.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -199,43 +200,87 @@ static int hci_cmd(int fd, unsigned int op, int param, speed_t code)
 	return ev[6];
 }
 
-/* Pulse the chip's reset; it is then at 115200 baud, and so is the UART */
-static int chip_reset(int fd, volatile uint32_t *gpio)
+/* Take the Wi-Fi interface down, or up again if it was up before */
+static void wifi(int up)
 {
-	gpio[P3_OUTP_CLR] = BT_RST;
+	static int was_up;
+	struct ifreq ifr = { .ifr_name = "wlan0" };
+	int sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+
+	if (sock < 0)
+		return;
+	if (ioctl(sock, SIOCGIFFLAGS, &ifr) == 0) {
+		if (!up && (ifr.ifr_flags & IFF_UP)) {
+			was_up = 1;
+			ifr.ifr_flags &= ~IFF_UP;
+			ioctl(sock, SIOCSIFFLAGS, &ifr);
+		} else if (up && was_up) {
+			was_up = 0;
+			ifr.ifr_flags |= IFF_UP;
+			ioctl(sock, SIOCSIFFLAGS, &ifr);
+			printf("Wi-Fi restarted\n");
+		}
+	}
+	close(sock);
+}
+
+/*
+ * Bring the chip to 115200 baud, just reset. With PULSE, or if it does not answer there, by its
+ * reset line. It then blocks Wi-Fi until chip_share(), which can hang that chip: so wlan0 goes
+ * down before, and the caller brings it up again.
+ */
+static int chip_reset(int fd, volatile uint32_t *gpio, int pulse)
+{
 	if (set_speed(fd, B115200) < 0) {
 		perror("tcsetattr");
 		return -1;
 	}
+	tcflush(fd, TCIOFLUSH);
+	if (!pulse && hci_cmd(fd, 0x0c03, -1, 0) == 0)
+		return 0;
+
+	wifi(0);
+	gpio[P3_OUTP_CLR] = BT_RST;
 	usleep(50000);
 	gpio[P3_OUTP_SET] = BT_RST;
 	usleep(700000);
 	tcflush(fd, TCIOFLUSH);
-	return 0;
+	return hci_cmd(fd, 0x0c03, -1, 0) ? -1 : 0;
 }
 
-/* What Symbian sends when Bluetooth is switched off */
-static int chip_off(int fd, volatile uint32_t *gpio)
+/*
+ * Share the air with the Wi-Fi chip, as Symbian does whenever the chip runs. The chip refuses
+ * this (0x0c) once there is a connection. 0xfc4e goes with it, its meaning is unknown.
+ */
+static int chip_share(int fd)
 {
-	if (chip_reset(fd, gpio) < 0 ||
-	    hci_cmd(fd, 0x0c03, -1, 0) ||	/* Reset */
-	    hci_cmd(fd, 0xfc4a, 0x01, 0) ||	/* share the air with the Wi-Fi chip */
-	    hci_cmd(fd, 0xfc4e, 0x0f, 0) ||	/* goes with it, meaning unknown */
-	    hci_cmd(fd, 0x0c1a, 0x00, 0)) {	/* Write_Scan_Enable: none */
-		fprintf(stderr, "the chip is not switched off properly, Wi-Fi may not connect\n");
-		return -1;
-	}
-	return 0;
+	return hci_cmd(fd, 0xfc4a, 0x01, 0) || hci_cmd(fd, 0xfc4e, 0x0f, 0);
 }
 
-/* Reset the chip, bring it to SPEED, patch it and make it hciN; N, or -1 */
-static int chip_start(int fd, volatile uint32_t *gpio, const struct speed *speed)
+/* What Symbian sends when Bluetooth is switched off. SPEED is the chip's, if known */
+static int chip_off(int fd, volatile uint32_t *gpio, const struct speed *speed)
+{
+	int ret;
+
+	if (speed && set_speed(fd, speed->code) == 0) {
+		tcflush(fd, TCIOFLUSH);
+		hci_cmd(fd, 0xfc09, 0x02, B115200);
+	}
+	ret = chip_reset(fd, gpio, 0) < 0 || chip_share(fd) ||
+	      hci_cmd(fd, 0x0c1a, 0x00, 0);	/* Write_Scan_Enable: none */
+	if (ret)
+		fprintf(stderr, "the chip is not switched off properly, Wi-Fi may not connect\n");
+	wifi(1);
+	return ret ? -1 : 0;
+}
+
+/* Bring the chip to SPEED, patch it and make it hciN; N, or -1 */
+static int chip_setup(int fd, const struct speed *speed)
 {
 	int ret, dev, patched, disc = N_HCI;
 
-	if (chip_reset(fd, gpio) < 0)
-		return -1;
-
+	if (chip_share(fd))
+		fprintf(stderr, "the chip does not share the air, Wi-Fi will not work\n");
 	if (speed->code != B115200) {
 		ret = hci_cmd(fd, 0xfc09, speed->param, speed->code);
 		if (ret) {
@@ -369,7 +414,7 @@ static int watch(int dev, const sigset_t *mask)
 int main(int argc, char **argv)
 {
 	struct sigaction sa = { .sa_handler = on_signal };
-	int mem, fd, opt, dev, tries = 0, disc = N_TTY, only_off = 0;
+	int mem, fd, opt, dev, tries = 0, pulse = 0, disc = N_TTY, only_off = 0;
 	const struct speed *speed = speeds;
 	const char *command = NULL;
 	volatile uint32_t *gpio;
@@ -419,7 +464,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	if (only_off)
-		return chip_off(fd, gpio) < 0;
+		return chip_off(fd, gpio, NULL) < 0;
 
 	/* Signals only while waiting in watch(), so that none is missed */
 	sigemptyset(&set);
@@ -434,7 +479,9 @@ int main(int argc, char **argv)
 	setvbuf(stdout, NULL, _IOLBF, 0);
 
 	do {
-		dev = chip_start(fd, gpio, speed);
+		dev = chip_reset(fd, gpio, pulse) < 0 ? -1 : chip_setup(fd, speed);
+		wifi(1);
+		pulse = 1;	/* from now on only a lost or refusing chip comes here again */
 		if (dev >= 0) {
 			tries = 0;
 			if (command)
@@ -453,7 +500,7 @@ int main(int argc, char **argv)
 			stop = 1;
 	} while (!stop);
 
-	return chip_off(fd, gpio) < 0 || dev < 0;
+	return chip_off(fd, gpio, dev < 0 ? NULL : speed) < 0 || dev < 0;
 
 usage:
 	fprintf(stderr, "usage: btbgb [-o] [-x COMMAND] [115200|230400|460800|921600]\n");

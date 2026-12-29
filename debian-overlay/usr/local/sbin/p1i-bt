@@ -1,11 +1,11 @@
 #!/bin/sh
 # p1i-bt -- Bluetooth headphones on the P1i
 #
-#   p1i-bt start          start the chip and the programs, connect the headphones; Wi-Fi goes off
+#   p1i-bt start          start the chip and the programs, connect the headphones
 #   p1i-bt connect        connect them again (btbgb calls it after each start of the chip)
 #   p1i-bt play FILE...   play MP3 files on them, each at its own sample rate
 #   p1i-bt status
-#   p1i-bt stop           stop all of it and switch the chip off; Wi-Fi comes back
+#   p1i-bt stop           stop all of it and switch the chip off
 #
 # Only devices that are paired already are contacted, never others nearby: pair with btmgmt,
 # see NOTES-modem-audio.md 12.57. That and the settings below: 12.57 to 12.59.
@@ -15,7 +15,6 @@ SPEED=460800
 LEVEL=11
 OWN_MAX=110
 LOG=/var/log/p1i-bt.log
-WLAN=/run/p1i-bt.wlan	# there while Wi-Fi is off because of this script
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 # Without bluetoothd bluetoothctl waits for it for ever
@@ -48,34 +47,23 @@ quiet() {
 	[ "${own:-0}" -le $OWN_MAX ]
 }
 
-# Wi-Fi cannot send while Bluetooth is on, and its module hangs if it stays up meanwhile
-wifi_off() {
-	ip link show wlan0 up 2>/dev/null | grep -q . || return
-	ip link set wlan0 down
-	: > $WLAN
-	echo "Wi-Fi is off until p1i-bt stop"
-}
-
-# wpa_supplicant joins by itself; the DHCP client then sets address and route again
-wifi_back() {
-	[ -e $WLAN ] || return
-	rm $WLAN
-	ip link set wlan0 up
+# When btbgb had to restart Wi-Fi: once it has joined, let the DHCP client set the routes again
+wifi_renew() {
 	n=0
-	while [ $((n += 1)) -le 15 ]; do
+	while [ $((n += 1)) -le 20 ]; do
+		if [ "$(cat /sys/class/net/wlan0/carrier 2>/dev/null)" = 1 ]; then
+			pkill -USR1 -f 'udhcpc -i wlan0'
+			return
+		fi
 		sleep 1
-		[ "$(cat /sys/class/net/wlan0/carrier 2>/dev/null)" = 1 ] || continue
-		pkill -USR1 -f 'udhcpc -i wlan0'
-		echo "Wi-Fi is back"
-		return
 	done
-	echo "Wi-Fi is on, but not connected"
 }
 
 # In a subshell, so that the lock ends with it
 connect() (
 	exec 9>/run/p1i-bt.lock
 	flock -n 9 || { echo "connecting already"; return 0; }
+	wifi_renew >/dev/null 2>&1 9>&- &
 	n=0
 	until btctl 5 show | grep -q "Powered: yes"; do
 		[ $((n += 1)) -le 15 ] || { echo "no Bluetooth adapter"; return 1; }
@@ -104,7 +92,6 @@ start() {
 		connect
 		return
 	fi
-	wifi_off
 	pidof bluetoothd >/dev/null || setsid /usr/libexec/bluetooth/bluetoothd -n -E >/dev/null 2>&1 &
 	pidof bluealsa >/dev/null || setsid bluealsa -p a2dp-source --sbc-quality=medium \
 		--initial-volume=5 >/dev/null 2>&1 &
@@ -159,10 +146,9 @@ stop() {
 		[ $((n += 1)) -le 20 ] || { echo "btbgb does not end"; return 1; }
 		sleep 1
 	done
-	# Again, in case btbgb was not running or was killed: a chip not switched off blocks Wi-Fi
-	btbgb -o || return
-	echo "off"
-	wifi_back
+	# Again, in case btbgb was not running or was killed: a chip just reset blocks Wi-Fi
+	btbgb -o && echo "off"
+	wifi_renew >/dev/null 2>&1 &
 }
 
 case $1 in
