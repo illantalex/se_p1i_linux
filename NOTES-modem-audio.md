@@ -2456,7 +2456,24 @@ without a download); the sound programs get the CPU too late. `p1i-bt` now start
 The same song with this version, the download running throughout (about 165 KB/s) and the small programs with a line to
 the card every 10 s: no gaps by ear. At most 64 ms late, apart from the very last packet at the song's end.
 
-Open: other players (fbshell) have to ask for the priority themselves.
+Other players have to ask for the priority themselves; fbshell's music player and tracker do.
+
+BlueALSA is no sound card: a player reaches the headphones only by an ALSA device, and their volume by `bluealsa-cli`.
+The device `bluealsa` changes the sample rate and the channels on the connection for a sound that has others (A2DP
+Close, Set Configuration, Open). The JLab headphones reconnected at that, then only the left one played, or their music channel
+was gone while the rest of the connection stayed, and "connect" then did nothing. So `asound.conf` has the device
+`btheadphones`, fixed at 48 kHz and stereo, and `p1i-bt connect` starts over in that case. With the rate alone fixed, mono
+MP3s still did it, and BlueALSA's volume was left at 16 on the left and 0 on the right; with both fixed, a recording of
+mono, 8 kHz and 44.1 kHz files shows only Start and Suspend. Cost of converting 44.1 to 48 kHz, in
+CPU: ALSA's `linear` 8 %, mpg123 `NtoM` 5 % (coarser), mpg123 `dirty` 29 %, ALSA `speexrate` 50 %; mpg123's default,
+`fine`, is slower than real time, which may also explain gaps heard on 2026-12-28.
+
+**Open: a loss of the headphones, seen once** (2026-12-29 ~13:48, by the user, between closing Music and playing in
+Tracker; back by themselves about 28 s after Tracker was opened). It did not come back in a repeat of the same steps, and
+the connection then held for over an hour, mostly idle. The reason is unknown: nothing recorded it. So `btbgb` now
+prints each connection's start and end with the time and the HCI reason to `/var/log/p1i-bt.log` (the log before it is
+kept as `.1`): 0x08 = the headphones are no longer heard, 0x13 = they ended it. 0x13 is also what a disconnection by
+`bluetoothd` gives, since it closes the channels first and the headphones then hang up (tested).
 
 ## 13. File map
 

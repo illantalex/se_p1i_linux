@@ -6,7 +6,8 @@
  *   /dev/ttyTX0 and stays until it is killed, which takes hci0 away again and switches the
  *   chip off. The chip starts at 115200 and is told to change to SPEED, 460800 by default:
  *   at 921600 lpc32xx_hs loses received bytes now and then without patch 0126.
- *   While it stays it watches for a lost chip and starts it again, as a new hci0.
+ *   While it stays it watches for a lost chip and starts it again, as a new hci0. It also
+ *   prints each connection and why it ended.
  *   -x: run COMMAND with sh in the background each time hci0 is there.
  *   -o: only switch the chip off and exit.
  *   If PATCH_FILE exists, the chip's firmware patch is loaded from it. That is Symbian's own
@@ -60,6 +61,8 @@
 #define HCI_FILTER		2
 #define HCIGETDEVINFO		_IOR('H', 211, int)
 #define HCI_EVENT_PKT		4
+#define EVT_CONN_COMPLETE	0x03
+#define EVT_DISCONN_COMPLETE	0x05
 #define EVT_HARDWARE_ERROR	0x10
 
 struct sockaddr_hci {
@@ -333,6 +336,33 @@ static time_t now(void)
 }
 
 /*
+ * Print a connection's start or end with the time; the reasons are those of the HCI errors.
+ * "By the other side" is also what comes when bluetoothd disconnects: it closes the channels
+ * first, and the headphones then end the connection.
+ */
+static void print_link(const unsigned char *ev, int len)
+{
+	const char *why = "";
+	time_t t = time(NULL);
+	char when[20];
+
+	if (len < 7 || ev[3])
+		return;
+	strftime(when, sizeof(when), "%F %T", localtime(&t));
+	if (ev[1] == EVT_CONN_COMPLETE) {
+		printf("%s connected\n", when);
+		return;
+	}
+	if (ev[6] == 0x08)
+		why = ", the other side is no longer heard";
+	else if (ev[6] >= 0x13 && ev[6] <= 0x15)
+		why = ", by the other side";
+	else if (ev[6] == 0x16)
+		why = ", by the phone";
+	printf("%s disconnected: reason 0x%02x%s\n", when, ev[6], why);
+}
+
+/*
  * Wait until a signal comes (0) or the chip of hciDEV is lost (1). Lost is a Hardware_Error
  * event, or a chip that is sent something and stays silent. Silence alone can be a peer out
  * of reach, whose packets are not acknowledged, so the chip is asked for its version first.
@@ -346,7 +376,8 @@ static int watch(int dev, const sigset_t *mask)
 	struct sockaddr_hci addr = { .family = AF_BLUETOOTH, .dev = dev };
 	struct hci_filter filter = {
 		.type_mask = 1 << HCI_EVENT_PKT,
-		.event_mask = { 1 << EVT_HARDWARE_ERROR },
+		.event_mask = { 1 << EVT_CONN_COMPLETE | 1 << EVT_DISCONN_COMPLETE |
+				1 << EVT_HARDWARE_ERROR },
 	};
 	struct hci_dev_info di = { .dev_id = dev };
 	uint32_t evt = 0, sent = 0, up = 0;
@@ -372,6 +403,10 @@ static int watch(int dev, const sigset_t *mask)
 			ret = 0;
 		} else if (n > 0) {
 			n = read(sock, ev, sizeof(ev));
+			if (n >= 4 && ev[1] != EVT_HARDWARE_ERROR) {
+				print_link(ev, n);
+				continue;
+			}
 			if (n >= 4)
 				printf("lost: hardware error 0x%02x\n", ev[3]);
 			else

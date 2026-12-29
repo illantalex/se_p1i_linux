@@ -50,7 +50,7 @@ panel itself, so it relies on starting from Symbian.
 | `initramfs-init.sh` | `/init`: switches to a Linux root on the Memory Stick (partition 2) if there is one, else runs the BusyBox system |
 | `mkdebian.sh` | Builds a minimal Debian armel root (sysvinit) as a tarball, on the PC |
 | `docker-build.sh`, `docker/` | The same builds in a container: only Docker needed on the PC |
-| `debian-overlay/` | Files `mkdebian.sh` adds to Debian: `p1i-usbmode` (Fast-Port USB device/host switch), `p1i-lte` (LTE modem network), `p1i-bt` (Bluetooth headphones), `asound.conf` (ALSA's rate converter) |
+| `debian-overlay/` | Files `mkdebian.sh` adds to Debian: `p1i-usbmode` (Fast-Port USB device/host switch), `p1i-lte` (LTE modem network), `p1i-bt` (Bluetooth headphones), `asound.conf` (ALSA's rate converter, the device for Bluetooth headphones) |
 | `capture.sh` | Runs a command on the phone's serial shell and saves the output on the PC |
 | `pc-usbnet.sh` | On the PC: addresses and NAT for the phone's USB network |
 | `sendfile.sh` | Copies a file from the PC to the phone over the serial shell (base64, md5-checked) |

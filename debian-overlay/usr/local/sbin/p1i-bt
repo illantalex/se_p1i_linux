@@ -3,7 +3,7 @@
 #
 #   p1i-bt start          start the chip and the programs, connect the headphones
 #   p1i-bt connect        connect them again (btbgb calls it after each start of the chip)
-#   p1i-bt play FILE...   play MP3 files on them, each at its own sample rate
+#   p1i-bt play FILE...   play MP3 files on them
 #   p1i-bt status
 #   p1i-bt stop           stop all of it and switch the chip off
 #
@@ -79,7 +79,8 @@ connect() (
 			[ -n "$(pcm)" ] || btctl 14 connect "$a" >/dev/null 9>&-
 			sleep 2
 			p=$(pcm)
-			[ -n "$p" ] || continue
+			# Connected, but without the channel for music, "connect" does nothing: start over
+			[ -n "$p" ] || { btctl 8 disconnect "$a" >/dev/null 9>&-; sleep 1; continue; }
 			quiet "$p" || { echo "connected, but the volume cannot be set"; return 1; }
 			echo "connected, level $LEVEL, the headphones' own volume ${own:-unknown}"
 			return 0
@@ -99,6 +100,8 @@ start() {
 	pidof bluealsa >/dev/null || setsid bluealsa -p a2dp-source --sbc-quality=medium \
 		--initial-volume=5 --io-rt-priority=$PRIO >/dev/null 2>&1 &
 	sleep 1
+	# The last one stays: it says when and why connections ended
+	[ ! -f $LOG ] || mv $LOG $LOG.1
 	echo "--- $(date '+%F %T') start" > $LOG
 	setsid btbgb -x "p1i-bt connect 2>&1 | sed 's/^/p1i-bt: /' >>$LOG" $SPEED >> $LOG 2>&1 &
 	echo "starting, the headphones have to be on"
@@ -117,16 +120,11 @@ play() {
 	for f in "$@"; do
 		p=$(pcm)
 		[ -n "$p" ] || { echo "the headphones are gone"; return 1; }
-		rate=$(mpg123 -t -n 1 -v "$f" 2>&1 | grep -oE '(44100|48000)' | head -1)
-		if [ -n "$rate" ] && ! bluealsa-cli info "$p" | grep -q "Sampling: $rate"; then
-			bluealsa-cli codec -s "$rate" "$p" SBC || echo "no $rate Hz, mpg123 converts"
-			sleep 1
-			p=$(pcm)
-		fi
 		quiet "$p" || { echo "the volume cannot be set, not playing"; return 1; }
-		a=$(echo "$p" | sed -n 's/.*dev_\([0-9A-F_]*\).*/\1/p' | tr _ :)
+		# This device, from asound.conf, leaves the connection at 48 kHz and converts for little
+		# CPU; mpg123's own converter needs more than the whole CPU
 		echo "$f"
-		chrt -f $PRIO mpg123 -q -o alsa -a "bluealsa:DEV=$a,PROFILE=a2dp" "$f" 2>>$LOG || return 1
+		chrt -f $PRIO mpg123 -q -o alsa -a btheadphones "$f" 2>>$LOG || return 1
 	done
 }
 
