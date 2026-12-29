@@ -2282,7 +2282,7 @@ Its PCM lines for call audio go to the DSP's PCM2 port and are not tried yet (it
 | `0xFC0F` | firmware version as text |
 | `0xFC09` | baud rate: 0x20 = 921600, 0x00 = 460800, 0x01 = 230400, 0x02 = 115200; answered at the new one |
 | `0xFD14` | firmware patch: block number, up to 254 bytes; the last block is 0xFF. Survives HCI_Reset, not the reset pin; the HCI revision goes from 1f98 to 2a98 |
-| `0xFC4A 01` | seems to share the air with the Wi-Fi chip; here it stops all Bluetooth traffic at once. Do not send it |
+| `0xFC4A 01` | share the air with the Wi-Fi chip: stops all Bluetooth traffic at once. Only for switching off, see 12.60 |
 
 The patch is Symbian's `PatchFile_2LLP_1_3_PatchId03.fdw`; it is not in this repository. The `.ofs` settings files
 next to it are for firmware 1.0 and 1.2, not for this chip's 1.3.
@@ -2379,6 +2379,38 @@ It then runs the command given with `-x`, here `p1i-bt connect`. Tested on kerne
 Not tested: a real fault of the chip, and headphones that go out of reach. The music does not go on by itself: the
 player ends when its device disappears. `hciconfig hci0 noscan` of 12.57 is left out, since page scan made no
 difference by ear and the headphones need it to connect by themselves.
+
+## 12.60 Bluetooth off has to be told to the chip, or Wi-Fi stops working (2026-12-29)
+
+After an evening with Bluetooth and a warm restart into #252, Wi-Fi found the access point (-21 dBm) and could not
+join it: the BGW200 stayed at state 0x20, "no transmit done", then 0x07, and the access point saw nothing. Neither a
+restart of the access point nor taking `wlan0` down and up helped, only a cold start through Symbian.
+
+The two radio chips share the air. The BGB204 keeps the BGW200 from sending when it is fresh from its reset, and also
+while it is held in reset, which is how `btbgb` used to leave it. When Symbian switches Bluetooth off, `erihci.dll`
+sends `0xFC4A 01`, `0xFC4E 0F` (meaning unknown) and Write_Scan_Enable 0. Measured on #252, joining anew each time:
+
+| Bluetooth chip | Joined |
+|---|---|
+| as Symbian left it | yes, after 3 s |
+| reset pulse and HCI_Reset | no, 2 of 2 (16 s each) |
+| held in reset | no, 1 of 1 |
+| reset pulse, HCI_Reset and the three commands | yes, 3 of 3, after 3 to 5 s, once with the patch loaded |
+
+So `0xFC4A 01` belongs to "off". During music it silences Bluetooth (12.57), which then waits for the Wi-Fi chip.
+`btbgb` now ends with this sequence instead of holding the chip in reset; `btbgb -o` does only that, and
+`p1i-bt stop` calls it as well.
+
+On trial kernel #255 with the new `btbgb`: joined after 2 s, then `p1i-bt start`, which connected the headphones, then
+`p1i-bt stop`; joined anew after 5 s, 5 of 5 pings answered. While Bluetooth is on, Wi-Fi is dead: 0 of 5 pings,
+although `wpa_supplicant` still says COMPLETED. Left up meanwhile, the BGW200 hangs ("module does not wake up") and
+stays dead after `p1i-bt stop` until `wlan0` goes down and up. So `p1i-bt start` now takes `wlan0` down if it is up, and
+`stop` brings it back and has the DHCP client renew: address, routes and pings are there again, also with `btbgb`
+killed in between.
+
+Open: using both at the same time. Symbian sends `0xFC4A` and `0xFC4E` at the start of Bluetooth too (function
+`0xF82EC17A`), so it probably shares the air during use; here `0xFC4A 01` stopped the music while the Wi-Fi chip was off.
+Also open: the consumption of the chip in this state. Symbian's idle chip has its RTS high (GPI bit 22), ours low, so it may sleep less deeply.
 
 ## 13. File map
 

@@ -1,14 +1,14 @@
 /*
  * btbgb.c -- start the P1i's Bluetooth chip (a Philips BGB204 on UART7) as hci0
  *
- * Usage: btbgb [-r] [-x COMMAND] [SPEED]
+ * Usage: btbgb [-o] [-x COMMAND] [SPEED]
  *   Pulses the chip's reset (BT_RST#, GPO_08), puts the HCI line discipline (H4) on
- *   /dev/ttyTX0 and stays until it is killed, which takes hci0 away again and leaves the chip
- *   in reset. The chip starts at 115200 and is told to change to SPEED, 460800 by default:
+ *   /dev/ttyTX0 and stays until it is killed, which takes hci0 away again and switches the
+ *   chip off. The chip starts at 115200 and is told to change to SPEED, 460800 by default:
  *   at 921600 lpc32xx_hs loses received bytes now and then without patch 0126.
  *   While it stays it watches for a lost chip and starts it again, as a new hci0.
  *   -x: run COMMAND with sh in the background each time hci0 is there.
- *   -r: only hold the chip in reset (its lowest consumption) and exit.
+ *   -o: only switch the chip off and exit.
  *   If PATCH_FILE exists, the chip's firmware patch is loaded from it. That is Symbian's own
  *   PatchFile_2LLP_1_3_PatchId03.fdw (Z:\private\101F7989\HCI), for the BGB204 S02 only.
  *
@@ -17,6 +17,10 @@
  *
  * The chip can restart by itself ("hardware error 0x20"). It is then back at 115200 baud and
  * without its patch, so the kernel's own attempt to reset it cannot reach it.
+ *
+ * "Off" is a chip that runs and leaves the air to the Wi-Fi chip, as Symbian does it. Fresh from
+ * its reset, or held in it, it keeps the Wi-Fi chip from sending: that one then finds networks
+ * but joins none. This outlasts a warm restart.
  */
 #define _GNU_SOURCE
 #include <fcntl.h>
@@ -195,17 +199,10 @@ static int hci_cmd(int fd, unsigned int op, int param, speed_t code)
 	return ev[6];
 }
 
-static void chip_reset(volatile uint32_t *gpio)
+/* Pulse the chip's reset; it is then at 115200 baud, and so is the UART */
+static int chip_reset(int fd, volatile uint32_t *gpio)
 {
 	gpio[P3_OUTP_CLR] = BT_RST;
-}
-
-/* Reset the chip, bring it to SPEED, patch it and make it hciN; N, or -1 */
-static int chip_start(int fd, volatile uint32_t *gpio, const struct speed *speed)
-{
-	int ret, dev, patched, disc = N_HCI;
-
-	chip_reset(gpio);
 	if (set_speed(fd, B115200) < 0) {
 		perror("tcsetattr");
 		return -1;
@@ -214,6 +211,30 @@ static int chip_start(int fd, volatile uint32_t *gpio, const struct speed *speed
 	gpio[P3_OUTP_SET] = BT_RST;
 	usleep(700000);
 	tcflush(fd, TCIOFLUSH);
+	return 0;
+}
+
+/* What Symbian sends when Bluetooth is switched off */
+static int chip_off(int fd, volatile uint32_t *gpio)
+{
+	if (chip_reset(fd, gpio) < 0 ||
+	    hci_cmd(fd, 0x0c03, -1, 0) ||	/* Reset */
+	    hci_cmd(fd, 0xfc4a, 0x01, 0) ||	/* share the air with the Wi-Fi chip */
+	    hci_cmd(fd, 0xfc4e, 0x0f, 0) ||	/* goes with it, meaning unknown */
+	    hci_cmd(fd, 0x0c1a, 0x00, 0)) {	/* Write_Scan_Enable: none */
+		fprintf(stderr, "the chip is not switched off properly, Wi-Fi may not connect\n");
+		return -1;
+	}
+	return 0;
+}
+
+/* Reset the chip, bring it to SPEED, patch it and make it hciN; N, or -1 */
+static int chip_start(int fd, volatile uint32_t *gpio, const struct speed *speed)
+{
+	int ret, dev, patched, disc = N_HCI;
+
+	if (chip_reset(fd, gpio) < 0)
+		return -1;
 
 	if (speed->code != B115200) {
 		ret = hci_cmd(fd, 0xfc09, speed->param, speed->code);
@@ -348,16 +369,16 @@ static int watch(int dev, const sigset_t *mask)
 int main(int argc, char **argv)
 {
 	struct sigaction sa = { .sa_handler = on_signal };
-	int mem, fd, opt, dev, tries = 0, disc = N_TTY, only_reset = 0;
+	int mem, fd, opt, dev, tries = 0, disc = N_TTY, only_off = 0;
 	const struct speed *speed = speeds;
 	const char *command = NULL;
 	volatile uint32_t *gpio;
 	sigset_t set, old;
 	size_t i;
 
-	while ((opt = getopt(argc, argv, "rx:")) != -1) {
-		if (opt == 'r')
-			only_reset = 1;
+	while ((opt = getopt(argc, argv, "ox:")) != -1) {
+		if (opt == 'o')
+			only_off = 1;
 		else if (opt == 'x')
 			command = optarg;
 		else
@@ -397,10 +418,8 @@ int main(int argc, char **argv)
 		perror("TIOCEXCL");
 		return 1;
 	}
-	if (only_reset) {
-		chip_reset(gpio);
-		return 0;
-	}
+	if (only_off)
+		return chip_off(fd, gpio) < 0;
 
 	/* Signals only while waiting in watch(), so that none is missed */
 	sigemptyset(&set);
@@ -434,10 +453,9 @@ int main(int argc, char **argv)
 			stop = 1;
 	} while (!stop);
 
-	chip_reset(gpio);
-	return dev < 0;
+	return chip_off(fd, gpio) < 0 || dev < 0;
 
 usage:
-	fprintf(stderr, "usage: btbgb [-r] [-x COMMAND] [115200|230400|460800|921600]\n");
+	fprintf(stderr, "usage: btbgb [-o] [-x COMMAND] [115200|230400|460800|921600]\n");
 	return 1;
 }
