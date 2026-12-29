@@ -8,12 +8,15 @@
 #   p1i-bt stop           stop all of it and switch the chip off
 #
 # Only devices that are paired already are contacted, never others nearby: pair with btmgmt,
-# see NOTES-modem-audio.md 12.57. That and the settings below: 12.57 to 12.59.
+# see NOTES-modem-audio.md 12.57. That and the settings below: 12.57 to 12.62.
 SPEED=460800
 # Loudness. Full scale is far too loud. LEVEL is bluealsa's own volume (0 to 127) for whatever
 # is played: 11 = -35 dB. OWN_MAX is the most that is left of the headphones' own (0 to 127).
 LEVEL=11
 OWN_MAX=110
+# Real-time priority of the sound programs. Without it anything else that runs during a Wi-Fi
+# download makes gaps, see 12.62
+PRIO=10
 LOG=/var/log/p1i-bt.log
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -94,7 +97,7 @@ start() {
 	fi
 	pidof bluetoothd >/dev/null || setsid /usr/libexec/bluetooth/bluetoothd -n -E >/dev/null 2>&1 &
 	pidof bluealsa >/dev/null || setsid bluealsa -p a2dp-source --sbc-quality=medium \
-		--initial-volume=5 >/dev/null 2>&1 &
+		--initial-volume=5 --io-rt-priority=$PRIO >/dev/null 2>&1 &
 	sleep 1
 	echo "--- $(date '+%F %T') start" > $LOG
 	setsid btbgb -x "p1i-bt connect 2>&1 | sed 's/^/p1i-bt: /' >>$LOG" $SPEED >> $LOG 2>&1 &
@@ -123,7 +126,7 @@ play() {
 		quiet "$p" || { echo "the volume cannot be set, not playing"; return 1; }
 		a=$(echo "$p" | sed -n 's/.*dev_\([0-9A-F_]*\).*/\1/p' | tr _ :)
 		echo "$f"
-		mpg123 -q -o alsa -a "bluealsa:DEV=$a,PROFILE=a2dp" "$f" 2>>$LOG || return 1
+		chrt -f $PRIO mpg123 -q -o alsa -a "bluealsa:DEV=$a,PROFILE=a2dp" "$f" 2>>$LOG || return 1
 	done
 }
 

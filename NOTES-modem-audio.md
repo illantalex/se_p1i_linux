@@ -2430,8 +2430,33 @@ Measured on #255, access point nearby, 5 pings per phase, DHCP client running:
 All three `wlan0` routes were there in each phase, and the BGW200 did not hang. In a run before with continuous pings about
 10 were lost during the recovery, where `wlan0` goes down, and none at start and stop.
 
-Open: whether music stays free of gaps during heavy Wi-Fi traffic (only silence and pings so far), and Wi-Fi's speed
-meanwhile.
+Music during a download: 12.62.
+
+## 12.62 Music during a Wi-Fi download needs priority (2026-12-29)
+
+A song of about 190 s with a download over Wi-Fi switched on and off: about 10 gaps by ear, the first near 40 s, where
+the download began. The CPU was 50 % busy without the download and 84 to 92 % with it, at 170 to 330 KB/s. The test
+script itself ran a burst of small programs every 15 s and wrote a line to the card, which fits the times of the gaps.
+
+Measured with `btmon` (song muted with `mpg123 -f 1`, download running, disturbed every 3 s). The delay is that of
+the chip's confirmation of each audio packet against the audio clock (RTP timestamps):
+
+| Disturbance | Normal priority, max | `SCHED_FIFO` 10, max |
+|---|---|---|
+| no download, none | 85 ms | |
+| none | 79 to 84 ms | 56 to 64 ms |
+| a few small programs | 144 ms | 61 ms |
+| the same and a line to the card | 162 ms | 63 ms |
+| the same and `sync` | 223 ms | 63 ms |
+
+So the shared radio is not the limit here (confirmation takes 23 to 34 ms in the median, 50 to 60 ms at 95 %, with or
+without a download); the sound programs get the CPU too late. `p1i-bt` now starts bluealsa with `--io-rt-priority=10` and mpg123 with
+`chrt -f 10`. The right column's last three rows are measured with that version.
+
+The same song with this version, the download running throughout (about 165 KB/s) and the small programs with a line to
+the card every 10 s: no gaps by ear. At most 64 ms late, apart from the very last packet at the song's end.
+
+Open: other players (fbshell) have to ask for the priority themselves.
 
 ## 13. File map
 
