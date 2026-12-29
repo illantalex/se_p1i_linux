@@ -2273,7 +2273,7 @@ Playback Volume do not apply. Kernel #254 is not installed; #252 still is.
 **The chip.** A Philips BGB204 S02 (Bluetooth 1.2, manufacturer 37) on UART7, the high-speed UART at `0x4001C000`,
 interrupt line 24, 13 MHz / 14 / (RATE + 1). Reset is GPO_08 (low), RTS to the chip GPO_22 (low = ready), CTS the
 UART's own pin. After its reset it speaks HCI over H4 at 115200 baud; without the reset pulse it does not answer.
-Its PCM lines for call audio go to the DSP's PCM2 port and are not tried yet (it reports SCO MTU 0:0).
+Its PCM lines for call audio go to the DSP's PCM2 port (it reports SCO MTU 0:0): 12.64.
 
 **Vendor commands** (tried):
 
@@ -2281,6 +2281,7 @@ Its PCM lines for call audio go to the DSP's PCM2 port and are not tried yet (it
 |---|---|
 | `0xFC0F` | firmware version as text |
 | `0xFC09` | baud rate: 0x20 = 921600, 0x00 = 460800, 0x01 = 230400, 0x02 = 115200; answered at the new one |
+| `0xFC07` | 0x01 = call links use the chip's PCM lines (12.64) |
 | `0xFD14` | firmware patch: block number, up to 254 bytes; the last block is 0xFF. Survives HCI_Reset, not the reset pin; the HCI revision goes from 1f98 to 2a98 |
 | `0xFC4A 01` | share the air with the Wi-Fi chip. Belongs before the first connection, see 12.61; sent during music with the Wi-Fi chip off, it stopped all Bluetooth traffic |
 
@@ -2490,6 +2491,48 @@ Only one is connected at a time, since the ALSA device takes the one that connec
 - **Loudness:** the second pair does not offer its own volume (no AVRCP absolute volume), so it cannot be lowered to 110 of
   127 as the JLab's is. Only BlueALSA's level applies, 11 = -35 dB at the start.
 
+## 12.64 Calls on Bluetooth headphones: the sound to them works (2026-12-29)
+
+Sound that `aplay` plays goes through the DSP to Bluetooth headphones over a call link (SCO). Heard with the JLab GO
+Sport+ on trial kernel #256. The headphones' microphone is not tried, and `call.sh` does not know this path yet.
+
+    p1i-bt start
+    bluealsa -B test -p hfp-ag -c -mSBC &         # and connect the hands-free profile (0000111e-...)
+    ear-path.sh bluetooth                         # modem profile bt_hbh_6xx_call, route "Bluetooth"
+    # open an SCO socket to the headphones and hold it
+    aplay -D plughw:0,0 -r 8000 -c 1 ...
+
+What it takes:
+
+- **The output is message 70 = `0x0500`**, slot 0 of the PCM link on which the earpiece is slot 1 (`0x1500`). Symbian's
+  own value for Bluetooth, `0x2500`, runs at full pace and is silent here. The rest is the earpiece's voice stream.
+- **The modem's profile `bt_hbh_6xx_call`.** With `handset_call` the beeps came out of the phone.
+- **Vendor command `0xFC07 01`**, which Symbian sends at the start of Bluetooth (`erihci.dll`). Without it the DSP plays at
+  full pace, but nothing is heard. `btbgb` now sends it after its HCI_Reset; the resets that BlueZ adds do not undo it.
+- **An open hands-free profile.** Without it the JLab ended the connection when the link opened.
+- **A link without EDR packets.** The chip is Bluetooth 1.2, and Linux asked for EDR packets first, because the headphones
+  know them: status 0x12, no second attempt. Patch 0127 skips that. The link opens in 0.1 s: eSCO EV3, 30 bytes per
+  6 slots, when asked for by hand; an HV3 link opens too. Nothing of it passes the UART.
+
+**The PCM clock can stop.** `0xFC07 01` sent after a call link had already been open since the chip's reset stopped the
+clock of the shared lines, for the earpiece too: 0 or 1 DSP interrupts instead of about 190 a second, and `aplay` ends
+with "Input/output error". HCI_Reset does not help, a pulse on BT_RST# does. That the earlier link is the cause is
+inferred from all runs that fit (sent first: never; sent after a link: 2 of 2), not provoked on purpose. The chip does not
+make the clock: the earpiece runs with the chip held in reset.
+
+**A stream at full pace is no proof of sound.** Counting the interrupts (line `dsp` in `/proc/interrupts`) only shows that
+the lines are clocked. Whether something reaches the headphones took an ear each time.
+
+**The first seconds are lost.** With the first beep 3.5 s after the link opened, one group of beeps out of four was missing;
+with 7.5 s all were there. A call should open the link while it still rings.
+
+**Loudness so far:** the headphones' speaker gain (`+VGS`) 5 of 15, Playback Volume 20, beeps at 2600 and 5200 of 32767.
+Quiet; to be raised in small steps.
+
+The microphone's part of the route (message 7 slot 3 = 7, message 81 = `0x0001`, table `u_bt_hbh_6xx.aat`) follows Symbian's
+tables and has only run in the emulator. The filter is neutral with Symbian's gain, 1619 / 512: the one in
+`bt_hbh_6xx_vid.aat` is for one headset of Sony Ericsson's.
+
 ## 13. File map
 
 | Path | Relevance |
@@ -2514,6 +2557,6 @@ Only one is connected at a time, since the ALSA device takes the one that connec
 | `p1i_kernel/rootfs/root/opa.sh`, `p1imodem.c` | OPA/CAIF tools from before it, for experiments |
 | `p1i_kernel/rootfs/root/mic-loop.sh`, `opa-apf.sh`, `opa-profile.sh` | Microphone loop from Linux with this boot's callback (12.24) |
 | `p1i_kernel/linux/sound/arm/pnx4008-dsp.c` | Current ALSA/DSP ownership and capture/playback restrictions |
-| `p1i_kernel/btbgb.c` | Starts the Bluetooth chip as hci0 and starts it again when it is lost (12.57, 12.59, 12.61) |
+| `p1i_kernel/btbgb.c` | Starts the Bluetooth chip as hci0 and starts it again when it is lost (12.57, 12.59, 12.61, 12.64) |
 | `p1i_kernel/debian-overlay/usr/local/sbin/p1i-bt` | Bluetooth headphones: start, connect, play, stop (12.59), search, pair, forget (12.63) |
 | `p1i_kernel/dsptool.c`, `NOTES-dsp.md` | DSP tooling and shared-memory/message background |

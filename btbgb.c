@@ -302,6 +302,14 @@ static int chip_setup(int fd, const struct speed *speed)
 		return -1;
 	}
 
+	/*
+	 * Connect call links to the chip's PCM lines, which the DSP and the modem use too. Only
+	 * before the first link since the chip's reset: after one it has stopped the lines' clock,
+	 * for calls at the ear as well, until the next reset by BT_RST#.
+	 */
+	if (hci_cmd(fd, 0xfc07, 0x01, 0))
+		fprintf(stderr, "the chip refuses its PCM lines, calls will be silent\n");
+
 	if (ioctl(fd, TIOCSETD, &disc) < 0 ||
 	    ioctl(fd, HCIUARTSETFLAGS, 1 << HCI_UART_VND_DETECT) < 0 ||
 	    ioctl(fd, HCIUARTSETPROTO, HCI_UART_H4) < 0) {

@@ -1,0 +1,179 @@
+From 97aba7b59a663527e4b627ec5a8307353035f1c4 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Tue, 29 Dec 2026 20:05:30 +0100
+Subject: [PATCH 128/128] ALSA: pnx4008-dsp: route for calls on Bluetooth
+ headphones
+
+"Playback Route" gets "Bluetooth": the voice stream on slot 0 of the PCM link
+to the modem, where the Bluetooth chip is. The modem has to have loaded its
+profile bt_hbh_6xx_call, else the sound comes from the earpiece, and a call
+link (SCO) to the headphones has to be open. Checked by ear on the P1i.
+
+The microphone's part follows Symbian's tables and is not tried yet. The
+route does not change from or to Bluetooth during a recording, since the
+microphone is another one.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sound/arm/pnx4008-dsp.c | 60 ++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 50 insertions(+), 10 deletions(-)
+
+diff --git a/sound/arm/pnx4008-dsp.c b/sound/arm/pnx4008-dsp.c
+index e11970158..63eeca34e 100644
+--- a/sound/arm/pnx4008-dsp.c
++++ b/sound/arm/pnx4008-dsp.c
+@@ -149,6 +149,7 @@
+ #define VOICE_HALF_BYTES 80	/* 40 samples, 5 ms */
+ #define VOICE_BUFFER_MAX (32 * 1024)	/* 2 s */
+ #define OUTPUT_EARPIECE	0x1500	/* message 70: output type 5, the link to the modem */
++#define OUTPUT_BLUETOOTH 0x0500	/* the same, slot 0: the Bluetooth chip's PCM lines */
+ #define OUTPUT_SPEAKERPHONE 0x0101	/* type 1, the DSP's own DAC to the rear speaker */
+ #define OUTPUT_HEADSET	0x0201	/* type 2, the same to the headphones */
+ #define GAIN_VOICE_SHARED 0x82c	/* the voice stream's gain block for message 31 */
+@@ -158,8 +159,10 @@
+ #define MSG_UPLINK_MUTE	85	/* 1: muted */
+ #define MSG_PCM_IN	81	/* start the input from the modem's link (as 80 for line in) */
+ #define PCM_IN_SLOT1	0x1001	/* the link's slot 1, as Symbian */
++#define PCM_IN_SLOT0	0x0001	/* slot 0, the Bluetooth chip */
+ #define SLOT_TYPES_UPLINK 0x0800	/* message 7: slot 1 unchanged, slot 2 = 8, the uplink's loopback */
+ #define SLOT3_MIC	6	/* message 7: slot 3 = the link's slot 1, the microphone */
++#define SLOT3_BLUETOOTH	7	/* slot 0, the Bluetooth headphones' microphone */
+ #define SLOT_UPLINK	0x0300	/* slot 3 in the high byte */
+ #define PATH_UPLINK	0x0302	/* message 8, second halfword: as Symbian's */
+ 
+@@ -372,7 +375,10 @@ struct pnx4008_dsp {
+ };
+ 
+ enum { SOURCE_PCM, SOURCE_FM };
+-enum { ROUTE_SPEAKER, ROUTE_HEADPHONES, ROUTE_EARPIECE, ROUTE_SPEAKERPHONE, ROUTE_HEADSET };
++enum {
++	ROUTE_SPEAKER, ROUTE_HEADPHONES,
++	ROUTE_EARPIECE, ROUTE_SPEAKERPHONE, ROUTE_HEADSET, ROUTE_BLUETOOTH
++};
+ 
+ /* The routes for calls: on the voice stream, clocked by the modem, with the uplink */
+ static bool route_is_voice(unsigned int route)
+@@ -1029,6 +1035,16 @@ static const u16 headset_uplink[LINE_IN_WORDS] = {
+ 	0x0000, 0x0000, 0x0000, 0x0000, 0x0200, 0x0000, 0x0000, 0x4012,
+ };
+ 
++/* And for Bluetooth headphones (u_bt_hbh_6xx.aat) */
++static const u16 bluetooth_uplink[LINE_IN_WORDS] = {
++	0xffeb, 0x2000, 0x03fe, 0x0001, 0xfff8, 0x0000, 0x7fff, 0x0000,
++	0x0000, 0x7fff, 0xffff, 0xffff, 0x092b, 0x0065, 0x0c00, 0x0800,
++	0x0006, 0x0006, 0x4000,
++	[26] = 0x0001,
++	[52] = 0x0200,
++	[55] = 0x4012,
++};
++
+ static int pnx4008_dsp_uplink_params(struct pnx4008_dsp *dsp, const u16 *words)
+ {
+ 	void __iomem *table = dsp->params + LINE_IN_SHARED - PARAMS_OFF;
+@@ -1411,12 +1427,27 @@ static const u16 headset_filter[FILTER_WORDS] = {
+ 	0x0000, 0x0000, 0x0000, 0x1a1a, 0x0000, 0x0000, 0x0000, 0x4010,
+ };
+ 
++/*
++ * And for a call on Bluetooth headphones: gain 1619 / 512 as in Symbian's bt_hbh_6xx_vid.aat,
++ * but without that file's filter, which is for one headset of Sony Ericsson's
++ */
++static const u16 bluetooth_filter[FILTER_WORDS] = {
++	0x0003, 0x0000, 0x2000, 0x2000, 0x0653, 0x0653, 0x7fff, 0x7fff,
++	0x7fff, 0x7fff, 0xfff9, 0x0050, 0x0002, 0x7fff, 0x7fff, 0x0001,
++	[16] = 0x4000, [24] = 0x0001,
++	[49] = 0x4000, [57] = 0x0001,
++	[82] = 0x4000, [90] = 0x0001,
++	[119] = 0x4010,
++};
++
+ /*
+  * What the voice routes differ in. The FEV's bits follow Symbian's rule (M3SAudioDevMgr.dll):
+  * a filter that does nothing in the tables is not enabled, so the loudspeaker and the headset
+  * have IIR2_primary (0x0200 in halfword 3) and EQ_uplink (0x0200 in halfword 5) in addition.
+  * The link to the modem runs at 8 kHz, the DAC at 48 kHz: without the right table (src) it
+- * stays silent.
++ * stays silent. Bluetooth headphones are on slot 0 of the same link (Symbian's tables have
++ * message 70 0x2500 for them, which is silent here), with the modem's profile
++ * bt_hbh_6xx_call: with the earpiece's the sound comes from the earpiece.
+  */
+ struct voice_route {
+ 	const u16 *filter;	/* message 16 */
+@@ -1425,15 +1456,19 @@ struct voice_route {
+ 	u16 src;		/* message 50: 8 kHz to the output's rate */
+ 	u16 fev3;
+ 	u16 fev5;		/* with the uplink */
++	u16 mic;		/* message 7: slot 3's type */
++	u16 pcm_in;		/* message 81 */
+ };
+ 
+ static const struct voice_route voice_routes[] = {
+ 	{ earpiece_filter, earpiece_uplink, OUTPUT_EARPIECE, SLOT_VOICE | 0x00,
+-	  0x4988, 0x05f0 },
++	  0x4988, 0x05f0, SLOT3_MIC, PCM_IN_SLOT1 },
+ 	{ speakerphone_filter, speakerphone_uplink, OUTPUT_SPEAKERPHONE, SLOT_VOICE | 0x08,
+-	  0x4b88, 0x07f0 },
++	  0x4b88, 0x07f0, SLOT3_MIC, PCM_IN_SLOT1 },
+ 	{ headset_filter, headset_uplink, OUTPUT_HEADSET, SLOT_VOICE | 0x08,
+-	  0x4b88, 0x07f0 },
++	  0x4b88, 0x07f0, SLOT3_MIC, PCM_IN_SLOT1 },
++	{ bluetooth_filter, bluetooth_uplink, OUTPUT_BLUETOOTH, SLOT_VOICE | 0x00,
++	  0x4988, 0x05f0, SLOT3_BLUETOOTH, PCM_IN_SLOT0 },
+ };
+ 
+ static const struct voice_route *voice_route(unsigned int route)
+@@ -1842,7 +1877,8 @@ static void pnx4008_dsp_schedule_standby(struct pnx4008_dsp *dsp)
+ static int pnx4008_dsp_route_info(struct snd_kcontrol *kctl, struct snd_ctl_elem_info *uinfo)
+ {
+ 	static const char *const names[] = {
+-		"Speaker", "Headphones", "Earpiece", "Speakerphone", "Headset"
++		"Speaker", "Headphones", "Earpiece", "Speakerphone", "Headset",
++		"Bluetooth"
+ 	};
+ 
+ 	return snd_ctl_enum_info(uinfo, 1, ARRAY_SIZE(names), names);
+@@ -1862,7 +1898,7 @@ static int pnx4008_dsp_route_put(struct snd_kcontrol *kctl, struct snd_ctl_elem_
+ 	unsigned int route = uctl->value.enumerated.item[0];
+ 	int ret = 0;
+ 
+-	if (route > ROUTE_HEADSET)
++	if (route > ROUTE_BLUETOOTH)
+ 		return -EINVAL;
+ 	/*
+ 	 * A route change wakes a DSP in standby (the wake-up sets the route): the FM radio
+@@ -1874,6 +1910,9 @@ static int pnx4008_dsp_route_put(struct snd_kcontrol *kctl, struct snd_ctl_elem_
+ 	    (dsp->main.substream || dsp->second.substream || dsp->capture ||
+ 	     dsp->source != SOURCE_PCM)) {
+ 		ret = -EBUSY;		/* the voice routes have a stream format of their own */
++	} else if (dsp->capture && route != dsp->route &&
++		   (route == ROUTE_BLUETOOTH || dsp->route == ROUTE_BLUETOOTH)) {
++		ret = -EBUSY;		/* another microphone: the recording starts anew */
+ 	} else if (dsp->mic_left) {
+ 		/* the route's FEV would end Symbian's capture: only remembered (alsactl restore) */
+ 		WRITE_ONCE(dsp->route, route);
+@@ -2167,6 +2206,7 @@ static int pnx4008_dsp_mic_left_stop(struct pnx4008_dsp *dsp)
+  */
+ static int pnx4008_dsp_uplink_start(struct pnx4008_dsp *dsp)
+ {
++	const struct voice_route *vr = voice_route(dsp->route);
+ 	int ret;
+ 
+ 	if (!dsp->params)
+@@ -2176,11 +2216,11 @@ static int pnx4008_dsp_uplink_start(struct pnx4008_dsp *dsp)
+ 	dsp->capture_live = true;	/* the FEV includes the uplink */
+ 	ret = pnx4008_dsp_msg(dsp, MSG_UPLINK_MUTE, 1, 0);
+ 	if (!ret)
+-		ret = pnx4008_dsp_msg(dsp, MSG_SLOT_TYPE, SLOT_TYPES_UPLINK, SLOT3_MIC);
++		ret = pnx4008_dsp_msg(dsp, MSG_SLOT_TYPE, SLOT_TYPES_UPLINK, vr->mic);
+ 	if (!ret)
+-		ret = pnx4008_dsp_msg(dsp, MSG_PCM_IN, PCM_IN_SLOT1, 0);
++		ret = pnx4008_dsp_msg(dsp, MSG_PCM_IN, vr->pcm_in, 0);
+ 	if (!ret)
+-		ret = pnx4008_dsp_uplink_params(dsp, voice_route(dsp->route)->uplink);
++		ret = pnx4008_dsp_uplink_params(dsp, vr->uplink);
+ 	if (!ret)
+ 		ret = pnx4008_dsp_msg(dsp, MSG_CAPTURE, CAPTURE_AREA, CAPTURE_MONO);
+ 	if (!ret)
+-- 
+2.53.0
+

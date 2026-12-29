@@ -290,6 +290,8 @@ def test_speakerphone():
     second = p.sent(n + len(first))
     r4 = p.ask("earpiece", "on", "phf_1_vid")
     third = p.sent(n + len(first) + len(second))
+    r6 = p.ask("earpiece", "on", "bt_hbh_6xx_call")
+    fourth = p.sent(n + len(first) + len(second) + len(third))
     r5 = p.ask("earpiece", "on", "phf_9")
     r3 = p.ask("earpiece", "off")
     check("answers", r[0] == r2[0] == r3[0] == 0, (r, r2, r3))
@@ -299,6 +301,8 @@ def test_speakerphone():
     check("another profile: all of it too", methods(second) == [21, 27, 28, 34, 22, 35], methods(second))
     check("the headset's profile", r4[0] == 0 and "/phf_1_vid.apf".encode("utf-16le") in third[0]
           and methods(third) == [21, 27, 28, 34, 22, 35], (r4, methods(third)))
+    check("the Bluetooth profile", r6[0] == 0 and "/bt_hbh_6xx_call.apf".encode("utf-16le") in fourth[0]
+          and methods(fourth) == [21, 27, 28, 34, 22, 35], (r6, methods(fourth)))
     check("an unknown profile is refused", r5[0] != 0 and "profile" in "".join(map(str, r5)), r5)
     check("state", "earpiece=off\n" in p.ask("status")[1])
     check("nothing broken", not p.modem.broken, p.modem.broken)

@@ -1,0 +1,37 @@
+From 805fe879c12ccc5edd950235959e25165ca01dce Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Tue, 29 Dec 2026 20:05:29 +0100
+Subject: [PATCH 127/128] Bluetooth: hci_conn: no EDR call link on a controller
+ without EDR
+
+find_next_esco_param() looks only at the other side. With a Bluetooth 1.2
+controller, such as the P1i's BGB204, and headphones that know EDR, the first
+attempt allows EDR packets alone. The controller refuses it with status 0x12
+(invalid parameters), which is not among the errors that lead to the next
+attempt, so an SCO socket never connected.
+
+Skip these attempts unless both sides know EDR. The link then opens in 0.1 s.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ net/bluetooth/hci_conn.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/net/bluetooth/hci_conn.c b/net/bluetooth/hci_conn.c
+index 8aab2e882..a254fe396 100644
+--- a/net/bluetooth/hci_conn.c
++++ b/net/bluetooth/hci_conn.c
+@@ -311,7 +311,9 @@ static bool find_next_esco_param(struct hci_conn *conn,
+ 				 const struct sco_param *esco_param, int size)
+ {
+ 	for (; conn->attempt <= size; conn->attempt++) {
+-		if (lmp_esco_2m_capable(conn->link) ||
++		/* our own controller has to know the EDR packets too */
++		if ((lmp_esco_2m_capable(conn->link) &&
++		     lmp_esco_2m_capable(conn->hdev)) ||
+ 		    (esco_param[conn->attempt - 1].pkt_type & ESCO_2EV3))
+ 			break;
+ 		BT_DBG("hcon %p skipped attempt %d, eSCO 2M not supported",
+-- 
+2.53.0
+

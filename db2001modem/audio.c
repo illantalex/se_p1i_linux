@@ -7,7 +7,8 @@
  *                                               DSP, POWER_ON, method 35; off: the way back.
  *                                               handset_call (default), farfield_call (a call
  *                                               on the loudspeaker), phf_1_vid (on a wired
- *                                               headset) or handset_play. All of it for a
+ *                                               headset), bt_hbh_6xx_call (Bluetooth
+ *                                               headphones) or handset_play. All of it for a
  *                                               change of profile too: loading one silences
  *                                               microphone and earpiece until then
  *   microphone on|off                           the modem's microphone to the SoC's line in
@@ -152,7 +153,8 @@ static void run_step(void)
 void audio_command(struct client *c, int argc, char **argv)
 {
 	static const char *const profiles[] = {
-		"handset_call", "farfield_call", "phf_1_vid", "handset_play", NULL
+		"handset_call", "farfield_call", "phf_1_vid", "bt_hbh_6xx_call",
+		"handset_play", NULL
 	};
 	const struct opa_object *loader, *device;
 	const char *error, *profile = profiles[0];
@@ -190,7 +192,8 @@ void audio_command(struct client *c, int argc, char **argv)
 	on = argc >= 2 && !strcmp(argv[1], "on");
 	if (argc < 2 || (!on && strcmp(argv[1], "off")) || argc > (which == EARPIECE && on ? 3 : 2)) {
 		client_end(c, "error usage: %s", which == EARPIECE ?
-			   "earpiece on [handset_call|farfield_call|phf_1_vid|handset_play] | off" :
+			   "earpiece on [handset_call|farfield_call|phf_1_vid|bt_hbh_6xx_call|"
+			   "handset_play] | off" :
 			   "microphone on|off");
 		return;
 	}
@@ -199,7 +202,8 @@ void audio_command(struct client *c, int argc, char **argv)
 	for (i = 0; profiles[i] && strcmp(profile, profiles[i]); i++)
 		;
 	if (!profiles[i]) {
-		client_end(c, "error profile: handset_call, farfield_call, phf_1_vid or handset_play");
+		client_end(c, "error profile: handset_call, farfield_call, phf_1_vid, "
+			   "bt_hbh_6xx_call or handset_play");
 		return;
 	}
 	error = opa_audio(&loader, &callback, &device);
