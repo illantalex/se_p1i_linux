@@ -6,12 +6,13 @@
  * it, copies the half and writes the samples (16-bit, as the DSP leaves them) to stdout;
  * the level of each second goes to stderr.
  *
- *   miccap SECONDS [AREA [BYTES [PSEM [ALL]]]] > mic.raw
+ *   miccap SECONDS [AREA [BYTES [PSEM [ALL [SEM]]]]] > mic.raw
  *
  * Defaults: area 0x2e00, 0xa0 bytes = two halves of 40 samples (5 ms at 8 kHz), as Symbian's
  * capture runs. PSEM 1 also sets PSEM bit 6 after each half (the playback stream's "half
  * free" signal, in case capture wants it too). ALL 1 writes the whole area at every signal
- * instead of the half the DSP has just filled (for working out which one that is).
+ * instead of the half the DSP has just filled (for working out which one that is). SEM: the
+ * semaphore, 6; 7 with area 0x3c40 and 0x780 bytes is the processed music (message 117).
  */
 #include <fcntl.h>
 #include <stdint.h>
@@ -28,7 +29,6 @@
 #define APBP_PSEM	0x10
 #define APBP_PCLEAR	0x18
 #define APBP_SEM	0x1c
-#define CAPTURE_SEM	(1 << 6)
 
 /* The level's square root without libm (the multi-call binary does not link it) */
 static double root(double x)
@@ -52,7 +52,7 @@ static double now(void)
 int main(int argc, char **argv)
 {
 	unsigned int area = 0x2e00, bytes = 0xa0, half, which = 0, n = 0, timeouts = 0;
-	int psem = 0, all = 0, fd;
+	int psem = 0, all = 0, sem = 1 << 6, fd;
 	double end, wait_until, sum = 0, second;
 	volatile uint16_t *apbp, *shared;
 	int16_t buf[2048];
@@ -60,7 +60,7 @@ int main(int argc, char **argv)
 	long count = 0;
 
 	if (argc < 2) {
-		fprintf(stderr, "usage: miccap SECONDS [AREA [BYTES [PSEM [ALL]]]] > mic.raw\n");
+		fprintf(stderr, "usage: miccap SECONDS [AREA [BYTES [PSEM [ALL [SEM]]]]] > mic.raw\n");
 		return 1;
 	}
 	if (argc > 2)
@@ -71,6 +71,8 @@ int main(int argc, char **argv)
 		psem = atoi(argv[4]);
 	if (argc > 5)
 		all = atoi(argv[5]);
+	if (argc > 6)
+		sem = 1 << atoi(argv[6]);
 	half = bytes / 2;
 	if (area + bytes > SHARED_SIZE || half > sizeof(buf) || half & 1) {
 		fprintf(stderr, "miccap: bad area\n");
@@ -90,20 +92,20 @@ int main(int argc, char **argv)
 
 	end = now() + atof(argv[1]);
 	second = now() + 1;
-	apbp[APBP_PCLEAR / 2] = CAPTURE_SEM;
+	apbp[APBP_PCLEAR / 2] = sem;
 	while (now() < end) {
 		unsigned int i;
 
-		for (wait_until = now() + 0.1; !(apbp[APBP_SEM / 2] & CAPTURE_SEM); ) {
+		for (wait_until = now() + 0.1; !(apbp[APBP_SEM / 2] & sem); ) {
 			if (now() > wait_until)
 				break;
 			usleep(300);
 		}
-		if (!(apbp[APBP_SEM / 2] & CAPTURE_SEM)) {
+		if (!(apbp[APBP_SEM / 2] & sem)) {
 			timeouts++;
 			continue;
 		}
-		apbp[APBP_PCLEAR / 2] = CAPTURE_SEM;
+		apbp[APBP_PCLEAR / 2] = sem;
 		for (i = 0; i < half / 2; i++) {
 			buf[i] = shared[(area + which * half) / 2 + i];
 			sum += (double)buf[i] * buf[i];
@@ -112,7 +114,7 @@ int main(int argc, char **argv)
 			count++;
 		}
 		if (psem)
-			apbp[APBP_PSEM / 2] |= CAPTURE_SEM;
+			apbp[APBP_PSEM / 2] |= sem;
 		if (all) {
 			int16_t whole[2048];
 

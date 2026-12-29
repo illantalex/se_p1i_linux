@@ -1,0 +1,474 @@
+From 579516b9262687c97fb7c6d533da0b05461a3f33 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Tue, 29 Dec 2026 23:54:26 +0100
+Subject: [PATCH] ALSA: pnx4008-dsp: finished music for Bluetooth headphones
+
+Symbian sends music for Bluetooth headphones through the DSP and gets it
+back to encode, with equalizer, filters and volume applied ("ARMPCM2_Uplink").
+Add a second PCM device, "DSP Output", that records it: 48 kHz stereo, halves
+of 960 bytes at semaphore 7, started by message 117 and a bit in the FEV.
+
+While it is open the route is Headphones with the phone's amplifiers off, and
+they stay off until the running playback ends, so nothing is heard aloud when
+the headphones are lost. The volume is fixed so that "Mega Bass" does not clip.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sound/arm/pnx4008-dsp.c | 284 ++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 271 insertions(+), 13 deletions(-)
+
+diff --git a/sound/arm/pnx4008-dsp.c b/sound/arm/pnx4008-dsp.c
+index 77b936485..8760010d6 100644
+--- a/sound/arm/pnx4008-dsp.c
++++ b/sound/arm/pnx4008-dsp.c
+@@ -56,6 +56,10 @@
+  * route, volume and equalizer. The "Equalizer" control offers Symbian's settings; the DSP
+  * filters the music path (slot 1) with it, not the second sound.
+  *
++ * The second PCM device records what the DSP plays, finished: equalizer, filters and volume
++ * applied, at 48 kHz, for Bluetooth headphones, which the CPU has to encode for. While it is open
++ * the phone's own amplifiers are off.
++ *
+  * Capture: the microphone hangs on the modem's analog chip, which Symbian has loop it to the
+  * codec's line input (the modem's HIFI_ALOOP); the DSP then writes it, 16-bit mono at 8, 16,
+  * 24 or 48 kHz, to the shared buffer at 0x2e00 in two halves of 5 ms (40 samples at 8 kHz) and
+@@ -246,6 +250,19 @@
+ #define CODEC_INPUT_CLK(rate) ({ u32 _n = 48000 / (rate); \
+ 				 (2 * _n - 1) << 24 | 0xf0000 | _n << 8; })
+ #define CAPTURE_BUFFER_MAX	(256 * 1024)	/* 2.7 s at 48 kHz mono */
++/*
++ * The finished music back to the ARM, as Symbian gets it to encode for Bluetooth headphones (its
++ * "ARMPCM2_Uplink"): what goes to the headphones' DAC. Message 117 before each FEV that starts it.
++ */
++#define MSG_MUSIC_OUT	117	/* area, format: 8, 48 kHz stereo (or 0, 8 kHz) */
++#define MUSIC_OUT_AREA	0x3c40	/* shared buffer offset of its two halves */
++#define MUSIC_OUT_SEM	BIT(7)
++#define MUSIC_OUT_HALF	960	/* 5 ms */
++#define MUSIC_OUT_FRAMES (MUSIC_OUT_HALF / 4)
++#define MUSIC_OUT_PROBES 60	/* samples compared per half, see pnx4008_dsp_music_copy */
++#define FEV2_MUSIC_OUT	0x0020	/* halfword 2 */
++/* Its volume: with "Mega Bass" (+7.7 dB at 60 Hz) the peaks of loud music just fit */
++#define MUSIC_OUT_VOLUME 78
+ /* The mapped parameter window: shared buffer + 0x400 to 0xbff */
+ #define PARAMS_OFF	0x400
+ #define STATUS_OFF	(0x440 - PARAMS_OFF)	/* DSP status block */
+@@ -370,6 +387,18 @@ struct pnx4008_dsp {
+ 	u16 cap_prev[CAPTURE_BYTES_MAX / 2];
+ 	u16 cap_cur[CAPTURE_BYTES_MAX / 2];	/* only used by the interrupt */
+ 	struct pm_qos_request cap_qos;
++	/* the finished music (MSG_MUSIC_OUT) */
++	void __iomem *music_area;	/* NULL if there is none */
++	struct snd_pcm_substream *music;	/* power_lock and lock */
++	unsigned int music_route;	/* the route for after it: meanwhile it is Headphones */
++	unsigned int music_pos;		/* bytes into the ALSA buffer */
++	unsigned int music_period;	/* bytes since the last period */
++	unsigned int music_half;	/* the half copied last */
++	bool music_running;
++	bool music_live;		/* in the DSP's FEV */
++	bool hush;			/* amplifiers off: the playback is, or was, for it */
++	u16 music_prev[2 * MUSIC_OUT_PROBES];
++	struct pm_qos_request music_qos;
+ 	struct pm_qos_request msg_qos;	/* the same while the DSP answers; under msg_lock */
+ };
+ 
+@@ -667,6 +696,40 @@ static void pnx4008_dsp_capture_copy(struct pnx4008_dsp *dsp, struct snd_pcm_run
+ 	dsp->cap_period += bytes;
+ }
+ 
++/*
++ * Copy the half of the finished music the DSP has just written. Which one is told as for the
++ * capture, but from a few samples of each half (left and right in turn): reading the SRAM is slow.
++ * dsp->lock held. True at the end of a period
++ */
++static bool pnx4008_dsp_music_copy(struct pnx4008_dsp *dsp)
++{
++	struct snd_pcm_substream *substream = dsp->music;
++	unsigned int i, diff[2] = { 0, 0 }, half;
++
++	for (i = 0; i < 2 * MUSIC_OUT_PROBES; i++) {
++		u16 v = readw(dsp->music_area + i * (MUSIC_OUT_HALF / MUSIC_OUT_PROBES) +
++			      2 * (i & 1));
++
++		diff[i / MUSIC_OUT_PROBES] += v != dsp->music_prev[i];
++		dsp->music_prev[i] = v;
++	}
++	half = diff[0] == diff[1] ? dsp->music_half ^ 1 : diff[1] > diff[0];
++	dsp->music_half = half;
++	if (!dsp->music_running)
++		return false;
++	/* the buffer is of whole halves */
++	memcpy_fromio(substream->runtime->dma_area + dsp->music_pos,
++		      dsp->music_area + half * MUSIC_OUT_HALF, MUSIC_OUT_HALF);
++	dsp->music_pos += MUSIC_OUT_HALF;
++	if (dsp->music_pos >= snd_pcm_lib_buffer_bytes(substream))
++		dsp->music_pos = 0;
++	dsp->music_period += MUSIC_OUT_HALF;
++	if (dsp->music_period < snd_pcm_lib_period_bytes(substream))
++		return false;
++	dsp->music_period = 0;
++	return true;
++}
++
+ /*
+  * Start the stream, dsp->lock held. The DSP waits with its request pending since the last
+  * half it took (or since Symbian's last one): drop that request and prime both halves with
+@@ -719,15 +782,15 @@ static bool pnx4008_dsp_elapsed(struct pnx4008_dsp_stream *s)
+ 
+ /*
+  * The host port's interrupt. Symbian's dspextension takes the same two sources: the
+- * semaphores (2 and 3 for a playback half, 6 for a capture half; others are Symbian's
+- * notifications, only acknowledged) and a message's reply. The line stays active until the
+- * reply is read, even with its interrupt switched off.
++ * semaphores (2 and 3 for a playback half, 6 for a capture half, 7 for one of the finished
++ * music; others are Symbian's notifications, only acknowledged) and a message's reply. The line
++ * stays active until the reply is read, even with its interrupt switched off.
+  */
+ static irqreturn_t pnx4008_dsp_irq(int irq, void *data)
+ {
+ 	struct pnx4008_dsp *dsp = data;
+-	struct snd_pcm_substream *substream, *second, *capture;
+-	bool elapsed, second_elapsed, cap_elapsed = false;
++	struct snd_pcm_substream *substream, *second, *capture, *music;
++	bool elapsed, second_elapsed, cap_elapsed = false, music_elapsed = false;
+ 	irqreturn_t ret = IRQ_NONE;
+ 	u16 sts, cfg, sem;
+ 
+@@ -750,6 +813,7 @@ static irqreturn_t pnx4008_dsp_irq(int irq, void *data)
+ 	substream = dsp->main.substream;
+ 	second = dsp->second.substream;
+ 	capture = dsp->capture;
++	music = dsp->music;
+ 	pnx4008_dsp_taken(dsp, sem);
+ 	elapsed = pnx4008_dsp_elapsed(&dsp->main);
+ 	second_elapsed = pnx4008_dsp_elapsed(&dsp->second);
+@@ -765,6 +829,10 @@ static irqreturn_t pnx4008_dsp_irq(int irq, void *data)
+ 			cap_elapsed = true;
+ 		}
+ 	}
++	if (music && (sem & MUSIC_OUT_SEM)) {
++		music_elapsed = pnx4008_dsp_music_copy(dsp);
++		pnx4008_dsp_psem(dsp, MUSIC_OUT_SEM);
++	}
+ 	spin_unlock(&dsp->lock);
+ 
+ 	if (elapsed)
+@@ -773,6 +841,8 @@ static irqreturn_t pnx4008_dsp_irq(int irq, void *data)
+ 		snd_pcm_period_elapsed(second);
+ 	if (cap_elapsed)
+ 		snd_pcm_period_elapsed(capture);
++	if (music_elapsed)
++		snd_pcm_period_elapsed(music);
+ 	return ret;
+ }
+ 
+@@ -887,6 +957,8 @@ static int pnx4008_dsp_close(struct snd_pcm_substream *substream)
+ 	if (s == &dsp->second)
+ 		pnx4008_dsp_second_stop(dsp);
+ 	s->substream = NULL;
++	if (!dsp->music && !dsp->main.substream && !dsp->second.substream)
++		dsp->hush = false;	/* the next one is heard */
+ 	mutex_unlock(&dsp->power_lock);
+ 	cpu_latency_qos_remove_request(&s->qos);
+ 	pnx4008_dsp_schedule_standby(dsp);
+@@ -1131,7 +1203,7 @@ static int pnx4008_dsp_source_put(struct snd_kcontrol *kctl, struct snd_ctl_elem
+ 	/* a DSP in standby is restarted first (FM keeps it awake, PCM lets it sleep again) */
+ 	cancel_delayed_work_sync(&dsp->standby_work);
+ 	mutex_lock(&dsp->power_lock);
+-	if (dsp->main.substream || dsp->second.substream)
++	if (dsp->main.substream || dsp->second.substream || dsp->music)
+ 		ret = -EBUSY;		/* playback open: its stream would stop */
+ 	else if (dsp->capture || route_is_voice(dsp->route))
+ 		ret = -EBUSY;		/* line in is the microphone's, or has no way out */
+@@ -1359,10 +1431,11 @@ static void pnx4008_dsp_amps_on(struct pnx4008_dsp *dsp)
+ {
+ 	bool on = dsp->main.substream || dsp->second.substream || dsp->voice ||
+ 		  dsp->source == SOURCE_FM;
++	bool amp = on && !dsp->hush;
+ 
+ 	pnx4008_dsp_amps(dsp, on,
+-			 on && (dsp->route == ROUTE_SPEAKER || dsp->route == ROUTE_SPEAKERPHONE),
+-			 on && (dsp->route == ROUTE_HEADPHONES || dsp->route == ROUTE_HEADSET));
++			 amp && (dsp->route == ROUTE_SPEAKER || dsp->route == ROUTE_SPEAKERPHONE),
++			 amp && (dsp->route == ROUTE_HEADPHONES || dsp->route == ROUTE_HEADSET));
+ }
+ 
+ /*
+@@ -1483,7 +1556,17 @@ static int pnx4008_dsp_fev_route(struct pnx4008_dsp *dsp, u16 h2, u16 h3, u16 h5
+ {
+ 	void __iomem *fev = dsp->params + FEV_OFF;
+ 	bool uplink = dsp->capture_live && dsp->voice;
++	bool music = dsp->music && h2 && !dsp->voice;
++	int ret;
+ 
++	/* refused while it runs, and forgotten with an FEV without it */
++	if (music && !dsp->music_live) {
++		ret = pnx4008_dsp_msg(dsp, MSG_MUSIC_OUT, MUSIC_OUT_AREA, SECOND_FORMAT);
++		if (ret)
++			return ret;
++	}
++	if (music)
++		h2 |= FEV2_MUSIC_OUT;
+ 	if (dsp->capture_live) {
+ 		writew(FEV0_CAPTURE, fev);
+ 		h2 |= uplink ? FEV2_UPLINK : FEV2_CAPTURE;
+@@ -1494,7 +1577,10 @@ static int pnx4008_dsp_fev_route(struct pnx4008_dsp *dsp, u16 h2, u16 h3, u16 h5
+ 	writew(h3, fev + 6);
+ 	writew(0, fev + 8);
+ 	writew(uplink ? h5 : 0, fev + 10);
+-	return pnx4008_dsp_msg(dsp, MSG_FEV, FEV_WORDS, FEV_SHARED_OFF);
++	ret = pnx4008_dsp_msg(dsp, MSG_FEV, FEV_WORDS, FEV_SHARED_OFF);
++	if (!ret)
++		dsp->music_live = music;
++	return ret;
+ }
+ 
+ /* Message 6 with a route's outputs enabled */
+@@ -1528,7 +1614,7 @@ static int pnx4008_dsp_set_gain(struct pnx4008_dsp *dsp)
+ {
+ 	bool mic = dsp->capture_live || dsp->mic_left;
+ 	bool hp = dsp->route == ROUTE_HEADPHONES;
+-	u32 gain = 0x7fff * dsp->volume / VOLUME_MAX;
++	u32 gain = 0x7fff * (dsp->music ? MUSIC_OUT_VOLUME : dsp->volume) / VOLUME_MAX;
+ 
+ 	/* The voice stream's own block, as Symbian's; the gain is in its second halfword */
+ 	if (dsp->voice) {
+@@ -1549,6 +1635,7 @@ static int pnx4008_dsp_fev_clear(struct pnx4008_dsp *dsp)
+ 	void __iomem *fev = dsp->params + FEV_OFF;
+ 	unsigned int i;
+ 
++	dsp->music_live = false;
+ 	for (i = 0; i < FEV_WORDS; i++)
+ 		writew(0, fev + 2 * i);
+ 	return pnx4008_dsp_msg(dsp, MSG_FEV, FEV_WORDS, FEV_SHARED_OFF);
+@@ -1859,6 +1946,7 @@ static void pnx4008_dsp_standby_work(struct work_struct *work)
+ 	/* Not while playing, nor with the FM radio's line in (fm-listen.sh) as the source */
+ 	if (!dsp->asleep && !READ_ONCE(dsp->main.substream) &&
+ 	    !READ_ONCE(dsp->second.substream) && !READ_ONCE(dsp->capture) &&
++	    !READ_ONCE(dsp->music) &&
+ 	    !dsp->mic_left && dsp->source == SOURCE_PCM &&
+ 	    readw(dsp->params + FEV_OFF + 2) != FEV_SRC_LINE_IN)
+ 		pnx4008_dsp_standby(dsp);
+@@ -1887,7 +1975,9 @@ static int pnx4008_dsp_route_get(struct snd_kcontrol *kctl, struct snd_ctl_elem_
+ {
+ 	struct pnx4008_dsp *dsp = snd_kcontrol_chip(kctl);
+ 
+-	uctl->value.enumerated.item[0] = READ_ONCE(dsp->route);
++	mutex_lock(&dsp->power_lock);
++	uctl->value.enumerated.item[0] = dsp->music ? dsp->music_route : dsp->route;
++	mutex_unlock(&dsp->power_lock);
+ 	return 0;
+ }
+ 
+@@ -1905,10 +1995,14 @@ static int pnx4008_dsp_route_put(struct snd_kcontrol *kctl, struct snd_ctl_elem_
+ 	 */
+ 	cancel_delayed_work_sync(&dsp->standby_work);
+ 	mutex_lock(&dsp->power_lock);
++	if (!dsp->music)
++		dsp->hush = false;	/* asked for: to be heard */
+ 	if (route_is_voice(route) != route_is_voice(dsp->route) &&
+-	    (dsp->main.substream || dsp->second.substream || dsp->capture ||
++	    (dsp->main.substream || dsp->second.substream || dsp->capture || dsp->music ||
+ 	     dsp->source != SOURCE_PCM)) {
+ 		ret = -EBUSY;		/* the voice routes have a stream format of their own */
++	} else if (dsp->music) {
++		dsp->music_route = route;	/* for when it closes */
+ 	} else if (dsp->capture && route != dsp->route &&
+ 		   (route == ROUTE_BLUETOOTH || dsp->route == ROUTE_BLUETOOTH)) {
+ 		ret = -EBUSY;		/* another microphone: the recording starts anew */
+@@ -2361,7 +2455,8 @@ static int pnx4008_dsp_capture_open(struct snd_pcm_substream *substream)
+ 	/* from here on: the DSP fills the first halves while this waits */
+ 	cpu_latency_qos_add_request(&dsp->cap_qos, 0);
+ 	mutex_lock(&dsp->power_lock);
+-	if (dsp->second.substream && !dsp->voice) {	/* it has slot 2, which line in needs */
++	/* the second stream has slot 2, as line in; with the finished music: untried */
++	if ((dsp->second.substream && !dsp->voice) || dsp->music) {
+ 		mutex_unlock(&dsp->power_lock);
+ 		cpu_latency_qos_remove_request(&dsp->cap_qos);
+ 		return -EBUSY;
+@@ -2485,6 +2580,156 @@ static const struct snd_pcm_ops pnx4008_dsp_capture_ops = {
+ 	.pointer = pnx4008_dsp_capture_pointer,
+ };
+ 
++static const struct snd_pcm_hardware pnx4008_dsp_music_hw = {
++	.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
++		SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER,
++	.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	.rates = SNDRV_PCM_RATE_48000,
++	.rate_min = 48000,
++	.rate_max = 48000,
++	.channels_min = 2,
++	.channels_max = 2,
++	.buffer_bytes_max = CAPTURE_BUFFER_MAX,
++	.period_bytes_min = MUSIC_OUT_HALF,
++	.period_bytes_max = CAPTURE_BUFFER_MAX / 2,
++	.periods_min = 2,
++	.periods_max = CAPTURE_BUFFER_MAX / MUSIC_OUT_HALF,
++};
++
++/* Back to the route from before. Called with power_lock held */
++static void pnx4008_dsp_music_stop(struct pnx4008_dsp *dsp)
++{
++	spin_lock_irq(&dsp->lock);
++	dsp->music = NULL;
++	spin_unlock_irq(&dsp->lock);
++	apbp_wr(dsp, APBP_PMASK, apbp_rd(dsp, APBP_PMASK) | MUSIC_OUT_SEM);
++	apbp_wr(dsp, APBP_PCLEAR, MUSIC_OUT_SEM);
++	/* what still plays was for the headphones: not aloud when their connection breaks */
++	dsp->hush = dsp->main.substream || dsp->second.substream;
++	if (dsp->asleep)
++		dsp->route = dsp->music_route;
++	else if (pnx4008_dsp_set_route(dsp, dsp->music_route))
++		dev_warn(dsp->dev, "cannot set the route after the music's output\n");
++}
++
++static int pnx4008_dsp_music_close(struct snd_pcm_substream *substream)
++{
++	struct pnx4008_dsp *dsp = snd_pcm_substream_chip(substream);
++
++	synchronize_irq(dsp->irq);	/* one may still use the stream */
++	mutex_lock(&dsp->power_lock);
++	pnx4008_dsp_music_stop(dsp);
++	mutex_unlock(&dsp->power_lock);
++	cpu_latency_qos_remove_request(&dsp->music_qos);
++	pnx4008_dsp_schedule_standby(dsp);
++	return 0;
++}
++
++/*
++ * The finished music, for Bluetooth headphones: of the route Headphones, whatever is set, as that
++ * one goes through the part of the chain that the DSP copies; with its amplifier off.
++ */
++static int pnx4008_dsp_music_open(struct snd_pcm_substream *substream)
++{
++	struct pnx4008_dsp *dsp = snd_pcm_substream_chip(substream);
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	int ret;
++
++	cancel_delayed_work_sync(&dsp->standby_work);
++	cpu_latency_qos_add_request(&dsp->music_qos, 0);
++	mutex_lock(&dsp->power_lock);
++	if (route_is_voice(dsp->route) || dsp->capture || dsp->mic_left ||
++	    dsp->source != SOURCE_PCM) {
++		ret = -EBUSY;		/* the radio: untried */
++	} else {
++		dsp->music_route = dsp->route;
++		dsp->music_running = false;
++		dsp->hush = true;
++		spin_lock_irq(&dsp->lock);
++		dsp->music = substream;
++		spin_unlock_irq(&dsp->lock);
++		if (dsp->asleep) {
++			dsp->route = ROUTE_HEADPHONES;
++			ret = pnx4008_dsp_wake(dsp);
++		} else {
++			ret = pnx4008_dsp_set_route(dsp, ROUTE_HEADPHONES);
++		}
++		if (ret) {
++			pnx4008_dsp_music_stop(dsp);
++		} else {
++			apbp_wr(dsp, APBP_PCLEAR, MUSIC_OUT_SEM);
++			apbp_wr(dsp, APBP_PMASK, apbp_rd(dsp, APBP_PMASK) & ~MUSIC_OUT_SEM);
++		}
++	}
++	mutex_unlock(&dsp->power_lock);
++	if (ret) {
++		cpu_latency_qos_remove_request(&dsp->music_qos);
++		pnx4008_dsp_schedule_standby(dsp);
++		return ret;
++	}
++
++	runtime->hw = pnx4008_dsp_music_hw;
++	/* the interrupt copies whole halves and wraps at the buffer's end */
++	ret = snd_pcm_hw_constraint_integer(runtime, SNDRV_PCM_HW_PARAM_PERIODS);
++	if (ret >= 0)
++		ret = snd_pcm_hw_constraint_step(runtime, 0, SNDRV_PCM_HW_PARAM_PERIOD_SIZE,
++						 MUSIC_OUT_FRAMES);
++	if (ret < 0) {
++		pnx4008_dsp_music_close(substream);
++		return ret;
++	}
++	return 0;
++}
++
++static int pnx4008_dsp_music_prepare(struct snd_pcm_substream *substream)
++{
++	struct pnx4008_dsp *dsp = snd_pcm_substream_chip(substream);
++
++	dsp->music_pos = 0;
++	dsp->music_period = 0;
++	return 0;
++}
++
++static int pnx4008_dsp_music_trigger(struct snd_pcm_substream *substream, int cmd)
++{
++	struct pnx4008_dsp *dsp = snd_pcm_substream_chip(substream);
++	bool run;
++
++	switch (cmd) {
++	case SNDRV_PCM_TRIGGER_START:
++	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
++	case SNDRV_PCM_TRIGGER_RESUME:
++		run = true;
++		break;
++	case SNDRV_PCM_TRIGGER_STOP:
++	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
++	case SNDRV_PCM_TRIGGER_SUSPEND:
++		run = false;
++		break;
++	default:
++		return -EINVAL;
++	}
++	spin_lock(&dsp->lock);
++	dsp->music_running = run;
++	spin_unlock(&dsp->lock);
++	return 0;
++}
++
++static snd_pcm_uframes_t pnx4008_dsp_music_pointer(struct snd_pcm_substream *substream)
++{
++	struct pnx4008_dsp *dsp = snd_pcm_substream_chip(substream);
++
++	return bytes_to_frames(substream->runtime, READ_ONCE(dsp->music_pos));
++}
++
++static const struct snd_pcm_ops pnx4008_dsp_music_ops = {
++	.open = pnx4008_dsp_music_open,
++	.close = pnx4008_dsp_music_close,
++	.prepare = pnx4008_dsp_music_prepare,
++	.trigger = pnx4008_dsp_music_trigger,
++	.pointer = pnx4008_dsp_music_pointer,
++};
++
+ static const struct snd_pcm_ops pnx4008_dsp_ops = {
+ 	.open = pnx4008_dsp_open,
+ 	.close = pnx4008_dsp_close,
+@@ -2553,6 +2798,8 @@ static int pnx4008_dsp_probe(struct platform_device *pdev)
+ 		dsp->second.sem = SECOND_SEM;
+ 		dsp->second.area = devm_ioremap(dev, dsp->shared + SECOND_AREA,
+ 						dsp->second.area_bytes);
++		dsp->music_area = devm_ioremap(dev, dsp->shared + MUSIC_OUT_AREA,
++					       2 * MUSIC_OUT_HALF);
+ 	}
+ 	/* Optional: the codec registers and the amplifiers, for routes and standby */
+ 	if (platform_get_resource(pdev, IORESOURCE_MEM, 4)) {
+@@ -2655,6 +2902,17 @@ static int pnx4008_dsp_probe(struct platform_device *pdev)
+ 		snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_CAPTURE, &pnx4008_dsp_capture_ops);
+ 	snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_VMALLOC, NULL, 0, 0);
+ 
++	/* The finished music; not after a FM handover, whose route Symbian set up */
++	if (dsp->music_area && dsp->audio && !fm_handover) {
++		ret = snd_pcm_new(card, "DSP Output", 1, 0, 1, &pcm);
++		if (ret)
++			return ret;
++		pcm->private_data = dsp;
++		strscpy(pcm->name, "DSP Output", sizeof(pcm->name));
++		snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_CAPTURE, &pnx4008_dsp_music_ops);
++		snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_VMALLOC, NULL, 0, 0);
++	}
++
+ 	/* FM: after Symbian's FM radio, or wherever the driver can set up line in itself */
+ 	if (fm_handover || (dsp->codec_input && dsp->params && dsp->audio)) {
+ 		ret = snd_ctl_add(card, snd_ctl_new1(&pnx4008_dsp_source_ctl, dsp));
+-- 
+2.53.0
+

@@ -2577,6 +2577,70 @@ A call of 180 s between the P1i with the JLab GO Sport+ and a PC over USB: the v
 
 Not tried: other headphones, a call over Wi-Fi (the same 2.4 GHz band), changing to the earpiece during the call.
 
+## 12.67 The DSP hands the processed music back (2026-12-29)
+
+Music on Bluetooth headphones does not pass the DSP: the ARM encodes it. Symbian sent it through the DSP first and got it
+back to encode (`suzifev.h`: "ARM_PCM1 playback on Music stream On primary speaker path+ARMPCM2_Uplink"). This works from
+Linux, on kernel #257 beside the driver's own playback, with `dsptool` and `miccap`:
+
+| Step | What | Values |
+|---|---|---|
+| 1 | message 117, buffer and format | `(0x3c40, 8)`: 48 kHz stereo; 0 is 8 kHz, anything else is refused (status 3) |
+| 2 | FEV as playing, halfword 2 with `0x0020` | headphones: `0 0100 00a0 48b4 0 0` |
+| 3 | read a half at each semaphore 7, then set PSEM 7 | halves of 960 bytes (5 ms) at shared `0x3c40` |
+
+Taken off by the FEV without the bit. Message 117 has to be sent before each start.
+
+The firmware copies what goes to the headphones' DAC, at the end of the chain, so the equalizer, the volume and the
+conversion to 48 kHz are in it. A tone (1 kHz left, 2 kHz right, peak 8000) on the route "Headphones" with nothing
+plugged in, 7 s each:
+
+- 200 halves a second, none missing, silent or out of order, channels right, everything else 68 dB below the tone; a
+  44.1 kHz file comes out at 48 kHz just as clean.
+- Playback Volume 13 instead of 26 halves the level; "Mega Bass" changes it. At full volume the level would be about 5.6 dB
+  below the file's (computed from volume 26).
+
+Whether PSEM 7 is needed is not known. The driver's part and how it sounds: 12.68.
+
+## 12.68 Music on Bluetooth headphones through the DSP, with its equalizer (2026-12-29)
+
+    player -> hw:0,0 -> DSP (equalizer, filters, 48 kHz) -> hw:0,1 -> p1i-bt music -> btheadphones (SBC)
+
+**Driver** (patch 0130, kernel #259): a second PCM device, "DSP Output", capture only, 48 kHz stereo, periods of whole
+halves (5 ms).
+
+- While it is open the route is "Headphones", as the copy is taken from that chain; a route set meanwhile is for
+  afterwards. The phone's own amplifiers are off, and stay off after it closes until the running song ends: when the
+  headphones are lost, nothing plays aloud.
+- The volume is fixed at 78 of 100, whatever "Playback Volume" says: with "Mega Bass" (measured: +7 dB at 30 to 80 Hz, +5.6
+  at 80 to 200, -2 in the middle, +2 at the top) the peaks of a loud song just fit. So it is quieter than the direct way.
+- Refused (EBUSY) with a voice route, a microphone capture or the FM radio, and those while it is open.
+
+Checked with tones: levels as computed, no phase jump at 44.1 and 48 kHz, also when opened during playback, after standby and
+with the reader killed. 50 s of a song came out complete.
+
+**`p1i-bt music`** passes it on. It says "playing" once the driver has the amplifiers off; a player must wait for that.
+
+- The player on `hw:0,0` runs at normal priority. With real-time priority it fills the card's long buffer at the start and
+  holds up what the kernel sends to the chip for 280 to 290 ms (2 of 2 starts; none without).
+- `aplay` writes 2048 frames at a time: two full packets. With 75 ms periods there were about a fifth more packets, many of
+  them part-filled.
+- CPU: 51 % for the whole phone, direct 56 %.
+
+fbshell's players use it when `/etc/fbshell/bluetooth.conf` has `card = /usr/local/sbin/p1i-bt music`; without the device
+they play to the headphones directly.
+
+**Gaps that were not from this.** In the first listening tests there were up to 10 gaps a minute, with the direct way too. A
+`btmon` recording of one such minute: all 2904 packets complete, in order, the decoded sound without a jump against the song,
+but about 11 times the headphones took nothing for 137 to 169 ms. Waits of 45 to 67 ms are normal and not heard. Later the
+same evening there were none in 96 s, 170 s and 60 s with the same settings, and the user heard none. Cause not found; not
+the DSP, the song, the clock (2 ppm), the phone's Wi-Fi chip, a Bluetooth search of the PC next to it, page scan, or
+holding the phone. Holding the stream for 0.25 s at the start, for more reserve in the headphones, did not help.
+
+Open: the first 5 ms of a second sound (12.53) come out of the DSP unattenuated, seen in these recordings; changing
+the equalizer during playback makes a jump of about 3.5 times the level; the headphones once ended the connection by
+themselves (reason 0x13) between two players and were back after a second.
+
 ## 13. File map
 
 | Path | Relevance |
@@ -2603,5 +2667,5 @@ Not tried: other headphones, a call over Wi-Fi (the same 2.4 GHz band), changing
 | `p1i_kernel/linux/sound/arm/pnx4008-dsp.c` | Current ALSA/DSP ownership and capture/playback restrictions |
 | `p1i_kernel/btsco.c` | Opens a call link to Bluetooth headphones and holds it, for `p1i-bt call` (12.66) |
 | `p1i_kernel/btbgb.c` | Starts the Bluetooth chip as hci0 and starts it again when it is lost (12.57, 12.59, 12.61, 12.64) |
-| `p1i_kernel/debian-overlay/usr/local/sbin/p1i-bt` | Bluetooth headphones: start, connect, play, stop (12.59), search, pair, forget (12.63) |
+| `p1i_kernel/debian-overlay/usr/local/sbin/p1i-bt` | Bluetooth headphones: start, connect, play, stop (12.59), search, pair, forget (12.63), music through the DSP (12.68) |
 | `p1i_kernel/dsptool.c`, `NOTES-dsp.md` | DSP tooling and shared-memory/message background |

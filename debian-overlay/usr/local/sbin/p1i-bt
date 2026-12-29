@@ -11,6 +11,8 @@
 #                         pair (PIN 0000 if none is given) and connect
 #   p1i-bt forget ADDRESS
 #   p1i-bt play FILE...   play MP3 files on them
+#   p1i-bt music          play on them what the DSP plays (hw:0,0), with its equalizer, until this is
+#                         killed; the phone itself is silent meanwhile
 #   p1i-bt call           open a call link to them and hold it until this is killed; the sound
 #                         takes the way through the DSP (ear-path.sh bluetooth, call.sh -B)
 #   p1i-bt status
@@ -18,11 +20,13 @@
 #
 # Nobody else's devices are contacted: "search" listens to who answers and asks only headphones
 # and speakers for their names, no TVs, phones or computers, as BlueZ's own search would.
-# This and the settings below: NOTES-modem-audio.md 12.57 to 12.66.
+# This and the settings below: NOTES-modem-audio.md 12.57 to 12.68.
 SPEED=460800
 # Loudness. Full scale is far too loud. LEVEL is bluealsa's own volume (0 to 127) for whatever
 # is played: 11 = -35 dB. OWN_MAX is the most that is left of the headphones' own (0 to 127).
+# "music" keeps what is set, up to LEVEL_MAX.
 LEVEL=11
+LEVEL_MAX=16
 OWN_MAX=110
 # In a call: the headphones' speaker and microphone gain (0 to 15)
 CALL_SPEAKER=5
@@ -67,8 +71,9 @@ own_volume() {
 
 # Set and check the loudness of the connected headphones; fails if it stays too high
 quiet() {
-	bluealsa-cli volume "$1" $LEVEL
-	bluealsa-cli volume "$1" | grep -q "L: $LEVEL R: $LEVEL\$" || return 1
+	l=${2:-$LEVEL}
+	bluealsa-cli volume "$1" "$l"
+	bluealsa-cli volume "$1" | grep -q "L: $l R: $l\$" || return 1
 	own=$(own_volume)
 	[ "${own:-0}" -le $OWN_MAX ]
 }
@@ -235,6 +240,44 @@ play() {
 	done
 }
 
+# The DSP's finished music from the driver's second device (12.68). Ends when the headphones are gone
+music() {
+	p=$(pcm)
+	[ -n "$p" ] || { echo "no headphones connected"; return 1; }
+	l=$(bluealsa-cli volume "$p" | sed -n 's/^Volume: L: \([0-9]*\) R: \1$/\1/p')
+	[ "${l:-99}" -le $LEVEL_MAX ] || l=$LEVEL
+	quiet "$p" "$l" || { echo "the volume cannot be set, not playing"; return 1; }
+	fifo=/run/p1i-bt.$$
+	mkfifo $fifo || return 1
+	chrt -f $PRIO arecord -q -D hw:0,1 -t raw -f S16_LE -r 48000 -c 2 -F 20000 -B 500000 \
+		>$fifo 2>>$LOG &
+	in=$!
+	# in blocks of two full Bluetooth packets (1024 frames each)
+	chrt -f $PRIO aplay -q -D btheadphones -t raw -f S16_LE -r 48000 -c 2 \
+		--period-size=2048 --buffer-size=16384 \
+		<$fifo >/dev/null 2>&1 &
+	out=$!
+	# without its reader arecord ends too
+	trap 'rm -f $fifo; kill $out 2>/dev/null; wait; exit 0' TERM INT HUP
+	# "playing" once the driver has the phone's own amplifiers off: music may start then
+	n=0
+	until readlink /proc/$in/fd/* 2>/dev/null | grep -q pcmC0D1c; do
+		[ $((n += 1)) -le 50 ] && kill -0 $out 2>/dev/null || break
+		sleep 0.1
+	done
+	rm -f $fifo
+	# it ends at once if the headphones cannot be opened
+	sleep 0.3
+	if [ $n -le 50 ] && kill -0 $out 2>/dev/null && kill -0 $in 2>/dev/null; then
+		echo "playing"
+	else
+		kill $out 2>/dev/null
+	fi
+	wait
+	echo "ended: the headphones are gone, or the DSP is in use"
+	return 1
+}
+
 # A second bluealsa only for the hands-free profile, so that music has no part in it. The JLab ends
 # the connection when a link opens without that profile. mSBC is off: the chip has no codec for it
 call() {
@@ -294,10 +337,10 @@ stop() {
 cmd=$1
 [ $# -eq 0 ] || shift
 case $cmd in
-start | status | stop | devices | search | call) $cmd ;;
+start | status | stop | devices | search | call | music) $cmd ;;
 connect) locked connect "$1" ;;
 pair) locked pair "$1" "$2" ;;
 forget) forget "$1" ;;
 play) [ $# -gt 0 ] || { echo "usage: p1i-bt play FILE..."; exit 1; }; play "$@" ;;
-*) sed -n '3,17s/^# *//p' "$0"; exit 1 ;;
+*) sed -n '3,19s/^# *//p' "$0"; exit 1 ;;
 esac
