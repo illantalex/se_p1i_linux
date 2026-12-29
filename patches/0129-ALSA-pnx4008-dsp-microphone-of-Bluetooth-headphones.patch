@@ -1,0 +1,44 @@
+From 2f878743c79806e54f7e29f1e57f9689e9d6a15c Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Tue, 29 Dec 2026 21:06:32 +0100
+Subject: [PATCH] ALSA: pnx4008-dsp: microphone of Bluetooth headphones
+
+The recording on the route "Bluetooth" was all zeros. Slot 3's type there was
+7, from Symbian's tables; on the phone only 6 delivers the link's input, as on
+the other routes for calls. Message 81 alone chooses between the Bluetooth
+chip (slot 0) and the phone's microphone (slot 1).
+
+Found with a 600 Hz tone from a PC on the other end of the call link, then
+checked with a voice through the headphones' microphone on the P1i.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sound/arm/pnx4008-dsp.c | 5 ++---
+ 1 file changed, 2 insertions(+), 3 deletions(-)
+
+diff --git a/sound/arm/pnx4008-dsp.c b/sound/arm/pnx4008-dsp.c
+index 63eeca34e..77b936485 100644
+--- a/sound/arm/pnx4008-dsp.c
++++ b/sound/arm/pnx4008-dsp.c
+@@ -161,8 +161,7 @@
+ #define PCM_IN_SLOT1	0x1001	/* the link's slot 1, as Symbian */
+ #define PCM_IN_SLOT0	0x0001	/* slot 0, the Bluetooth chip */
+ #define SLOT_TYPES_UPLINK 0x0800	/* message 7: slot 1 unchanged, slot 2 = 8, the uplink's loopback */
+-#define SLOT3_MIC	6	/* message 7: slot 3 = the link's slot 1, the microphone */
+-#define SLOT3_BLUETOOTH	7	/* slot 0, the Bluetooth headphones' microphone */
++#define SLOT3_MIC	6	/* message 7: slot 3 = the link's input; Symbian's 7 is silent */
+ #define SLOT_UPLINK	0x0300	/* slot 3 in the high byte */
+ #define PATH_UPLINK	0x0302	/* message 8, second halfword: as Symbian's */
+ 
+@@ -1468,7 +1467,7 @@ static const struct voice_route voice_routes[] = {
+ 	{ headset_filter, headset_uplink, OUTPUT_HEADSET, SLOT_VOICE | 0x08,
+ 	  0x4b88, 0x07f0, SLOT3_MIC, PCM_IN_SLOT1 },
+ 	{ bluetooth_filter, bluetooth_uplink, OUTPUT_BLUETOOTH, SLOT_VOICE | 0x00,
+-	  0x4988, 0x05f0, SLOT3_BLUETOOTH, PCM_IN_SLOT0 },
++	  0x4988, 0x05f0, SLOT3_MIC, PCM_IN_SLOT0 },
+ };
+ 
+ static const struct voice_route *voice_route(unsigned int route)
+-- 
+2.53.0
+

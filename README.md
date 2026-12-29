@@ -27,7 +27,7 @@ here. No reflashing; `reboot` returns to Symbian.
 | USB host | OHCI (full speed) on the Fast-Port, switched to and from device mode by what is plugged in (`p1i-usbmode`, below); tested: SIMCom A7672E LTE modem (RNDIS + AT ports), 6.7 Mbit/s download |
 | Serial | 8250 console on UART6 (optional, needs soldering), UART5 |
 | Wi-Fi | Philips BGW200 (802.11b only): `wlan0`, scan, open and WPA2-PSK (CCMP) networks through `wpa_supplicant`; ~450 KB/s each way, ping ~4 ms; polling (below) |
-| Bluetooth | Philips BGB204 (Bluetooth 1.2) as `hci0`, started by hand with `p1i-bt start`: music to Bluetooth headphones (A2DP) with BlueZ and bluez-alsa; experimental; calls: only the sound to the headphones so far (NOTES-modem-audio.md 12.64); Wi-Fi works at the same time |
+| Bluetooth | Philips BGB204 (Bluetooth 1.2) as `hci0`, started by hand with `p1i-bt start`: music to Bluetooth headphones (A2DP) with BlueZ and bluez-alsa; experimental; call sound works both ways through the DSP, but `call.sh` does not use it yet (NOTES-modem-audio.md 12.64, 12.65); Wi-Fi works at the same time |
 
 Not yet: fast or interrupt-driven Memory Stick access, camera, the GSM
 baseband, and power management. The kernel does not initialise the display controller or the
@@ -37,7 +37,7 @@ panel itself, so it relies on starting from Symbian.
 
 | Path | What |
 |---|---|
-| `patches/` | The kernel changes, 128 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
+| `patches/` | The kernel changes, 129 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
 | `p1i.config` | Kernel config fragment, applied with `KCONFIG_ALLCONFIG` on top of `allnoconfig` |
 | `dts/pnx4008-p1i.dts` | Board device tree (the copy to edit; `build.sh` syncs it into `linux/`) |
 | `dts/pnx4008-p1i-host.dts` | The same with the Fast-Port as USB host only (no switching) |

@@ -2494,7 +2494,7 @@ Only one is connected at a time, since the ALSA device takes the one that connec
 ## 12.64 Calls on Bluetooth headphones: the sound to them works (2026-12-29)
 
 Sound that `aplay` plays goes through the DSP to Bluetooth headphones over a call link (SCO). Heard with the JLab GO
-Sport+ on trial kernel #256. The headphones' microphone is not tried, and `call.sh` does not know this path yet.
+Sport+ on trial kernel #256. The headphones' microphone came with #257: 12.65.
 
     p1i-bt start
     bluealsa -B test -p hfp-ag -c -mSBC &         # and connect the hands-free profile (0000111e-...)
@@ -2529,9 +2529,33 @@ with 7.5 s all were there. A call should open the link while it still rings.
 **Loudness so far:** the headphones' speaker gain (`+VGS`) 5 of 15, Playback Volume 20, beeps at 2600 and 5200 of 32767.
 Quiet; to be raised in small steps.
 
-The microphone's part of the route (message 7 slot 3 = 7, message 81 = `0x0001`, table `u_bt_hbh_6xx.aat`) follows Symbian's
-tables and has only run in the emulator. The filter is neutral with Symbian's gain, 1619 / 512: the one in
+The filter is neutral with Symbian's gain, 1619 / 512: the one in
 `bt_hbh_6xx_vid.aat` is for one headset of Sony Ericsson's.
+
+## 12.65 Calls on Bluetooth headphones: their microphone works too (2026-12-29)
+
+With kernel #257 (patch 0129) a recording on the route "Bluetooth" has the voice from the headphones' microphone, while
+sound plays to them: JLab GO Sport+, `+VGM` 15, Symbian's processing on, speech at 300 to 870 rms, 2 to 5 in a pause.
+
+- **Message 7, slot 3 = type 6**, as for the phone's microphone, not 7 as in Symbian's tables. With 7 every sample is
+  exactly 0, on slots 0 and 2, and for the phone's own microphone on slot 1 as well.
+- Message 81 chooses the input: `0x0001` slot 0, the Bluetooth chip; `0x1001` slot 1, the phone's microphone. Slot 2 is
+  empty. Its low half, `0x0001` or `0x0100` (Symbian uses both), makes no difference in the firmware.
+- The DSP emulator shows types 6 and 7 as the same. It is **no proof for anything that touches the PCM input**.
+
+**A test without headphones.** A PC with Bluetooth opens the call link to the phone, sends a tone and measures what comes
+back. The PC has to be the caller, since it refuses calls from devices it does not know. With the processing off (FEV
+halfword 5 = `0x0010`): 600 Hz from the PC arrived in the DSP at 4016 rms, 1000 Hz from the DSP at the PC.
+
+**A silent recording needs a control.** Several runs blamed the chip because all slots were 0. The phone's own microphone,
+recorded with the same hand-sent messages, was 0 as well: the messages were wrong, not the chip.
+
+**Not the cause:** Symbian's other commands at the start of the chip, `0xFC29 04 00` and `0xFC2B 00 00 02` (accepted), and
+the modem's `POWER_ON`. The microphone works without the two commands and with `POWER_ON 1`.
+
+**Call sound over the UART instead** (SCO over HCI, without DSP and modem) did not work. The chip reports 0 buffers for
+it. Vendor command `0xFC1D` takes only 0 or 1, probably a choice of the sound's path, but no sound packet came with either,
+nor with `0xFC07 00` before it or Host_Buffer_Size sent. Sound packets sent to the chip make it fail within a second.
 
 ## 13. File map
 
