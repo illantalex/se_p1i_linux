@@ -2557,6 +2557,26 @@ the modem's `POWER_ON`. The microphone works without the two commands and with `
 it. Vendor command `0xFC1D` takes only 0 or 1, probably a choice of the sound's path, but no sound packet came with either,
 nor with `0xFC07 00` before it or Host_Buffer_Size sent. Sound packets sent to the chip make it fail within a second.
 
+## 12.66 A call on Bluetooth headphones: `call.sh -B` (2026-12-29)
+
+A call of 180 s between the P1i with the JLab GO Sport+ and a PC over USB: the voice from the headphones' microphone was
+"clear enough" on the PC, the PC's voice clear in the headphones, no echo.
+
+    p1i-bt start
+    /root/mic/call.sh -B 192.168.7.1              # ends with Ctrl-C, or when the headphones are gone
+
+- `p1i-bt call` starts a second `bluealsa` for the hands-free profile only, connects it, sets the gains (`+VGS` 5,
+  `+VGM` 15) and holds the call link with `btsco` (`btsco.c`) until it is killed.
+- `call.sh -B` sets the route, starts that, waits 6 s for the headphones to switch, and calls: about 13 s before the first
+  sound. When the link is lost the call ends, as the driver refuses to change this route while something records.
+- **Loudness:** Playback Volume 8 was a little too quiet, 11 is loud enough and clear; 11 is the default.
+- No packet was lost either way (9000 to the PC), round trip up to 27 ms without the sound buffers, about 30% CPU on
+  the phone.
+- **8 dropouts** of the playback in the 180 s, spread over the call; the earpiece had about 1 a minute (12.41). Nobody
+  noticed them. The cause is not known.
+
+Not tried: other headphones, a call over Wi-Fi (the same 2.4 GHz band), changing to the earpiece during the call.
+
 ## 13. File map
 
 | Path | Relevance |
@@ -2581,6 +2601,7 @@ nor with `0xFC07 00` before it or Host_Buffer_Size sent. Sound packets sent to t
 | `p1i_kernel/rootfs/root/opa.sh`, `p1imodem.c` | OPA/CAIF tools from before it, for experiments |
 | `p1i_kernel/rootfs/root/mic-loop.sh`, `opa-apf.sh`, `opa-profile.sh` | Microphone loop from Linux with this boot's callback (12.24) |
 | `p1i_kernel/linux/sound/arm/pnx4008-dsp.c` | Current ALSA/DSP ownership and capture/playback restrictions |
+| `p1i_kernel/btsco.c` | Opens a call link to Bluetooth headphones and holds it, for `p1i-bt call` (12.66) |
 | `p1i_kernel/btbgb.c` | Starts the Bluetooth chip as hci0 and starts it again when it is lost (12.57, 12.59, 12.61, 12.64) |
 | `p1i_kernel/debian-overlay/usr/local/sbin/p1i-bt` | Bluetooth headphones: start, connect, play, stop (12.59), search, pair, forget (12.63) |
 | `p1i_kernel/dsptool.c`, `NOTES-dsp.md` | DSP tooling and shared-memory/message background |

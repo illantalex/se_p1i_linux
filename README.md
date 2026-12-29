@@ -27,7 +27,7 @@ here. No reflashing; `reboot` returns to Symbian.
 | USB host | OHCI (full speed) on the Fast-Port, switched to and from device mode by what is plugged in (`p1i-usbmode`, below); tested: SIMCom A7672E LTE modem (RNDIS + AT ports), 6.7 Mbit/s download |
 | Serial | 8250 console on UART6 (optional, needs soldering), UART5 |
 | Wi-Fi | Philips BGW200 (802.11b only): `wlan0`, scan, open and WPA2-PSK (CCMP) networks through `wpa_supplicant`; ~450 KB/s each way, ping ~4 ms; polling (below) |
-| Bluetooth | Philips BGB204 (Bluetooth 1.2) as `hci0`, started by hand with `p1i-bt start`: music to Bluetooth headphones (A2DP) with BlueZ and bluez-alsa; experimental; call sound works both ways through the DSP, but `call.sh` does not use it yet (NOTES-modem-audio.md 12.64, 12.65); Wi-Fi works at the same time |
+| Bluetooth | Philips BGB204 (Bluetooth 1.2) as `hci0`, started by hand with `p1i-bt start`: music to Bluetooth headphones (A2DP) with BlueZ and bluez-alsa; experimental; calls with sound both ways through the DSP, `call.sh -B` (NOTES-modem-audio.md 12.64 to 12.66); Wi-Fi works at the same time |
 
 Not yet: fast or interrupt-driven Memory Stick access, camera, the GSM
 baseband, and power management. The kernel does not initialise the display controller or the
@@ -46,6 +46,7 @@ panel itself, so it relies on starting from Symbian.
 | `initramfs.list` | Initramfs entries that need root to create (`/dev/console`) |
 | `gpiod-multi.c`, `memdump.c`, `evdump.c`, `p1ikbd.c`, `dsptool.c`, `miccap.c` | One static multi-call binary: libgpiod tools, a `/dev/mem` dumper, an input-event viewer, the keypad daemon, audio DSP experiments, raw microphone capture |
 | `btbgb.c` | Starts the Bluetooth chip (Philips BGB204 on UART7) as `hci0`: reset, baud rate, firmware patch, line discipline, restart when the chip is lost; built on its own. Experimental, see NOTES-modem-audio.md 12.57 to 12.63 |
+| `btsco.c` | Opens a call link to Bluetooth headphones and holds it, for `p1i-bt call`; built on its own, goes to `/usr/local/sbin` |
 | `bgwtool.c` | WLAN (Philips BGW200 on SPI1) from user space, the reference for the kernel driver: firmware boot, Init, scan, connect, WPA2; built on its own, used by `rootfs/root/wlanboot.sh`; not usable while the `bgw200` driver has the module |
 | `initramfs-init.sh` | `/init`: switches to a Linux root on the Memory Stick (partition 2) if there is one, else runs the BusyBox system |
 | `mkdebian.sh` | Builds a minimal Debian armel root (sysvinit) as a tarball, on the PC |
@@ -209,6 +210,7 @@ A test call between the phone and the PC over USB (`p1icall.c`; not encrypted):
 
     ./p1icall-pc -a pulse 192.168.7.2                     # on the PC, with headphones
     /root/mic/call.sh 192.168.7.1                         # on the phone, at volume 8; Ctrl-C ends it
+    /root/mic/call.sh -B 192.168.7.1                      # the same on Bluetooth headphones ("p1i-bt start" first)
 
 ## Wi-Fi
 

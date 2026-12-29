@@ -11,17 +11,22 @@
 #                         pair (PIN 0000 if none is given) and connect
 #   p1i-bt forget ADDRESS
 #   p1i-bt play FILE...   play MP3 files on them
+#   p1i-bt call           open a call link to them and hold it until this is killed; the sound
+#                         takes the way through the DSP (ear-path.sh bluetooth, call.sh -B)
 #   p1i-bt status
 #   p1i-bt stop           stop all of it and switch the chip off
 #
 # Nobody else's devices are contacted: "search" listens to who answers and asks only headphones
 # and speakers for their names, no TVs, phones or computers, as BlueZ's own search would.
-# This and the settings below: NOTES-modem-audio.md 12.57 to 12.63.
+# This and the settings below: NOTES-modem-audio.md 12.57 to 12.66.
 SPEED=460800
 # Loudness. Full scale is far too loud. LEVEL is bluealsa's own volume (0 to 127) for whatever
 # is played: 11 = -35 dB. OWN_MAX is the most that is left of the headphones' own (0 to 127).
 LEVEL=11
 OWN_MAX=110
+# In a call: the headphones' speaker and microphone gain (0 to 15)
+CALL_SPEAKER=5
+CALL_MIC=15
 # Real-time priority of the sound programs. Without it anything else that runs during a Wi-Fi
 # download makes gaps, see 12.62
 PRIO=10
@@ -230,6 +235,38 @@ play() {
 	done
 }
 
+# A second bluealsa only for the hands-free profile, so that music has no part in it. The JLab ends
+# the connection when a link opens without that profile. mSBC is off: the chip has no codec for it
+call() {
+	[ -n "$(linked)" ] || locked connect || return 1
+	a=$(linked | head -1)
+	hf="" link=""
+	trap 'kill $link $hf 2>/dev/null; wait; exit 0' TERM INT HUP
+	bluealsa -B call -p hfp-ag -c -mSBC >/dev/null 2>&1 &
+	hf=$!
+	sleep 2
+	n=0
+	until bluealsa-cli -B call list-pcms 2>/dev/null | grep -q hfpag; do
+		[ $((n += 1)) -le 6 ] || { echo "no hands-free connection"; kill $hf; wait; return 1; }
+		timeout 15 dbus-send --system --print-reply --dest=org.bluez \
+			"/org/bluez/hci0/dev_$(echo "$a" | tr : _)" org.bluez.Device1.ConnectProfile \
+			string:0000111e-0000-1000-8000-00805f9b34fb >/dev/null 2>&1
+		sleep 2
+	done
+	sleep 1
+	for p in $(bluealsa-cli -B call list-pcms); do
+		case $p in */source) g=$CALL_MIC ;; *) g=$CALL_SPEAKER ;; esac
+		bluealsa-cli -B call volume "$p" $g || { echo "the gain cannot be set"; kill $hf; wait; return 1; }
+	done
+	btsco "$a" 2>&1 &
+	link=$!
+	wait $link
+	r=$?
+	kill $hf
+	wait
+	return $r
+}
+
 status() {
 	pidof btbgb >/dev/null || { echo "off"; return; }
 	grep -E "^(hci|lost)|baud|patch" $LOG | tail -3
@@ -257,10 +294,10 @@ stop() {
 cmd=$1
 [ $# -eq 0 ] || shift
 case $cmd in
-start | status | stop | devices | search) $cmd ;;
+start | status | stop | devices | search | call) $cmd ;;
 connect) locked connect "$1" ;;
 pair) locked pair "$1" "$2" ;;
 forget) forget "$1" ;;
 play) [ $# -gt 0 ] || { echo "usage: p1i-bt play FILE..."; exit 1; }; play "$@" ;;
-*) sed -n '3,15s/^# *//p' "$0"; exit 1 ;;
+*) sed -n '3,17s/^# *//p' "$0"; exit 1 ;;
 esac
