@@ -2,13 +2,21 @@
 # p1i-bt -- Bluetooth headphones on the P1i
 #
 #   p1i-bt start          start the chip and the programs, connect the headphones
-#   p1i-bt connect        connect them again (btbgb calls it after each start of the chip)
+#   p1i-bt connect [ADDRESS]
+#                         connect them again (btbgb calls it after each start of the chip): the
+#                         ones used last first, or only those
+#   p1i-bt devices        the paired ones: ADDRESS connected|paired NAME
+#   p1i-bt search         headphones and speakers in pairing mode nearby: ADDRESS NAME
+#   p1i-bt pair ADDRESS [PIN]
+#                         pair (PIN 0000 if none is given) and connect
+#   p1i-bt forget ADDRESS
 #   p1i-bt play FILE...   play MP3 files on them
 #   p1i-bt status
 #   p1i-bt stop           stop all of it and switch the chip off
 #
-# Only devices that are paired already are contacted, never others nearby: pair with btmgmt,
-# see NOTES-modem-audio.md 12.57. That and the settings below: 12.57 to 12.62.
+# Nobody else's devices are contacted: "search" listens to who answers and asks only headphones
+# and speakers for their names, no TVs, phones or computers, as BlueZ's own search would.
+# This and the settings below: NOTES-modem-audio.md 12.57 to 12.63.
 SPEED=460800
 # Loudness. Full scale is far too loud. LEVEL is bluealsa's own volume (0 to 127) for whatever
 # is played: 11 = -35 dB. OWN_MAX is the most that is left of the headphones' own (0 to 127).
@@ -18,12 +26,22 @@ OWN_MAX=110
 # download makes gaps, see 12.62
 PRIO=10
 LOG=/var/log/p1i-bt.log
+LAST=/var/lib/p1i-bt.last
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 # Without bluetoothd bluetoothctl waits for it for ever
 btctl() { s=$1; shift; timeout "$s" bluetoothctl "$@" 2>/dev/null; }
-paired() { btctl 5 devices Paired | sed -n 's/^Device \([0-9A-F:]*\) .*/\1/p'; }
-pcm() { bluealsa-cli list-pcms 2>/dev/null | grep '/a2dpsrc/sink$' | head -1; }
+# The paired devices, the one used last first
+paired() {
+	l=$(cat $LAST 2>/dev/null)
+	btctl 5 devices Paired | sed -n 's/^Device \([0-9A-F:]*\) .*/\1/p' | awk -v l="$l" '
+		$1 == l { print; next } { rest = rest $1 "\n" } END { printf "%s", rest }'
+}
+is_paired() { grep -qs '^\[LinkKey\]' /var/lib/bluetooth/*/"$1"/info; }
+is_address() { echo "$1" | grep -qxE '([0-9A-F]{2}:){5}[0-9A-F]{2}'; }
+linked() { hcitool con | sed -n 's/.* ACL \([0-9A-F:]*\) .*/\1/p'; }
+# Where to play: on ADDRESS, or on whatever is connected
+pcm() { bluealsa-cli list-pcms 2>/dev/null | grep "$(echo "$1" | tr : _)/a2dpsrc/sink\$" | head -1; }
 props() { dbus-send --system --print-reply --dest=org.bluez "$1" "org.freedesktop.DBus.Properties.$2" \
 	string:org.bluez.MediaTransport1 string:Volume ${3:+"$3"} 2>&1; }
 
@@ -63,37 +81,121 @@ wifi_renew() {
 }
 
 # In a subshell, so that the lock ends with it
-connect() (
+locked() (
 	exec 9>/run/p1i-bt.lock
 	flock -n 9 || { echo "connecting already"; return 0; }
-	wifi_renew >/dev/null 2>&1 9>&- &
+	"$@"
+)
+
+powered() {
 	n=0
-	until btctl 5 show | grep -q "Powered: yes"; do
+	until btctl 5 show 9>&- | grep -q "Powered: yes"; do
 		[ $((n += 1)) -le 15 ] || { echo "no Bluetooth adapter"; return 1; }
-		btctl 5 power on >/dev/null
+		btctl 5 power on >/dev/null 9>&-
 		sleep 1
 	done
-	[ -n "$(paired)" ] || { echo "no headphones are paired"; return 1; }
-	for n in 1 2 3 4 5 6; do
-		for a in $(paired); do
-			[ -n "$(pcm)" ] || btctl 14 connect "$a" >/dev/null 9>&-
+}
+
+# One device at a time: players take the one that connected last
+disconnect_others() {
+	for o in $(linked); do
+		[ "$o" = "$1" ] || btctl 8 disconnect "$o" >/dev/null 9>&-
+	done
+}
+
+connect() {
+	wifi_renew >/dev/null 2>&1 9>&- &
+	powered || return 1
+	if [ -n "$1" ]; then
+		is_paired "$1" || { echo "not paired"; return 1; }
+		disconnect_others "$1"
+		list=$1
+	else
+		list=$(paired)
+	fi
+	[ -n "$list" ] || { echo "no headphones are paired"; return 1; }
+	case $list in *"
+"*)	tries="1 2 3" ;; *) tries="1 2 3 4 5 6" ;; esac
+	for n in $tries; do
+		for a in $list; do
+			[ -n "$(pcm "$1")" ] || btctl 14 connect "$a" >/dev/null 9>&-
 			sleep 2
-			p=$(pcm)
+			p=$(pcm "$1")
 			# Connected, but without the channel for music, "connect" does nothing: start over
 			[ -n "$p" ] || { btctl 8 disconnect "$a" >/dev/null 9>&-; sleep 1; continue; }
 			quiet "$p" || { echo "connected, but the volume cannot be set"; return 1; }
+			echo "$p" | sed -n 's/.*dev_\([0-9A-F_]*\).*/\1/p' | tr _ : > $LAST
 			echo "connected, level $LEVEL, the headphones' own volume ${own:-unknown}"
 			return 0
 		done
 	done
 	echo "the headphones do not answer: are they on?"
 	return 1
-)
+}
+
+# From bluetoothd's files: quick, and also while Bluetooth is off
+devices() {
+	con=" $(linked | tr '\n' ' ')"
+	for f in /var/lib/bluetooth/*/??:??:??:??:??:??/info; do
+		grep -qs '^\[LinkKey\]' "$f" || continue
+		a=$(basename "$(dirname "$f")")
+		case $con in *" $a "*) st=connected ;; *) st=paired ;; esac
+		echo "$a $st $(sed -n 's/^Name=//p' "$f" | head -1)"
+	done
+}
+
+search() {
+	hciconfig hci0 2>/dev/null | grep -q "UP" || { echo "Bluetooth is off" >&2; return 1; }
+	# 10 s. The class of device: bits 8 to 12 are 4 for audio, bits 2 to 7 say which
+	timeout 25 hcitool inq --length=8 --flush </dev/null |
+		sed -n 's/^[[:space:]]*\([0-9A-F:]\{17\}\).*class: 0x\([0-9a-f]\{6\}\).*/\1 \2/p' | sort -u |
+	while read -r a c; do
+		c=$((0x$c))
+		[ $((c >> 8 & 31)) = 4 ] || continue
+		# headset, hands-free, loudspeaker, headphones, portable, car, hi-fi
+		case $((c >> 2 & 63)) in 1|2|5|6|7|8|10) ;; *) continue ;; esac
+		name=$(timeout 10 hcitool name "$a" </dev/null | tr -d '\000-\037')
+		echo "$a ${name:-$a}"
+	done
+}
+
+pair() {
+	a=$1
+	pin=${2:-0000}
+	is_address "$a" || { echo "not an address"; return 1; }
+	echo "$pin" | grep -qxE '[0-9A-Za-z]{1,16}' || { echo "a PIN has 1 to 16 letters or digits"; return 1; }
+	powered || return 1
+	disconnect_others ""
+	btctl 5 remove "$a" >/dev/null 9>&-
+	echo "pairing"
+	# The chip knows only pairing by PIN. bluetoothctl answers bluetoothd's question for it; what
+	# it reads before that question is no command and does nothing. btmgmt pairs with an address
+	# that bluetoothd has not found in a search of its own.
+	run=$(mktemp)
+	{ echo default-agent; sleep 2; while [ -e "$run" ]; do echo "$pin"; sleep 1; done; echo quit; } |
+		timeout 45 bluetoothctl >/dev/null 2>&1 9>&- &
+	sleep 3
+	{ sleep 1; echo "pair -c 3 -t 0 $a"; n=0
+		until is_paired "$a" || [ $((n += 1)) -gt 25 ]; do sleep 1; done; echo quit; } |
+		timeout 35 btmgmt --index 0 >/dev/null 2>&1 9>&-
+	rm -f "$run"
+	is_paired "$a" || { echo "not paired: is it in pairing mode, and the PIN right?"; return 1; }
+	btctl 5 trust "$a" >/dev/null 9>&-
+	connect "$a"
+}
+
+forget() {
+	is_address "$1" || { echo "not an address"; return 1; }
+	is_paired "$1" || { echo "not paired"; return 1; }
+	btctl 8 remove "$1" >/dev/null
+	! is_paired "$1" || { echo "still paired: is Bluetooth on?"; return 1; }
+	echo "forgotten"
+}
 
 start() {
 	[ -c /dev/ttyTX0 ] || { echo "this kernel has no Bluetooth (no /dev/ttyTX0)"; return 1; }
 	if pidof btbgb >/dev/null; then
-		connect
+		locked connect
 		return
 	fi
 	pidof bluetoothd >/dev/null || setsid /usr/libexec/bluetooth/bluetoothd -n -E >/dev/null 2>&1 &
@@ -116,7 +218,7 @@ start() {
 }
 
 play() {
-	[ -n "$(pcm)" ] || connect || return 1
+	[ -n "$(pcm)" ] || locked connect || return 1
 	for f in "$@"; do
 		p=$(pcm)
 		[ -n "$p" ] || { echo "the headphones are gone"; return 1; }
@@ -152,8 +254,13 @@ stop() {
 	wifi_renew >/dev/null 2>&1 &
 }
 
-case $1 in
-start | connect | status | stop) $1 ;;
-play) shift; [ $# -gt 0 ] || { echo "usage: p1i-bt play FILE..."; exit 1; }; play "$@" ;;
-*) sed -n '3,8s/^# *//p' "$0"; exit 1 ;;
+cmd=$1
+[ $# -eq 0 ] || shift
+case $cmd in
+start | status | stop | devices | search) $cmd ;;
+connect) locked connect "$1" ;;
+pair) locked pair "$1" "$2" ;;
+forget) forget "$1" ;;
+play) [ $# -gt 0 ] || { echo "usage: p1i-bt play FILE..."; exit 1; }; play "$@" ;;
+*) sed -n '3,15s/^# *//p' "$0"; exit 1 ;;
 esac

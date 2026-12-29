@@ -2475,6 +2475,21 @@ prints each connection's start and end with the time and the HCI reason to `/var
 kept as `.1`): 0x08 = the headphones are no longer heard, 0x13 = they ended it. 0x13 is also what a disconnection by
 `bluetoothd` gives, since it closes the channels first and the headphones then hang up (tested).
 
+### 12.63 Other headphones, and choosing between them
+
+`p1i-bt search`, `pair`, `connect ADDRESS`, `forget` and `devices` do what 12.57 did by hand; fbshell's Settings has pages
+for them. Tried with a second pair of headphones: found, paired with the PIN 0000 and connected in 22 s; changing from one
+to the other takes about 15 s. With several paired, `connect` tries the ones used last first (`/var/lib/p1i-bt.last`).
+Only one is connected at a time, since the ALSA device takes the one that connected last.
+
+- **Search:** `hcitool inq`, 10 s, then a name request only to devices whose class says headset, hands-free, loudspeaker,
+  headphones, portable, car or hi-fi audio. BlueZ's own discovery would ask every device nearby, TVs and phones too.
+  During the search the headphones get about a third of the data (11 instead of 33 KB/s), so music breaks up.
+- **Pairing:** the chip has no Secure Simple Pairing, so it is always a PIN: `bluetoothctl` as the agent answers it, and
+  `btmgmt` pairs, since `bluetoothctl pair` knows only devices from BlueZ's own discovery.
+- **Loudness:** the second pair does not offer its own volume (no AVRCP absolute volume), so it cannot be lowered to 110 of
+  127 as the JLab's is. Only BlueALSA's level applies, 11 = -35 dB at the start.
+
 ## 13. File map
 
 | Path | Relevance |
@@ -2500,5 +2515,5 @@ kept as `.1`): 0x08 = the headphones are no longer heard, 0x13 = they ended it. 
 | `p1i_kernel/rootfs/root/mic-loop.sh`, `opa-apf.sh`, `opa-profile.sh` | Microphone loop from Linux with this boot's callback (12.24) |
 | `p1i_kernel/linux/sound/arm/pnx4008-dsp.c` | Current ALSA/DSP ownership and capture/playback restrictions |
 | `p1i_kernel/btbgb.c` | Starts the Bluetooth chip as hci0 and starts it again when it is lost (12.57, 12.59, 12.61) |
-| `p1i_kernel/debian-overlay/usr/local/sbin/p1i-bt` | Bluetooth headphones: start, connect, play, stop (12.59) |
+| `p1i_kernel/debian-overlay/usr/local/sbin/p1i-bt` | Bluetooth headphones: start, connect, play, stop (12.59), search, pair, forget (12.63) |
 | `p1i_kernel/dsptool.c`, `NOTES-dsp.md` | DSP tooling and shared-memory/message background |
