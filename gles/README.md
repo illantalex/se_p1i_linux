@@ -12,13 +12,14 @@ It needs the kernel driver `pnx4008_mbx` (kernel #276 or later, `/dev/dri/render
     make test                               # PC: unit tests and picture comparison
     make install DESTDIR=... PREFIX=...     # libEGL.so.1 and libGLESv1_CM.so.1 are links to the one library
 
+With kernel #277 or later, `OPT="-O2 -mfloat-abi=softfp -mfpu=vfp"` uses the floating point unit where there is floating point.
 For a library that fits Debian on the phone, build in the image `p1i-build` (same glibc).
 
 ## What is different from the iPod's
 
-- **No vertex processor.** Corners are transformed, lit and clipped by the processor, in integers (`src/gl_tnl.c`), because there
-  is no floating point unit in use. Fog, specular and point lights, a user clip plane, lines and points take the slower path in
-  floating point.
+- **No vertex processor.** Corners are transformed, lit and clipped by the processor, in integers (`src/gl_tnl.c`), which is
+  faster here than floating point, even with the processor's VFP. Fog, specular and point lights, a user clip plane, lines and
+  points take the slower path in floating point.
 - The core does the perspective, for textures and colours.
 - **There is no depth buffer in memory**; the core keeps the depth while it draws a scene. When a program reads pixels in the
   middle of a frame, the library draws the frame's beginning once more with what follows, if it began with a clear of colour

@@ -272,8 +272,25 @@ So opaque layers are almost free, because only the front one is drawn, and a ble
 Before triangles went as strips, half of the time was their words' way into the core. The gears demo (2400 corners, lit) makes
 39 frames/s on the display, standing or lying; the picture is right.
 
-The PNX4008's clock code in old kernels has a clock `vfp9_ck` (0x40040000 bit 4, it is on), so the ARM926 probably has a VFP9
-floating point unit. Kernel #276 is built without CONFIG_VFP; not tried yet.
+### The floating point unit
+
+The ARM926 has a VFP9-S. Old kernels' PNX4008 clock code has a clock `vfp9_ck` for it (0x40040000 bit 4), which is on when Linux
+starts. With CONFIG_VFP=y (kernel #277): `VFP support v0.3: implementor 41 architecture 1 part 10 variant 9 rev 1`.
+
+540000 calculations with any bit patterns gave the same bits as in software, and eight programs at once did not disturb each
+other. Not tried: whether the registers outlast sleep.
+
+| | software | VFP | |
+|---|---|---|---|
+| float multiply and add | 519 ns | 73 ns | 7 x |
+| double multiply and add | 1094 ns | 79 ns | 14 x |
+| float division and add | 355 ns | 101 ns | 3.5 x |
+| float square root and add | 1914 ns | 103 ns | 19 x |
+| a corner by a matrix, with 1/w | 6982 ns | 717 ns | 10 x |
+
+Debian armel does not use it by itself. Programs built with `-mfloat-abi=softfp -mfpu=vfp` do, and work with Debian's
+libraries. The library here gains only 0 to 8 % (`make OPT="-O2 -mfloat-abi=softfp -mfpu=vfp"`), because its usual way is in
+integers; that is still about twice as fast as its floating point way with the VFP, which fog, point lights and shine take.
 
 ## 10. Sources
 
@@ -283,4 +300,4 @@ floating point unit. Kernel #276 is built without CONFIG_VFP; not tried yet.
 - The kernel half of the Nokia N800/N810 driver (GPL, 2010), with register names, at Software Heritage: origin
   `https://gitorious.org/mbx-n8x0/mbx-n8x0-modules.git`.
 
-Open: PVRTC and logic operations on the core; the floating point unit; a real program.
+Open: PVRTC and logic operations on the core; a real program.
