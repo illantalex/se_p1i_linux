@@ -1,7 +1,7 @@
 # The PowerVR MBX Lite graphics core of the P1i
 
 Work of 2026-12-30 with kernel #271, all from user space through `/dev/mem`; there is no kernel driver yet. The 2D part
-fills and copies correctly under Linux. The 3D part has not been tried.
+fills and copies correctly under Linux, and the 3D part draws its first triangles.
 
 ## 1. The core
 
@@ -9,7 +9,8 @@ fills and copies correctly under Linux. The 3D part has not been tried.
 |---|---|
 | Registers | physical 0x30000000, 0x4000 bytes |
 | 2D queue | +0xa00000, a write window of 64 KB |
-| 3D input | +0x800000 (not tried) |
+| 3D input | +0x800000, every word to this one address |
+| End of a strip or list | +0xc00000: write 1 |
 | Clock | 0x40004094: 1 on, 0 off. Off when Linux starts. Nothing may touch the core while it is off. |
 
 - 0xF00 = 0x01020002: MBX Lite, with a memory unit (bit 1), **without the vertex processor** (bit 0). For 3D the CPU has to
@@ -21,7 +22,7 @@ fills and copies correctly under Linux. The 3D part has not been tried.
 |---|---|
 | 0x080 | reset: 0x111 all parts, then 0 |
 | 0x108 | configuration, 0 for 2D |
-| 0x12C | status: bit 10 2D done, bits 16 to 23 words waiting in the 2D queue |
+| 0x12C | status: bit 10 2D done, bits 16 to 23 words waiting in the queue; for 3D see section 7 |
 | 0x130, 0x134 | interrupt enable, clear |
 | 0x1000 + 4 i | page directory, 8 entries of 4 MB |
 | 0x1020 | memory unit: bit 0 on, bit 8 load a page; reads bit 16 is on, bit 24 busy |
@@ -92,12 +93,80 @@ framebuffer, the other modes only into the program's own memory. Do not run it w
 The results above come from the program before two changes made while it was added here: `screen` takes its reference picture
 later, because the shell had redrawn in between, and the simulation moved to its own file. That version has only run on the PC.
 
-## 7. Sources
+## 7. 3D
 
-- The way Symbian's own driver and 2D library use the registers; nothing of them is included here.
+The core works in two steps. It first sorts the triangles of a frame into tiles of 8 x 16 pixels, in memory of its own (the
+"scene memory"), and then draws tile by tile. Because there is no vertex processor, the corners go in as finished screen
+coordinates.
+
+Status bits (0x12C, cleared through 0x134): 2, 3 and 6 rendered; 4 sorted into tiles; 5 scene memory full; 6 scene memory
+ready; 8 context step done; 9 error in the words.
+
+### Memory
+
+| Area | Size in the test | |
+|---|---|---|
+| Scene memory | 1 MB | the first page holds the background object, the rest belongs to the core |
+| Control | 16 KB | the core's list of scene memory pages, it fills this itself |
+| Tile table | 8 bytes per tile, 600 tiles | 0x22000000, 0 for an empty tile |
+| Tail | 16 KB | zeros |
+| Two context areas | 0x208 bytes, aligned to 16 KB | zeros |
+
+The background object is what the core draws where nothing covers a pixel: 0xe0000000, 0xa8818000, 0x0e000000 + (pixels per
+line / 16 << 18) + (picture address >> 7), 0xd6887610, 0x22220e80; floats 2 x width in word 7 and 2 x height in word 10, 1.0
+in words 11 to 16, and words 7 and 10 divided by 2048 in words 0x15 and 0x19.
+
+### Steps of a frame
+
+1. Once: 0x824 control area, 0x828 first and 0x82C last page number, 0x838 = 1, 0x83C scene memory, 0x6D8 = 0x09000000, wait
+   for bit 6.
+2. 0x840 tail, 0x844 tile table, 0x84C width << 16, 0x850 height << 16, 0x854 and 0x858 0.00001 as float, 0x85C the number
+   of tiles, 0x864 and 0x820 the context areas, 0x810 = 1, 0x81C = 1, wait for bit 8. Then 0x800 = 1.
+3. The words of the triangles, then 0xf0000000, wait for bit 4.
+4. 0x818 = 1, wait for bit 8; 0x814 = 1, wait for bit 8.
+5. The render registers (`frame()` in the test program has the list), 0x680 = 1, wait for bits 2, 3 and 6.
+
+### The words of a triangle
+
+| Word | |
+|---|---|
+| 0x10000043 | state follows; 0x10000053 with a region clip word more |
+| 0x22200e80 | one colour, no depth; + 0x400000 blends the colours of the corners |
+| 0xe0000000 | no texture |
+| 0 | region clip, only after 0x10000053 |
+| 0 | |
+| 0x70000000 | separate triangles |
+| x, y, z, 1/w, colour | per corner, four floats and ARGB |
+
+After the last corner comes a 1 to +0xc00000. The background is a triangle larger than the screen, (0, 0), (2 width, 0),
+(0, 2 height), as the first object.
+
+### Results on the phone
+
+240 x 320 at 32 bits, every pixel compared, except those within one pixel of an edge:
+
+| Frame | Pixels right | Render |
+|---|---|---|
+| Background only | 76800 of 76800 | 2.7 ms |
+| Triangle of one colour | 57225 of 57225 background, 17839 of 17839 triangle | 2.8 ms |
+| Red, green and blue corner | the same, colours within 1 of 255 | 4.2 ms |
+
+Before the render each frame took about 0.6 ms: 42 words in 0.5 ms (the test asks for the queue's level before every word) and
+0.06 ms until the tiles were sorted. The guard page was untouched.
+
+### The test program
+
+`mbx3d/mbx3d.c`, started with `mbx3d/mbx3d.sh start|clear|flat|tri`, with the same protection as the 2D test. It draws only into
+its own memory. `sim3d.h` is the simulated chip for the PC.
+
+Not tried: depth buffer, textures, blending, several frames in a row, drawing into the visible framebuffer.
+
+## 8. Sources
+
+- The way Symbian's own driver, 2D and OpenGL ES libraries use the registers; nothing of them is included here.
 - <https://github.com/n72-linux/linux> (branch `n72`, `drivers/gpu/drm/mbx`) and <https://github.com/n72-linux/n72-gles>: a
   driver and OpenGL ES 1.1 for the MBX Lite of the iPod touch 2G. That core has the vertex processor.
 - The kernel half of the Nokia N800/N810 driver (GPL, 2010), with register names, at Software Heritage: origin
   `https://gitorious.org/mbx-n8x0/mbx-n8x0-modules.git`.
 
-Open: the interrupt line, a kernel driver, and 3D, whose input format without the vertex processor has to be learned first.
+Open: the interrupt line and a kernel driver.
