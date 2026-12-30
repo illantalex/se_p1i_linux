@@ -1,7 +1,8 @@
 From 579516b9262687c97fb7c6d533da0b05461a3f33 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Tue, 29 Dec 2026 23:54:26 +0100
-Subject: [PATCH] ALSA: pnx4008-dsp: finished music for Bluetooth headphones
+Subject: [PATCH 130/136] ALSA: pnx4008-dsp: finished music for Bluetooth
+ headphones
 
 Symbian sends music for Bluetooth headphones through the DSP and gets it
 back to encode, with equalizer, filters and volume applied ("ARMPCM2_Uplink").

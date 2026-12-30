@@ -1,7 +1,7 @@
 From 00e0d7b30fdbe96ee7eb6beea6b17f86f91b67fa Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Sun, 27 Dec 2026 23:29:00 +0100
-Subject: [PATCH 116/116] ALSA: pnx4008-dsp: no amplifier on at the end of a
+Subject: [PATCH 116/136] ALSA: pnx4008-dsp: no amplifier on at the end of a
  capture
 
 Closing a capture switched the amplifier on although nothing played, and

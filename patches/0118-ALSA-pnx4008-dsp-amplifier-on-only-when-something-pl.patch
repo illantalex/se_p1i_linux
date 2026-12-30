@@ -1,7 +1,7 @@
 From 46f3da5d07ab8edc9804c7784bd5441d99ffdd1e Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Mon, 28 Dec 2026 13:34:52 +0100
-Subject: [PATCH 118/118] ALSA: pnx4008-dsp: amplifier on only when something
+Subject: [PATCH 118/136] ALSA: pnx4008-dsp: amplifier on only when something
  plays
 
 The probe and the restored mixer settings at boot switched the loudspeaker's

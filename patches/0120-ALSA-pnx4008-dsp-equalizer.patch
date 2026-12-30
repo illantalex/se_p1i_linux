@@ -1,7 +1,7 @@
 From b6a3ddbe7c9c5808810d2325ccae1231cf9db961 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Mon, 28 Dec 2026 15:18:35 +0100
-Subject: [PATCH 120/121] ALSA: pnx4008-dsp: equalizer
+Subject: [PATCH 120/136] ALSA: pnx4008-dsp: equalizer
 
 The DSP has an equalizer on the music path, set with message 52 and always
 on with a neutral setting so far. Add a mixer control "Equalizer" with the

@@ -1,7 +1,7 @@
 From 60dacd323053febfb67e2b0076814501444d7bca Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Sun, 27 Dec 2026 09:57:42 +0100
-Subject: [PATCH] ALSA: arm: pnx4008-dsp: headset route for calls
+Subject: [PATCH 106/136] ALSA: arm: pnx4008-dsp: headset route for calls
 
 "Playback Route" gets a fifth value, Headset: a wired headset with its own
 microphone in a call. As the speakerphone it plays the voice stream at

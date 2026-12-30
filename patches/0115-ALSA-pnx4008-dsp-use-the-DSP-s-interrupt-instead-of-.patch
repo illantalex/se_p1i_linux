@@ -1,7 +1,7 @@
 From a7855c056ec05ba89477cb20fb6251a93ab315bd Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Sun, 27 Dec 2026 23:28:54 +0100
-Subject: [PATCH 115/116] ALSA: pnx4008-dsp: use the DSP's interrupt instead of
+Subject: [PATCH 115/136] ALSA: pnx4008-dsp: use the DSP's interrupt instead of
  a poll
 
 The driver looked at the DSP's semaphores every millisecond while a stream

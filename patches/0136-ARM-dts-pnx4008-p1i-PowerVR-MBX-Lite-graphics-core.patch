@@ -1,0 +1,66 @@
+From 7aacb65c1d5b74f67db533ba3f8ff1346f4edfc9 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Wed, 30 Dec 2026 20:20:19 +0100
+Subject: [PATCH 136/136] ARM: dts: pnx4008-p1i: PowerVR MBX Lite graphics core
+
+Its registers and queues, the clock enable, the display update module and
+the address range on the bus. The interrupt, line 14, is active low:
+measured, the input goes to 0 when a render ends.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ arch/arm/boot/dts/pnx4008-p1i.dts | 21 ++++++++++++++++++---
+ 1 file changed, 18 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm/boot/dts/pnx4008-p1i.dts b/arch/arm/boot/dts/pnx4008-p1i.dts
+index 4b968e60b..729eb43fb 100755
+--- a/arch/arm/boot/dts/pnx4008-p1i.dts
++++ b/arch/arm/boot/dts/pnx4008-p1i.dts
+@@ -108,7 +108,7 @@ dsp_modules: dsp-modules@81100000 {
+ 	 * sync), so a plain simple-framebuffer works. Verified on the device: orientation,
+ 	 * stride and x8r8g8b8 colours (solid R/G/B/W fills) are right.
+ 	 */
+-	framebuffer@81000000 {
++	fb: framebuffer@81000000 {
+ 		compatible = "simple-framebuffer";
+ 		reg = <0x81000000 0x50000>;
+ 		width = <240>;
+@@ -211,11 +211,12 @@ soc {
+ 		#address-cells = <1>;
+ 		#size-cells = <1>;
+ 		/*
+-		 * Internal SRAM, AHB peripherals (Memory Stick host, USB, SDRAM controller), APB
+-		 * peripherals
++		 * Internal SRAM, AHB peripherals (Memory Stick host, graphics core, USB, SDRAM
++		 * controller), APB peripherals
+ 		 */
+ 		ranges = <0x08000000 0x08000000 0x00010000>,
+ 			 <0x20000000 0x20000000 0x00100000>,
++			 <0x30000000 0x30000000 0x00c10000>,
+ 			 <0x31000000 0x31000000 0x00001000>,
+ 			 <0x31020000 0x31020000 0x00001000>,
+ 			 <0x31080000 0x31080000 0x00001000>,
+@@ -526,6 +527,20 @@ audio-dsp@400c0000 {
+ 			headphone-amp-gpios = <&gpio 5 16 GPIO_ACTIVE_HIGH>;
+ 		};
+ 
++		/*
++		 * PowerVR MBX Lite: registers, the queues for 3D and 2D commands, its clock enable, and
++		 * the display update module, which does not notice what this core draws
++		 */
++		gpu@30000000 {
++			compatible = "nxp,pnx4008-mbx";
++			reg = <0x30000000 0x4000>, <0x30800000 0x4>, <0x30a00000 0x10000>,
++			      <0x30c00000 0x4>, <0x40004094 0x4>, <0x400b8000 0x2000>,
++			      <0x400bc000 0x1000>;
++			reg-names = "core", "ta", "2d", "ta-end", "clock", "display-channels", "display";
++			interrupts = <14 IRQ_TYPE_LEVEL_LOW>;	/* measured: low while an event is pending */
++			nxp,framebuffer = <&fb>;
++		};
++
+ 		memstick@20080000 {
+ 			compatible = "nxp,pnx4008-ms";
+ 			/* and the DMA controller (PL080), with its clock enable DMACLK_CTRL */
+-- 
+2.53.0
+

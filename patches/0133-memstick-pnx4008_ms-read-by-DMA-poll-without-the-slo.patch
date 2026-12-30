@@ -1,7 +1,7 @@
 From 30971803c09159924c26c2f196fca3a528f0881e Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Wed, 30 Dec 2026 15:31:20 +0100
-Subject: [PATCH 133/134] memstick: pnx4008_ms: read by DMA, poll without the
+Subject: [PATCH 133/136] memstick: pnx4008_ms: read by DMA, poll without the
  slow timer
 
 A read of 512 bytes took 153 us with the CPU busy all the time, about 26 us

@@ -1,8 +1,8 @@
 From 3cd88437ac8073d98ef54fc93eb93496848ffbe3 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Fri, 25 Dec 2026 12:26:35 +0100
-Subject: [PATCH] ALSA: arm: pnx4008-dsp: stop everything when the driver is
- unbound
+Subject: [PATCH 100/136] ALSA: arm: pnx4008-dsp: stop everything when the
+ driver is unbound
 
 The driver had no remove step, so its standby work ran on freed memory
 after an unbind and crashed the kernel. Close the streams and stop the work

@@ -1,7 +1,7 @@
 From 004246b610a636bb3c6ab3ba25c3970b43a81583 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Fri, 25 Dec 2026 12:26:35 +0100
-Subject: [PATCH] memstick: pnx4008_ms: sleep while the card is busy
+Subject: [PATCH 098/136] memstick: pnx4008_ms: sleep while the card is busy
 
 The card core asks a card that finishes a write for its state in a loop,
 which runs in this driver's work without ever yielding. The P1i's card can

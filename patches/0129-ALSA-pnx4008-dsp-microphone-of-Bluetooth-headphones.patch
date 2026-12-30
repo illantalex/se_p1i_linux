@@ -1,7 +1,7 @@
 From 2f878743c79806e54f7e29f1e57f9689e9d6a15c Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Tue, 29 Dec 2026 21:06:32 +0100
-Subject: [PATCH] ALSA: pnx4008-dsp: microphone of Bluetooth headphones
+Subject: [PATCH 129/136] ALSA: pnx4008-dsp: microphone of Bluetooth headphones
 
 The recording on the route "Bluetooth" was all zeros. Slot 3's type there was
 7, from Symbian's tables; on the phone only 6 delivers the link's input, as on

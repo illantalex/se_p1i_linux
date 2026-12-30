@@ -1,7 +1,7 @@
 From 2b46009fb27ea3f8e47f48dbb38a29368e675ed1 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Sun, 27 Dec 2026 20:25:27 +0100
-Subject: [PATCH] ALSA: pnx4008-dsp: capture at 16, 24 and 48 kHz
+Subject: [PATCH 110/136] ALSA: pnx4008-dsp: capture at 16, 24 and 48 kHz
 
 The microphone was only captured at 8 kHz. The DSP also takes the rate
 indices for 16, 24 and 48 kHz in messages 80 and 83, with halves of 5 ms

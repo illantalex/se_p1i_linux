@@ -1,7 +1,8 @@
 From 99a3801c4ece198c6e51e8891ce3816a6c009128 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Mon, 28 Dec 2026 15:52:55 +0100
-Subject: [PATCH] ALSA: pnx4008-dsp: second playback stream during a call
+Subject: [PATCH 122/136] ALSA: pnx4008-dsp: second playback stream during a
+ call
 
 On the call routes the DSP has no input left for a second sound: the uplink
 takes slots 2 and 3. Let the driver add the two playback substreams there.

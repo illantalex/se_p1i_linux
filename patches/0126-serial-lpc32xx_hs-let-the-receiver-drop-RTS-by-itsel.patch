@@ -1,7 +1,8 @@
 From a345203b7a1c9b0c84ea5a910c0bbc5db963e028 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Mon, 28 Dec 2026 20:21:38 +0100
-Subject: [PATCH] serial: lpc32xx_hs: let the receiver drop RTS by itself
+Subject: [PATCH 126/136] serial: lpc32xx_hs: let the receiver drop RTS by
+ itself
 
 At 921600 baud the receive FIFO of 64 bytes, which interrupts at 32, leaves
 0.34 ms before data is lost, and RTS as a GPIO does not react to it. The

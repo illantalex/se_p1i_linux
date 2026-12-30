@@ -1,8 +1,8 @@
 From 3796a3772754f59bdf71d1072e6219b897ae5aa1 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Thu, 15 Oct 2026 22:30:22 +0200
-Subject: [PATCH 19/87] ARM: dts: pnx4008-p1i: reserve a shared buffer for the
- audio DSP
+Subject: [PATCH 019/136] ARM: dts: pnx4008-p1i: reserve a shared buffer for
+ the audio DSP
 
 The Teak DSP firmware is given the physical address of a shared buffer
 (message 11 after boot); keep 64 KiB at 0x81100000 out of the kernel's

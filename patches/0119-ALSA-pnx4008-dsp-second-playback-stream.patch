@@ -1,7 +1,7 @@
 From 10d84de39f8e7089b80ac56fe698a4c8fe40c9f2 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Mon, 28 Dec 2026 14:30:04 +0100
-Subject: [PATCH] ALSA: pnx4008-dsp: second playback stream
+Subject: [PATCH 119/136] ALSA: pnx4008-dsp: second playback stream
 
 The DSP has a second PCM input (slot 2, buffer 0x1e00, semaphore 3). Offer
 it as a second playback substream, so that a tone can sound during music.

@@ -1,7 +1,8 @@
 From 0498b54e62a65153152482209d5b65385895faf4 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Sun, 13 Dec 2026 19:13:14 +0100
-Subject: [PATCH] ALSA: arm: pnx4008-dsp: capture PCM device for the microphone
+Subject: [PATCH 091/136] ALSA: arm: pnx4008-dsp: capture PCM device for the
+ microphone
 
 With the microphone looped to the codec's line input, the DSP writes
 8 kHz 16-bit mono samples to the shared buffer at 0x2e00 in two halves

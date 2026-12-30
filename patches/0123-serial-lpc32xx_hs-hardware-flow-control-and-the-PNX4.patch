@@ -1,7 +1,7 @@
 From fd41421bb7dcd689c5565e7d53ba6e4a3c70618a Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Mon, 28 Dec 2026 19:29:08 +0100
-Subject: [PATCH 123/125] serial: lpc32xx_hs: hardware flow control, and the
+Subject: [PATCH 123/136] serial: lpc32xx_hs: hardware flow control, and the
  PNX4008
 
 The PNX4008 has the LPC32xx's high-speed UARTs. On the P1i one of them leads

@@ -1,7 +1,7 @@
 From 981f3d9f90ab7a8030344af028212d478c6228e8 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Sun, 27 Dec 2026 21:10:22 +0100
-Subject: [PATCH] ALSA: pnx4008-dsp: record the FM radio
+Subject: [PATCH 111/136] ALSA: pnx4008-dsp: record the FM radio
 
 While Audio Source is FM, opening the capture device failed with EBUSY,
 as line in is the radio's. Record the radio then: put its slot on the

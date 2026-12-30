@@ -1,7 +1,7 @@
 From 33b2270a1c2849c2a2f7478bbd7bd55a1386f0a1 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Thu, 24 Dec 2026 16:25:36 +0100
-Subject: [PATCH] ALSA: arm: pnx4008-dsp: own line input parameters for
+Subject: [PATCH 096/136] ALSA: arm: pnx4008-dsp: own line input parameters for
  microphone and FM
 
 After a handover without a recording or the FM radio in Symbian there was

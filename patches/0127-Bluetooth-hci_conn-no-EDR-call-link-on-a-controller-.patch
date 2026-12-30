@@ -1,7 +1,7 @@
 From 805fe879c12ccc5edd950235959e25165ca01dce Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Tue, 29 Dec 2026 20:05:29 +0100
-Subject: [PATCH 127/128] Bluetooth: hci_conn: no EDR call link on a controller
+Subject: [PATCH 127/136] Bluetooth: hci_conn: no EDR call link on a controller
  without EDR
 
 find_next_esco_param() looks only at the other side. With a Bluetooth 1.2

@@ -1,7 +1,7 @@
 From 87485f456ab39148c07e2ec2e93192b786873f23 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Mon, 28 Dec 2026 19:29:08 +0100
-Subject: [PATCH 124/125] Bluetooth: hci_ldisc: Philips BGB204 refuses Read
+Subject: [PATCH 124/136] Bluetooth: hci_ldisc: Philips BGB204 refuses Read
  Stored Link Key
 
 The chip lists the command as supported but answers it with "command

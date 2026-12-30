@@ -108,7 +108,7 @@
 	 * sync), so a plain simple-framebuffer works. Verified on the device: orientation,
 	 * stride and x8r8g8b8 colours (solid R/G/B/W fills) are right.
 	 */
-	framebuffer@81000000 {
+	fb: framebuffer@81000000 {
 		compatible = "simple-framebuffer";
 		reg = <0x81000000 0x50000>;
 		width = <240>;
@@ -211,11 +211,12 @@
 		#address-cells = <1>;
 		#size-cells = <1>;
 		/*
-		 * Internal SRAM, AHB peripherals (Memory Stick host, USB, SDRAM controller), APB
-		 * peripherals
+		 * Internal SRAM, AHB peripherals (Memory Stick host, graphics core, USB, SDRAM
+		 * controller), APB peripherals
 		 */
 		ranges = <0x08000000 0x08000000 0x00010000>,
 			 <0x20000000 0x20000000 0x00100000>,
+			 <0x30000000 0x30000000 0x00c10000>,
 			 <0x31000000 0x31000000 0x00001000>,
 			 <0x31020000 0x31020000 0x00001000>,
 			 <0x31080000 0x31080000 0x00001000>,
@@ -524,6 +525,20 @@
 			dac-gpios = <&gpio 5 14 GPIO_ACTIVE_HIGH>;
 			speaker-amp-gpios = <&gpio 5 15 GPIO_ACTIVE_HIGH>;
 			headphone-amp-gpios = <&gpio 5 16 GPIO_ACTIVE_HIGH>;
+		};
+
+		/*
+		 * PowerVR MBX Lite: registers, the queues for 3D and 2D commands, its clock enable, and
+		 * the display update module, which does not notice what this core draws
+		 */
+		gpu@30000000 {
+			compatible = "nxp,pnx4008-mbx";
+			reg = <0x30000000 0x4000>, <0x30800000 0x4>, <0x30a00000 0x10000>,
+			      <0x30c00000 0x4>, <0x40004094 0x4>, <0x400b8000 0x2000>,
+			      <0x400bc000 0x1000>;
+			reg-names = "core", "ta", "2d", "ta-end", "clock", "display-channels", "display";
+			interrupts = <14 IRQ_TYPE_LEVEL_LOW>;	/* measured: low while an event is pending */
+			nxp,framebuffer = <&fb>;
 		};
 
 		memstick@20080000 {

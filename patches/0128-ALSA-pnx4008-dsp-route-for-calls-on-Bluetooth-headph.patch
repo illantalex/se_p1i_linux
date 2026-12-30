@@ -1,7 +1,7 @@
 From 97aba7b59a663527e4b627ec5a8307353035f1c4 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Tue, 29 Dec 2026 20:05:30 +0100
-Subject: [PATCH 128/128] ALSA: pnx4008-dsp: route for calls on Bluetooth
+Subject: [PATCH 128/136] ALSA: pnx4008-dsp: route for calls on Bluetooth
  headphones
 
 "Playback Route" gets "Bluetooth": the voice stream on slot 0 of the PCM link

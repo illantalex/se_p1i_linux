@@ -1,7 +1,7 @@
 From 0a877fb4a6baaff56d3487522dcaeb07c4518b81 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Fri, 11 Dec 2026 18:58:10 +0100
-Subject: [PATCH 87/87] ALSA: arm: pnx4008-dsp: FM radio after any handover
+Subject: [PATCH 087/136] ALSA: arm: pnx4008-dsp: FM radio after any handover
 
 The "Audio Source" control only existed after a handover with Symbian's FM radio playing:
 on other handovers line in was not set up and switching to FM left the DSP silent. What

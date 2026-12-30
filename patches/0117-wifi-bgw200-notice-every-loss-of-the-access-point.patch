@@ -1,7 +1,7 @@
 From b8915ce7d0e4ffd9d2cba7b7012ad6c35541b3df Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Mon, 28 Dec 2026 13:34:52 +0100
-Subject: [PATCH 117/118] wifi: bgw200: notice every loss of the access point
+Subject: [PATCH 117/136] wifi: bgw200: notice every loss of the access point
 
 When the access point goes away without a word, the module reports state
 0x07, and the driver took only 0x94 as the end of a connection. The network

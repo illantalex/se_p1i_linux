@@ -1,7 +1,7 @@
 From 630777dabcdd0d492b973a9c4070b864c64d4cea Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Wed, 30 Dec 2026 15:31:20 +0100
-Subject: [PATCH 134/134] ARM: dts: pnx4008-p1i: DMA controller for the Memory
+Subject: [PATCH 134/136] ARM: dts: pnx4008-p1i: DMA controller for the Memory
  Stick
 
 The registers of the PL080 and of its clock enable (DMACLK_CTRL) for the

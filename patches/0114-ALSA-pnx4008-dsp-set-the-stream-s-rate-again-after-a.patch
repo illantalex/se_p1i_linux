@@ -1,7 +1,7 @@
 From 26c3f2937e90cdb407af0539fd4099ae8b94fb5e Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Sun, 27 Dec 2026 23:28:48 +0100
-Subject: [PATCH 114/116] ALSA: pnx4008-dsp: set the stream's rate again after
+Subject: [PATCH 114/136] ALSA: pnx4008-dsp: set the stream's rate again after
  a capture
 
 Starting or stopping the microphone's capture stops the PCM stream: the DSP

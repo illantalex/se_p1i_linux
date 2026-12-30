@@ -1,7 +1,7 @@
 From edb74e2357c293f3698dbb8a8507142857c9eabe Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Sat, 26 Dec 2026 22:47:30 +0100
-Subject: [PATCH] ALSA: arm: pnx4008-dsp: speakerphone route for calls
+Subject: [PATCH 105/136] ALSA: arm: pnx4008-dsp: speakerphone route for calls
 
 "Playback Route" gets a fourth value, Speakerphone: the voice stream, the
 modem link and the microphone of the Earpiece route, with the sound on the

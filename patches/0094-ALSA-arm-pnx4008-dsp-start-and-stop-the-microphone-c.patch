@@ -1,8 +1,8 @@
 From e64af533685f719939e8a1f0e8172bf4298d7e18 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Thu, 24 Dec 2026 14:53:48 +0100
-Subject: [PATCH] ALSA: arm: pnx4008-dsp: start and stop the microphone capture
- from Linux
+Subject: [PATCH 094/136] ALSA: arm: pnx4008-dsp: start and stop the microphone
+ capture from Linux
 
 The capture device only worked while Symbian's own capture was still
 running after the handover: started here, the DSP answered every message

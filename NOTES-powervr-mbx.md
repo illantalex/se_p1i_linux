@@ -1,8 +1,8 @@
 # The PowerVR MBX Lite graphics core of the P1i
 
-Work of 2026-12-30 with kernel #271, all from user space through `/dev/mem`; there is no kernel driver yet. The 2D part
-fills and copies correctly under Linux, and the 3D part shows a turning cube with textures on the display at
-59 frames/s.
+Work of 2026-12-30. With kernel #271, from user space through `/dev/mem`, the 2D part fills and copies correctly under
+Linux, and the 3D part shows a turning cube with textures on the display at 59 frames/s. The same works
+through a kernel driver (section 8), tested with kernel #276.
 
 ## 1. The core
 
@@ -17,7 +17,8 @@ fills and copies correctly under Linux, and the 3D part shows a turning cube wit
 - 0xF00 = 0x01020002: MBX Lite, with a memory unit (bit 1), **without the vertex processor** (bit 0). For 3D the CPU has to
   transform the vertices, and no microcode is involved.
 - 0xF10 = 0x01010200: version 1.2.0.
-- The interrupt line is not known yet; the tests poll.
+- Interrupt: line 14 of the main interrupt controller, **active low** (an old PNX4008 header says high). Measured: the input
+  goes to 0 when a render ends with 0x130 = 0x867C, and back to 1 when the events are cleared.
 
 | Register | |
 |---|---|
@@ -203,7 +204,47 @@ is the simulated chip for the PC.
 
 Not tried: blending, other texture formats, mipmaps, large scenes.
 
-## 8. Sources
+## 8. The kernel driver
+
+`drivers/gpu/drm/pnx4008/pnx4008_mbx.c`, a DRM driver with a render node (`/dev/dri/renderD128`, name `pnx4008-mbx`), after the
+one of n72-linux. Programs create buffers, send 2D words or whole 3D scenes and wait for them; the calls are described in
+`include/uapi/drm/pnx4008_mbx_drm.h`. The display stays with the simple framebuffer.
+
+- The words of a scene come in packets, because every list has to be ended at the second port.
+- The clock runs only while there is work and half a second after it; meanwhile the bus is kept at full speed. After switching
+  it on, the driver sets everything up again.
+- Scene memory (1 MB) exists only while a program has the device open. A scene that does not fit is started again with 2 MB,
+  after that the program gets an error.
+- Addresses that are not mapped lead to a guard page.
+- If an interrupt does not come, the driver looks at the status by itself every 20 ms and says so in the log.
+- One call marks lines for the display and waits for the transfer; with the display off it returns an error.
+- `/sys/kernel/debug/pnx4008-mbx/stats` counts interrupts, frames, errors and the time for a start.
+- DRM and the driver make the image 112 KB larger (255 KB more code in memory, 15 KB of it the driver).
+
+`mbx3d.c` compiled with `-DDRM` draws the same pictures through the driver and has further tests: `info`, `fill`, `mix`, `big`,
+`toobig`, `errors`.
+
+### After a failure
+
+**The core's reset does not empty the queue.** When the scene memory is full, up to 100 words are left there. After a reset a
+part of them drains into the core, which takes them for garbage (status bit 9), and it then accepts the following scenes and
+reports them as rendered without drawing anything. So after every failure the driver resets until the queue stays empty and no
+error comes, four times in a row; that took 7 resets on the phone. It also looks at the error bits before it believes "done".
+
+### Results on the phone (2026-12-30)
+
+- Every job ended with its interrupt, none by the driver looking for itself. The triangle is byte for byte the picture of the
+  program without the driver; the cube and the tilted square pass `check3d.py`.
+- Triangle frame 3.5 ms (300 in a row), cube 4.2 to 4.3 ms, turning cube on the display 58 frames/s. Starting the core takes 7 ms.
+- 200 rounds of 2D and 3D in turns with buffers that come and go: no wrong pixel among those looked at.
+- 1 MB of scene memory holds about 390 triangles that cover the whole picture. 400 of them made the driver take 2 MB, 800 gave
+  the program an error, and the pictures after that were right.
+
+Before that the driver ran in an ARM926 kernel under QEMU with the kernel's lock and memory checks on, against a simulated chip,
+with a missing or stuck interrupt, a render that never ends, two programs at once and a killed one. Those faults have not been
+provoked on the phone.
+
+## 9. Sources
 
 - The way Symbian's own driver, 2D and OpenGL ES libraries use the registers; nothing of them is included here.
 - <https://github.com/n72-linux/linux> (branch `n72`, `drivers/gpu/drm/mbx`) and <https://github.com/n72-linux/n72-gles>: a
@@ -211,4 +252,4 @@ Not tried: blending, other texture formats, mipmaps, large scenes.
 - The kernel half of the Nokia N800/N810 driver (GPL, 2010), with register names, at Software Heritage: origin
   `https://gitorious.org/mbx-n8x0/mbx-n8x0-modules.git`.
 
-Open: the interrupt line and a kernel driver.
+Open: an OpenGL ES library; blending, other texture formats, mipmaps.

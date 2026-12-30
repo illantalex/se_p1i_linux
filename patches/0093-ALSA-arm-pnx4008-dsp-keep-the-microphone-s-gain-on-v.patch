@@ -1,8 +1,8 @@
 From 6bbf4d2cffed204038fc1519b329102ad89af829 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Thu, 24 Dec 2026 14:35:07 +0100
-Subject: [PATCH] ALSA: arm: pnx4008-dsp: keep the microphone's gain on volume
- changes
+Subject: [PATCH 093/136] ALSA: arm: pnx4008-dsp: keep the microphone's gain on
+ volume changes
 
 Message 31's block at 0x81c carries the output gains and, in its fourth
 word, the input's gain, as the capture's own block at 0x83c does. The

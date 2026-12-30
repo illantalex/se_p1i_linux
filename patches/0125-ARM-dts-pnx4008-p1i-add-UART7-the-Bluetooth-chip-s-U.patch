@@ -1,7 +1,7 @@
 From 96f3646f3b80c7ad9ebeb7ca286dc103d1033e96 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Mon, 28 Dec 2026 19:29:09 +0100
-Subject: [PATCH 125/125] ARM: dts: pnx4008-p1i: add UART7, the Bluetooth
+Subject: [PATCH 125/136] ARM: dts: pnx4008-p1i: add UART7, the Bluetooth
  chip's UART
 
 A Philips BGB204 is on the high-speed UART at 0x4001c000. The chip's reset,

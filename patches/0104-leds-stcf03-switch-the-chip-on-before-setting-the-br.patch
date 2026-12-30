@@ -1,7 +1,7 @@
 From 89a01803ed060e91eefbd3515763f7d8ca604be1 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Sat, 26 Dec 2026 21:46:06 +0100
-Subject: [PATCH] leds: stcf03: switch the chip on before setting the
+Subject: [PATCH 104/136] leds: stcf03: switch the chip on before setting the
  brightness
 
 The chip clears its dimming register while it is off. The driver wrote

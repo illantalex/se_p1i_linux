@@ -1,8 +1,8 @@
 From dc17f57e9fdd858f8bf90eeda1be421bf64c0126 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Fri, 25 Dec 2026 13:34:04 +0100
-Subject: [PATCH] ALSA: arm: pnx4008-dsp: sound profile and volume of the
- earpiece route
+Subject: [PATCH 101/136] ALSA: arm: pnx4008-dsp: sound profile and volume of
+ the earpiece route
 
 The earpiece route kept the output parameters (message 16) of the
 headphones: 12 times less gain than Symbian uses for a call, and other

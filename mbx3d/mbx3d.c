@@ -29,6 +29,9 @@
  *
  *   arm-linux-gnueabi-gcc -static -O2 -Wall -D_FILE_OFFSET_BITS=64 -o mbx3d mbx3d.c -lm
  *   gcc -DSIM -g -Wall -fsanitize=address,undefined -o mbx3d-sim mbx3d.c -lm
+ *
+ * With -DDRM the same pictures go through the kernel's driver
+ * (pnx4008-mbx) instead, see drm3d.h; then nothing of the above protection is needed.
  */
 #include <fcntl.h>
 #include <math.h>
@@ -89,7 +92,10 @@ typedef uint32_t u32;
 
 /* the areas: where the chip sees them (all in directory entry 1) and their pages */
 enum { A_PIC, A_PB, A_CTRL, A_TILES0, A_TILES1, A_TAIL, A_CTX, A_CTX2, A_TEX, A_DEPTH, NAREA };
-static const struct area { const char *name; u32 va, pages; } area[NAREA] = {
+#ifndef DRM
+const
+#endif
+static struct area { const char *name; u32 va, pages; } area[NAREA] = {
 	[A_PIC]    = { "picture",	0x00500000, STRIDE * H / PG },
 	[A_PB]     = { "scene memory",	0x00600000, 256 },
 	[A_CTRL]   = { "control",	0x00704000, 4 },	/* 16 KB */
@@ -107,9 +113,11 @@ static const struct area { const char *name; u32 va, pages; } area[NAREA] = {
 #define P_GUARD	(DATAPG + 2)
 #define NPG	((int)DATAPG + 3)
 
+#ifndef DRM
 static volatile u32 *mem;
 static u32 phys[NPG];
 static int clk_is_on;
+#endif
 static int screen;			/* draw into the framebuffer */
 static int quiet;			/* do not report every step */
 static double spent;			/* us the last wait_for() took */
@@ -119,6 +127,9 @@ static u32 before[STRIDE * H / 4];	/* the shell's picture */
 #define GPT		PAGE_OF(P_GPT)
 #define GUARD		PAGE_OF(P_GUARD)
 
+#ifdef DRM
+static volatile u32 *at(int a);
+#else
 static u32 first_page(int a)
 {
 	u32 p = 0;
@@ -127,7 +138,9 @@ static u32 first_page(int a)
 		p += area[a].pages;
 	return p;
 }
+
 static volatile u32 *at(int a) { return PAGE_OF(first_page(a)); }
+#endif
 
 static double now(void)
 {
@@ -138,9 +151,15 @@ static double now(void)
 
 static u32 fbits(float f) { u32 u; memcpy(&u, &f, 4); return u; }
 
-static u32 picture_va(void) { return screen ? VA_SCREEN : area[A_PIC].va; }
+struct corner { float x, y; u32 colour; };
 
-#ifndef SIM
+#ifdef DRM
+#include "drm3d.h"
+#else
+static u32 picture_va(void) { return screen ? VA_SCREEN : area[A_PIC].va; }
+#endif
+
+#if !defined(SIM) && !defined(DRM)
 static volatile u32 *core, *ta_data, *ta_end, *clk, *fbmem, *dum, *dumch;
 static u32 dum_rd(u32 r) { return dum[r / 4]; }
 static u32 dumch_rd(u32 r) { return dumch[r / 4]; }
@@ -162,10 +181,11 @@ static void data_wr(u32 v) { *ta_data = v; }
 static void end_wr(u32 v) { *ta_end = v; }
 static u32 clk_rd(void) { return clk[CLK_REG / 4]; }
 static void clk_wr(u32 v) { clk[CLK_REG / 4] = v; }
-#else
+#elif defined(SIM)
 #include "sim3d.h"
 #endif
 
+#ifndef DRM
 /* also from the signal handler: register writes only */
 static void chip_off(void)
 {
@@ -264,10 +284,13 @@ static void map_all(void)
 }
 #endif
 
+#endif /* !DRM */
+
 static volatile u32 *picture(void) { return screen ? fbmem : at(A_PIC); }
 
 static u32 pattern(u32 i) { return 0x00a50000u ^ (i * 0x01000193u); }
 
+#ifndef DRM
 static void fill_words(int a, u32 v)
 {
 	volatile u32 *p = at(a);
@@ -405,8 +428,6 @@ static void core_start(void)
 
 /* ----------------------------------------------------------------- a frame */
 
-struct corner { float x, y; u32 colour; };
-
 static u32 words_sent;
 
 static void put(u32 v)
@@ -424,6 +445,8 @@ static void put(u32 v)
 	room--;
 	words_sent++;
 }
+
+#endif /* !DRM */
 
 #include "scene.h"
 
@@ -448,6 +471,7 @@ static void triangle(const struct corner *c, u32 isp, int first)
 	end_wr(1);
 }
 
+#ifndef DRM
 /*
  * One picture: the background and either a triangle or a scene. The core tests the depth inside of
  * a tile; depth_way says how it starts: 0 only by the background's depth, 1 also with bit 18 of
@@ -546,6 +570,7 @@ static int guard_check(void)
 	printf("guard page: %u words changed\n", bad);
 	return bad != 0;
 }
+#endif /* !DRM */
 
 static int channel(u32 c, int n) { return c >> (n * 8) & 255; }
 
@@ -646,6 +671,7 @@ static void corners(struct corner *c, double angle)
 	}
 }
 
+#ifndef DRM
 static void wait_display(void)
 {
 	double t0 = now();
@@ -654,6 +680,14 @@ static void wait_display(void)
 		if (now() - t0 > 500000)
 			die("the display controller stays busy");
 }
+
+/* the display controller does not notice the chip's writes */
+static void show_lines(u32 first, u32 last)
+{
+	for (first /= 10; first <= last / 10; first++)
+		dumch_wr(CH_CTRL(first), 1);
+}
+#endif
 
 /* the triangle or the cube, turning */
 static int turn(u32 back, u32 isp, int is_cube)
@@ -699,9 +733,7 @@ static int turn(u32 back, u32 isp, int is_cube)
 		if (t_end - t > most && n)
 			most = t_end - t;
 		if (screen) {
-			/* the display controller does not notice the chip's writes */
-			for (i = n ? 5 : 0; i < (n ? 27 : 32); i++)
-				dumch_wr(CH_CTRL(i), 1);
+			show_lines(n ? 50 : 0, n ? 269 : 319);
 			wait_display();
 			sum_show += now() - t_end;
 		} else if (is_cube) {
@@ -737,10 +769,14 @@ int main(int argc, char **argv)
 	const struct corner *t = NULL;
 	const char *mode = argc > 1 ? argv[1] : "", *file = argc == 4 && !strcmp(argv[2], "-o") ? argv[3] : NULL;
 	const u32 back = 0xff102040;
-	u32 isp = 0x22200e80, a, i;
+	u32 isp = 0x22200e80, i;
 	int bad = 0, y;
 
 	setvbuf(stdout, NULL, _IONBF, 0);
+#ifdef DRM
+	if (argc == 2 && (y = drm_mode(mode)) >= 0)
+		return y;
+#endif
 	if ((strcmp(mode, "start") && strcmp(mode, "clear") && strcmp(mode, "flat") && strcmp(mode, "tri") &&
 	     strcmp(mode, "turn") && strcmp(mode, "screen") && strcmp(mode, "tex") && strcmp(mode, "persp") &&
 	     strcmp(mode, "cross") && strcmp(mode, "cube") && strcmp(mode, "spin")) ||
@@ -749,8 +785,10 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	screen = !strcmp(mode, "screen") || !strcmp(mode, "spin");
+#ifndef DRM
 	if (getenv("DEPTH"))
 		depth_way = atoi(getenv("DEPTH"));
+#endif
 	map_all();
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
@@ -758,8 +796,10 @@ int main(int argc, char **argv)
 	signal(SIGSEGV, on_signal);
 	signal(SIGBUS, on_signal);
 	signal(SIGPIPE, on_signal);
+#ifndef DRM
 	if (clk_rd())
 		die("the clock is already on: somebody else uses the chip");
+#endif
 	if (screen && !display_on())
 		die("the display is off");
 	for (i = 0; screen && i < STRIDE * H / 4; i++)
@@ -794,9 +834,12 @@ int main(int argc, char **argv)
 		frame(back, t, isp, NULL);
 		bad |= check(back, t);
 	}
+#ifdef DRM
+	drm_report();
+#else
 	bad |= guard_check();
 	chip_off();
-	for (a = A_PB; a < NAREA; a++) {
+	for (u32 a = A_PB; a < NAREA; a++) {
 		u32 used = 0;
 
 		for (i = 0; i < area[a].pages; i++) {
@@ -810,6 +853,7 @@ int main(int argc, char **argv)
 		printf("%s%s: %u of %u pages in use", a == A_PB ? "" : "; ", area[a].name, used, area[a].pages);
 	}
 	printf("\n");
+#endif
 	if (file && nshots) {
 		save_shots(file);
 	} else if (file && strcmp(mode, "start")) {
@@ -827,7 +871,10 @@ int main(int argc, char **argv)
 	}
 	for (i = 0; screen && i < STRIDE * H / 4; i++)
 		fbmem[i] = before[i];
-	printf("clock after: %08x\n%s\n", clk_rd(), bad ? "RESULT: NOT RIGHT" :
+#ifndef DRM
+	printf("clock after: %08x\n", clk_rd());
+#endif
+	printf("%s\n", bad ? "RESULT: NOT RIGHT" :
 	       nshots || !strcmp(mode, "spin") ? "RESULT: OK (the picture is not judged here)" : "RESULT: OK");
 	return bad;
 }

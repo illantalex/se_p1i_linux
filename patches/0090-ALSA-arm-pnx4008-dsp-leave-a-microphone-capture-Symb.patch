@@ -1,8 +1,8 @@
 From 2ed43b4514c066e4038a8b0cd11493e426878af4 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Sun, 13 Dec 2026 17:54:42 +0100
-Subject: [PATCH] ALSA: arm: pnx4008-dsp: leave a microphone capture Symbian
- started alone
+Subject: [PATCH 090/136] ALSA: arm: pnx4008-dsp: leave a microphone capture
+ Symbian started alone
 
 The P1i's microphone reaches the DSP through the codec's line input (the
 modem's analog chip loops it there), and the DSP writes 8 kHz samples

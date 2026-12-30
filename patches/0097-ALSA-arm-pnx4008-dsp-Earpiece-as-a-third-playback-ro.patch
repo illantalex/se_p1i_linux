@@ -1,7 +1,8 @@
 From fa35d95c897fb76465c864dec3500cd6f25ec044 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Fri, 25 Dec 2026 10:02:55 +0100
-Subject: [PATCH] ALSA: arm: pnx4008-dsp: Earpiece as a third playback route
+Subject: [PATCH 097/136] ALSA: arm: pnx4008-dsp: Earpiece as a third playback
+ route
 
 The earpiece hangs on the modem's analog chip. Symbian plays to it, in a
 VoIP call, through the DSP's voice stream and a digital link to the modem.

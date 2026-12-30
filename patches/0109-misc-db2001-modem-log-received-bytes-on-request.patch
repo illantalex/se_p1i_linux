@@ -1,7 +1,7 @@
 From 2208bebc907dcc7e7c20890214885c8d94aaee83 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Sun, 27 Dec 2026 11:38:05 +0100
-Subject: [PATCH 109/109] misc: db2001-modem: log received bytes on request
+Subject: [PATCH 109/136] misc: db2001-modem: log received bytes on request
 
 The parameter "debug" logs what comes in from the modem, each byte with
 the line status it was read with. Frames with a wrong checksum are dropped

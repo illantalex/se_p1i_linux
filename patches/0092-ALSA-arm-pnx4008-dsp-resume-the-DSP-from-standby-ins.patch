@@ -1,8 +1,8 @@
 From 9c3998476bb9e7e043500050fd543dbd721c61ad Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Sun, 13 Dec 2026 21:13:28 +0100
-Subject: [PATCH] ALSA: arm: pnx4008-dsp: resume the DSP from standby instead
- of restarting it
+Subject: [PATCH 092/136] ALSA: arm: pnx4008-dsp: resume the DSP from standby
+ instead of restarting it
 
 The wake-up from standby reset the DSP and restarted it on the firmware
 in its memory, which re-runs its start-up code and loses whatever Symbian

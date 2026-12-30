@@ -1,7 +1,7 @@
 From 204a95b0a4958d46c3b1a70bdad6b7ba46b91e21 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Sun, 13 Dec 2026 13:15:36 +0100
-Subject: [PATCH 88/89] misc: p1i-modem: no STOP mode while the modem line is
+Subject: [PATCH 088/136] misc: p1i-modem: no STOP mode while the modem line is
  awake
 
 With the display off, pnx4008-idle uses STOP mode whenever nothing is

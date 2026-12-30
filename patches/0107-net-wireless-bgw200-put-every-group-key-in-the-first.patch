@@ -1,8 +1,8 @@
 From 3e64206b10ad21462612e883454d6b5fa792dad3 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Sun, 27 Dec 2026 10:35:18 +0100
-Subject: [PATCH] net: wireless: bgw200: put every group key in the first key
- slot
+Subject: [PATCH 107/136] net: wireless: bgw200: put every group key in the
+ first key slot
 
 SetKeys has room for four keys, and the driver chose the place by the key
 index, as Symbian's driver appears to do. The module only takes the first

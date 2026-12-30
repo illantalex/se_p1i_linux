@@ -1,7 +1,8 @@
 From 290793266946a9ee839fefe16f072642fb3ef6b9 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Fri, 25 Dec 2026 12:26:35 +0100
-Subject: [PATCH] ALSA: arm: pnx4008-dsp: the microphone on the earpiece route
+Subject: [PATCH 099/136] ALSA: arm: pnx4008-dsp: the microphone on the
+ earpiece route
 
 A call needs the microphone while the earpiece plays. On that route the
 microphone does not come over line in but digitally, over the same link to

@@ -1,7 +1,7 @@
 From aebcaed31b744ac1e7692a0590f0b8f5ea338630 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Sun, 27 Dec 2026 21:40:09 +0100
-Subject: [PATCH 112/113] ALSA: pnx4008-dsp: full bus speed while waiting for
+Subject: [PATCH 112/136] ALSA: pnx4008-dsp: full bus speed while waiting for
  the DSP
 
 On battery the idle code goes to direct run (13 MHz bus) whenever the CPU

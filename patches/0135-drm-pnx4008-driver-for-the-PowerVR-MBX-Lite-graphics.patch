@@ -1,0 +1,1656 @@
+From 051ffd123fd64350390d9aaa5219c3d0813fd407 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Wed, 30 Dec 2026 20:20:18 +0100
+Subject: [PATCH 135/136] drm: pnx4008: driver for the PowerVR MBX Lite
+ graphics core
+
+A render node for the 2D and 3D core of the PNX4008: buffers, 2D commands,
+whole 3D scenes and marking lines for the display controller, which does not
+notice what the core draws. The structure follows the MBX driver of
+n72-linux; this core has no vertex processor, and every list has to be ended
+at a second port.
+
+The core's reset does not empty its queue. After a scene that failed the
+leftover words upset it, and it then reports scenes as rendered without
+drawing them, so it is reset until nothing comes any more.
+
+Tested on the Sony Ericsson P1i with 2D, triangles, textures, depth, 2D and
+3D in turns, and scenes larger than the scene memory.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/Kconfig               |    2 +
+ drivers/gpu/drm/Makefile              |    1 +
+ drivers/gpu/drm/pnx4008/Kconfig       |    8 +
+ drivers/gpu/drm/pnx4008/Makefile      |    1 +
+ drivers/gpu/drm/pnx4008/pnx4008_mbx.c | 1398 +++++++++++++++++++++++++
+ include/uapi/drm/pnx4008_mbx_drm.h    |  164 +++
+ 6 files changed, 1574 insertions(+)
+ create mode 100644 drivers/gpu/drm/pnx4008/Kconfig
+ create mode 100644 drivers/gpu/drm/pnx4008/Makefile
+ create mode 100644 drivers/gpu/drm/pnx4008/pnx4008_mbx.c
+ create mode 100644 include/uapi/drm/pnx4008_mbx_drm.h
+
+diff --git a/drivers/gpu/drm/Kconfig b/drivers/gpu/drm/Kconfig
+index 34f5a092c..35c928fe5 100644
+--- a/drivers/gpu/drm/Kconfig
++++ b/drivers/gpu/drm/Kconfig
+@@ -388,6 +388,8 @@ source "drivers/gpu/drm/mxsfb/Kconfig"
+ 
+ source "drivers/gpu/drm/meson/Kconfig"
+ 
++source "drivers/gpu/drm/pnx4008/Kconfig"
++
+ source "drivers/gpu/drm/tiny/Kconfig"
+ 
+ source "drivers/gpu/drm/pl111/Kconfig"
+diff --git a/drivers/gpu/drm/Makefile b/drivers/gpu/drm/Makefile
+index 0b283e46f..7765f18fb 100644
+--- a/drivers/gpu/drm/Makefile
++++ b/drivers/gpu/drm/Makefile
+@@ -134,6 +134,7 @@ obj-$(CONFIG_DRM_ETNAVIV) += etnaviv/
+ obj-y			+= hisilicon/
+ obj-y			+= mxsfb/
+ obj-y			+= tiny/
++obj-$(CONFIG_DRM_PNX4008_MBX) += pnx4008/
+ obj-$(CONFIG_DRM_PL111) += pl111/
+ obj-$(CONFIG_DRM_TVE200) += tve200/
+ obj-$(CONFIG_DRM_XEN) += xen/
+diff --git a/drivers/gpu/drm/pnx4008/Kconfig b/drivers/gpu/drm/pnx4008/Kconfig
+new file mode 100644
+index 000000000..a661d7725
+--- /dev/null
++++ b/drivers/gpu/drm/pnx4008/Kconfig
+@@ -0,0 +1,8 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config DRM_PNX4008_MBX
++	bool "PowerVR MBX Lite of the Philips/NXP PNX4008"
++	depends on DRM && OF && CPU_ARM926T	# (its cache and write buffer)
++	help
++	  2D and 3D graphics core of the PNX4008 (Sony Ericsson P1i and other
++	  Symbian phones): buffers and command submission through a DRM render
++	  node. The display itself stays with simple-framebuffer.
+diff --git a/drivers/gpu/drm/pnx4008/Makefile b/drivers/gpu/drm/pnx4008/Makefile
+new file mode 100644
+index 000000000..e2498f96d
+--- /dev/null
++++ b/drivers/gpu/drm/pnx4008/Makefile
+@@ -0,0 +1 @@
++obj-$(CONFIG_DRM_PNX4008_MBX) += pnx4008_mbx.o
+diff --git a/drivers/gpu/drm/pnx4008/pnx4008_mbx.c b/drivers/gpu/drm/pnx4008/pnx4008_mbx.c
+new file mode 100644
+index 000000000..fb2cda185
+--- /dev/null
++++ b/drivers/gpu/drm/pnx4008/pnx4008_mbx.c
+@@ -0,0 +1,1398 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * PowerVR MBX Lite of the Philips/NXP PNX4008 (Sony Ericsson P1i): buffers, 2D commands and 3D
++ * scenes for user space through a DRM render node. The interface is in
++ * include/uapi/drm/pnx4008_mbx_drm.h.
++ *
++ * The structure and much of the core handling follow the MBX driver of n72-linux for the iPod touch
++ * 2G (https://github.com/n72-linux/linux, branch n72, drivers/gpu/drm/mbx). Different here:
++ *  - the core has no vertex processor, so no microcode: user space sends finished screen coordinates;
++ *  - every strip and list is ended by a write to a second port;
++ *  - pages that are not mapped lead to a guard page, not to an invalid address;
++ *  - the words are always written with an eye on the queue's level: a write to a full queue holds
++ *    the bus, and with it the whole phone;
++ *  - a scene that does not fit into the scene memory is started again with a larger one;
++ *  - the ARM926's cache is virtually tagged: syncing a cached buffer cleans all of it.
++ *
++ * The core's clock runs only while there is work and IDLE_MS after that. During that time a CPU
++ * latency request keeps the idle driver from slowing down or stopping the bus.
++ */
++#include <linux/bitmap.h>
++#include <linux/bitops.h>
++#include <linux/completion.h>
++#include <linux/debugfs.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/ktime.h>
++#include <linux/mm.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/platform_device.h>
++#include <linux/pm_qos.h>
++#include <linux/seq_file.h>
++#include <linux/sizes.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++#include <linux/vmalloc.h>
++#include <linux/workqueue.h>
++#include <asm/cacheflush.h>
++#include <drm/drm_drv.h>
++#include <drm/drm_file.h>
++#include <drm/drm_gem.h>
++#include <drm/drm_ioctl.h>
++#include <drm/drm_vma_manager.h>
++#include <uapi/drm/pnx4008_mbx_drm.h>
++
++/* registers of the core */
++#define SOFT_RESET		0x080
++#define SOFT_RESET_ALL		0x111
++#define CONFIG			0x108
++#define STATUS			0x12c
++#define ST_EVENTS		0xffff
++#define ST_RENDERED		(BIT(2) | BIT(3) | BIT(6))	/* render, ISP, scene memory given back */
++#define ST_TA_DONE		BIT(4)
++#define ST_TA_FULL		BIT(5)		/* scene memory full */
++#define ST_PB_READY		BIT(6)
++#define ST_CONTEXT		BIT(8)
++#define ST_TA_ERROR		BIT(9)
++#define ST_2D_DONE		BIT(10)
++#define ST_LEVEL(st)		((st) >> 16 & 0xff)
++#define IRQ_ENABLE		0x130
++#define IRQ_MASK		0x867c		/* bit 15: without it no interrupt comes */
++#define IRQ_CLEAR		0x134
++#define CORE_ID			0xf00
++#define CORE_ID_PNX4008		0x01020002	/* MBX Lite, MMU, no vertex processor */
++#define MMU_DIR(i)		(0x1000 + (i) * 4)
++#define MMU_CTRL		0x1020
++#define MMU_ON			BIT(0)
++#define MMU_LOAD		BIT(8)
++#define MMU_IS_ON		BIT(16)
++#define MMU_BUSY		BIT(24)
++#define MMU_VPAGE		0x1024
++#define MMU_PPAGE		0x1028
++
++#define MMU_DIRS		8
++#define PT_ENTRIES		1024
++#define GPU_PAGES		(MMU_DIRS * PT_ENTRIES)
++
++#define FIFO_2D_WINDOW		0x10000
++#define FIFO_2D_DEPTH		123
++#define TA_DEPTH		100
++#define WORDS_END		0xf0000000
++
++#define MAX_WORDS_2D		SZ_16K
++#define MAX_WORDS_TA		SZ_128K
++#define TILES_SIZE		SZ_8K		/* 8 bytes per tile of 8 x 16 pixels */
++#define TAIL_SIZE		SZ_16K
++#define CTX_ALIGN		(SZ_16K >> PAGE_SHIFT)
++#define CTRL_SIZE		SZ_16K
++#define PB_SIZE_MIN		SZ_1M
++#define PB_SIZE_MAX		SZ_2M
++
++#define RESET_TRIES		30
++#define RESET_CLEAN		4		/* one was seen to be too few */
++
++#define IDLE_MS			500
++#define TIMEOUT_MS		500
++#define TIMEOUT_MAX_MS		5000
++
++/* the display update module: 32 channels of 10 lines */
++#define DUM_STAT		0x08
++#define DUM_STAT_BUSY		BIT(30)
++#define DUM_DIRTY		0x20
++#define DUM_CHANNELS		32
++#define DUM_CH_LINES		10
++#define DUM_CH_CONF(i)		((i) * 0x100 + 0x08)
++#define DUM_CH_CONF_DIRTY	BIT(5)		/* taken away while the display is off (pnx4008-idle) */
++#define DUM_CH_CTRL(i)		((i) * 0x100 + 0x10)
++#define DUM_CH_CTRL_SETDIRTY	BIT(0)
++
++/* memory of the driver that the core uses too */
++struct mbx_area {
++	u32 *cpu;
++	dma_addr_t dma;
++	u32 gpu;
++};
++
++struct mbx {
++	struct drm_device drm;
++	struct device *dev;
++	void __iomem *core, *ta, *ta_end, *fifo_2d, *clock, *dum, *dum_ch;
++	int irq;
++	u32 fb_gpu, fb_width, fb_height, fb_stride;
++
++	struct mutex lock;		/* the core and everything below */
++	bool on;			/* clock on, state loaded, interrupt enabled */
++	bool upset;			/* a job failed, or words were left in the queue */
++	bool pending;			/* a render that nobody has waited for yet */
++	unsigned int pending_ms;
++	u32 seq, seq_done;
++	unsigned long last_use;
++	struct delayed_work idle_work;
++	struct pm_qos_request qos;
++
++	u32 *pt[MMU_DIRS];
++	dma_addr_t pt_dma[MMU_DIRS];
++	dma_addr_t guard;
++	DECLARE_BITMAP(used, GPU_PAGES);
++
++	struct mbx_area ctrl, tiles, tail, ctx, ctx2, pb_head;
++	struct page **pb_pages;		/* the scene memory after its first page */
++	u32 pb_gpu, pb_npages;		/* with the first page; 0: none yet */
++
++	u32 *words;
++	u32 words_cap;
++
++	spinlock_t irq_lock;		/* the four below, and the interrupt registers while waiting */
++	u32 want, seen;
++	ktime_t t_done;
++	unsigned int burst;
++	struct completion done;
++
++	unsigned long irqs, frames, jobs_2d, starts, start_us, resets, missed, grown;
++	unsigned long events[16];
++	u32 ta_us, render_us, rounds;
++};
++
++struct mbx_bo {
++	struct drm_gem_object base;
++	u32 gpu, npages;
++	bool cached;
++	struct page **pages;
++};
++
++#define to_mbx(d)	container_of(d, struct mbx, drm)
++#define to_mbx_bo(o)	container_of(o, struct mbx_bo, base)
++
++static u32 rd(struct mbx *mbx, u32 reg) { return readl(mbx->core + reg); }
++static void wr(struct mbx *mbx, u32 reg, u32 val) { writel(val, mbx->core + reg); }
++
++/* What the CPU has written reaches the memory (wmb() is only a compiler barrier on ARMv5) */
++static void drain_write_buffer(void)
++{
++	asm volatile("mcr p15, 0, %0, c7, c10, 4" : : "r" (0) : "memory");
++}
++
++/* ------------------------------------------------------------------ addresses of the core */
++
++static void mbx_set_page(struct mbx *mbx, u32 page, dma_addr_t pa)
++{
++	mbx->pt[page / PT_ENTRIES][page % PT_ENTRIES] = pa;
++}
++
++/* The core keeps pages that it knows: each one is loaded by hand after a change */
++static int mbx_load_pages(struct mbx *mbx, u32 page, u32 n)
++{
++	u32 tries;
++
++	for (; n--; page++) {
++		wr(mbx, MMU_VPAGE, page);
++		wr(mbx, MMU_PPAGE, mbx->pt[page / PT_ENTRIES][page % PT_ENTRIES] >> PAGE_SHIFT);
++		wr(mbx, MMU_CTRL, MMU_ON | MMU_LOAD);
++		for (tries = 0; rd(mbx, MMU_CTRL) & MMU_BUSY; tries++) {
++			if (tries > 10000) {
++				dev_err(mbx->dev, "memory unit stays busy\n");
++				return -EIO;
++			}
++		}
++	}
++	return 0;
++}
++
++/* 0: no room. Page 0 is never given out. */
++static u32 mbx_get_range(struct mbx *mbx, u32 npages, u32 align)
++{
++	unsigned long start = bitmap_find_next_zero_area(mbx->used, GPU_PAGES, 1, npages, align - 1);
++
++	if (start >= GPU_PAGES)
++		return 0;
++	bitmap_set(mbx->used, start, npages);
++	return start << PAGE_SHIFT;
++}
++
++static void mbx_put_range(struct mbx *mbx, u32 gpu, u32 npages)
++{
++	u32 page = gpu >> PAGE_SHIFT, i;
++
++	for (i = 0; i < npages; i++)
++		mbx_set_page(mbx, page + i, mbx->guard);
++	bitmap_clear(mbx->used, page, npages);
++}
++
++static bool mbx_is_mapped(struct mbx *mbx, u32 gpu, u32 size)
++{
++	unsigned long first = gpu >> PAGE_SHIFT, last = (gpu + size - 1) >> PAGE_SHIFT;
++
++	if (!size || gpu + size - 1 < gpu || last >= GPU_PAGES)
++		return false;
++	return find_next_zero_bit(mbx->used, last + 1, first) > last;
++}
++
++static struct page *mbx_get_page(struct mbx *mbx, gfp_t gfp)
++{
++	struct page *page = alloc_page(GFP_KERNEL | __GFP_ZERO | gfp);
++	dma_addr_t dma;
++
++	if (!page)
++		return NULL;
++	/* also takes the zeros out of the cache; the kernel does not touch the page any more */
++	dma = dma_map_page(mbx->dev, page, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
++	if (dma_mapping_error(mbx->dev, dma)) {
++		__free_page(page);
++		return NULL;
++	}
++	return page;
++}
++
++static void mbx_put_pages(struct mbx *mbx, struct page **pages, u32 n)
++{
++	u32 i;
++
++	for (i = 0; pages && i < n && pages[i]; i++) {
++		dma_unmap_page(mbx->dev, page_to_phys(pages[i]), PAGE_SIZE, DMA_BIDIRECTIONAL);
++		__free_page(pages[i]);
++	}
++	kvfree(pages);
++}
++
++/* ------------------------------------------------------------------ waiting */
++
++/* For the short steps, with the core's interrupts off. 0, -EIO, -ENOSPC or -ETIMEDOUT. */
++static int mbx_poll(struct mbx *mbx, u32 all, u32 *status)
++{
++	ktime_t start = ktime_get();
++	s64 us;
++	u32 st;
++
++	for (;;) {
++		us = ktime_us_delta(ktime_get(), start);
++		st = rd(mbx, STATUS);
++		if (status)
++			*status = st;
++		/* first the errors: the end of a scene is reported even if nothing was understood */
++		if (st & ST_TA_FULL)
++			return -ENOSPC;
++		if (st & ST_TA_ERROR)
++			return -EIO;
++		if ((st & all) == all)
++			break;
++		if (us > TIMEOUT_MS * 1000)
++			return -ETIMEDOUT;
++		if (us > 2000)
++			usleep_range(100, 200);
++	}
++	wr(mbx, IRQ_CLEAR, all);
++	return 0;
++}
++
++static irqreturn_t mbx_irq(int irq, void *data)
++{
++	struct mbx *mbx = data;
++	unsigned long bits, flags;
++	u32 st;
++	int b;
++
++	spin_lock_irqsave(&mbx->irq_lock, flags);
++	bits = st = rd(mbx, STATUS) & ST_EVENTS;
++	if (!st) {
++		spin_unlock_irqrestore(&mbx->irq_lock, flags);
++		return IRQ_NONE;
++	}
++	wr(mbx, IRQ_CLEAR, st);
++	mbx->irqs++;
++	for_each_set_bit(b, &bits, 16)
++		mbx->events[b]++;
++	mbx->seen |= st;
++	if (mbx->want && (mbx->seen & mbx->want) == mbx->want) {
++		mbx->want = 0;
++		mbx->t_done = ktime_get();
++		wr(mbx, IRQ_ENABLE, 0);
++		complete(&mbx->done);
++	} else if (++mbx->burst > 1000) {
++		/* something that cannot be cleared; mbx_wait() looks at the status itself */
++		wr(mbx, IRQ_ENABLE, 0);
++	}
++	spin_unlock_irqrestore(&mbx->irq_lock, flags);
++	return IRQ_HANDLED;
++}
++
++/* Before the job is started */
++static void mbx_expect(struct mbx *mbx, u32 events)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&mbx->irq_lock, flags);
++	reinit_completion(&mbx->done);
++	mbx->want = events;
++	mbx->seen = 0;
++	mbx->burst = 0;
++	wr(mbx, IRQ_CLEAR, ST_EVENTS);
++	wr(mbx, IRQ_ENABLE, IRQ_MASK);
++	spin_unlock_irqrestore(&mbx->irq_lock, flags);
++}
++
++/* Until what mbx_expect() named has come. Looks by itself too, should the interrupt not come. */
++static int mbx_wait(struct mbx *mbx, unsigned int ms)
++{
++	unsigned long end = jiffies + msecs_to_jiffies(ms) + 1, flags;
++	bool there, late;
++
++	while (!wait_for_completion_timeout(&mbx->done, 2)) {
++		late = time_after(jiffies, end);
++		spin_lock_irqsave(&mbx->irq_lock, flags);
++		there = mbx->want &&
++			((mbx->seen | rd(mbx, STATUS)) & mbx->want) == mbx->want;
++		if (there || (late && mbx->want)) {
++			mbx->want = 0;
++			mbx->t_done = ktime_get();
++			wr(mbx, IRQ_ENABLE, 0);
++			wr(mbx, IRQ_CLEAR, ST_EVENTS);
++		} else {
++			late = false;	/* still running, or just completed */
++		}
++		spin_unlock_irqrestore(&mbx->irq_lock, flags);
++		if (there) {
++			if (!mbx->missed++)
++				dev_warn(mbx->dev, "a job ended without an interrupt\n");
++			return 0;
++		}
++		if (late)
++			return -ETIMEDOUT;
++	}
++	return 0;
++}
++
++/* ------------------------------------------------------------------ on and off */
++
++static int mbx_pb_start(struct mbx *mbx)
++{
++	u32 first = (mbx->pb_gpu >> PAGE_SHIFT) + 1;
++	int ret;
++
++	wr(mbx, 0x85c, 0x80);
++	wr(mbx, 0x824, mbx->ctrl.gpu);
++	wr(mbx, 0x828, first);
++	wr(mbx, 0x82c, first + mbx->pb_npages - 2);
++	wr(mbx, 0x838, 1);
++	wr(mbx, 0x83c, mbx->pb_gpu);
++	wr(mbx, 0x6d8, 0x09000000);
++	ret = mbx_poll(mbx, ST_PB_READY, NULL);
++	if (ret)
++		dev_err(mbx->dev, "scene memory not taken: %d\n", ret);
++	return ret;
++}
++
++/*
++ * The reset does not empty the queue. Words that are left from a scene that failed go into the core
++ * afterwards, only a part of them each time, and upset it: it then takes the next scenes without
++ * drawing them. So after a failure it is reset until nothing comes any more, and then some more.
++ */
++static int mbx_reset_core(struct mbx *mbx)
++{
++	int clean = 0, tries = 0;
++	u32 before, after = 0;
++
++	mbx->upset |= ST_LEVEL(rd(mbx, STATUS)) != 0;
++	do {
++		if (tries++ == RESET_TRIES) {
++			dev_err(mbx->dev, "queue does not empty: status %08x\n", after);
++			return -EIO;
++		}
++		before = rd(mbx, STATUS);
++		wr(mbx, SOFT_RESET, SOFT_RESET_ALL);
++		usleep_range(500, 600);
++		wr(mbx, IRQ_ENABLE, 0);
++		wr(mbx, MMU_CTRL, 0);		/* the reset leaves it on */
++		wr(mbx, SOFT_RESET, 0);
++		usleep_range(500, 600);
++		wr(mbx, CONFIG, 0);
++		after = rd(mbx, STATUS);
++		wr(mbx, IRQ_CLEAR, ST_EVENTS);
++		if (ST_LEVEL(before) || ST_LEVEL(after) || after & ST_TA_ERROR)
++			clean = 0;
++		else
++			clean++;
++	} while (clean < (mbx->upset ? RESET_CLEAN : 1));
++	mbx->rounds = max_t(u32, mbx->rounds, tries);
++	mbx->upset = false;
++	return 0;
++}
++
++/* Reset the core and give it its state; the clock is on */
++static int mbx_reset(struct mbx *mbx)
++{
++	int i, ret;
++
++	ret = mbx_reset_core(mbx);
++	if (ret)
++		return ret;
++	drain_write_buffer();
++	for (i = 0; i < MMU_DIRS; i++)
++		wr(mbx, MMU_DIR(i), mbx->pt_dma[i]);
++	wr(mbx, MMU_CTRL, MMU_ON);
++	for (i = 0; !(rd(mbx, MMU_CTRL) & MMU_IS_ON); i++) {
++		if (i == 1000) {
++			dev_err(mbx->dev, "memory unit does not start\n");
++			return -EIO;
++		}
++		udelay(10);
++	}
++	ret = mbx_load_pages(mbx, 0, GPU_PAGES);
++	if (!ret && mbx->pb_npages)
++		ret = mbx_pb_start(mbx);
++	return ret;
++}
++
++static void mbx_off(struct mbx *mbx)
++{
++	if (!mbx->on)
++		return;
++	disable_irq(mbx->irq);
++	wr(mbx, IRQ_ENABLE, 0);
++	writel(0, mbx->clock);
++	mbx->on = false;
++	cpu_latency_qos_remove_request(&mbx->qos);
++}
++
++static int mbx_on(struct mbx *mbx)
++{
++	ktime_t start = ktime_get();
++	int ret = -ENODEV;
++
++	if (mbx->on)
++		return 0;
++	cpu_latency_qos_add_request(&mbx->qos, 0);
++	writel(1, mbx->clock);
++	usleep_range(1000, 1200);
++	if (rd(mbx, CORE_ID) == CORE_ID_PNX4008)
++		ret = mbx_reset(mbx);
++	else
++		dev_err(mbx->dev, "unknown core %08x\n", rd(mbx, CORE_ID));
++	if (ret) {
++		wr(mbx, IRQ_ENABLE, 0);
++		writel(0, mbx->clock);
++		cpu_latency_qos_remove_request(&mbx->qos);
++		return ret;
++	}
++	mbx->on = true;
++	enable_irq(mbx->irq);
++	mbx->starts++;
++	mbx->start_us = ktime_us_delta(ktime_get(), start);
++	mbx->last_use = jiffies;
++	schedule_delayed_work(&mbx->idle_work, msecs_to_jiffies(IDLE_MS));
++	return 0;
++}
++
++/* After a job that failed. A core that does not come back is switched off, the next job tries again. */
++static void mbx_recover(struct mbx *mbx, const char *what, int err)
++{
++	dev_warn_ratelimited(mbx->dev, "%s: error %d, status %08x; reset\n", what, err,
++			     rd(mbx, STATUS));
++	mbx->resets++;
++	mbx->upset = true;
++	if (mbx_reset(mbx))
++		mbx_off(mbx);
++}
++
++static int mbx_finish(struct mbx *mbx)
++{
++	int ret;
++
++	if (!mbx->pending)
++		return 0;
++	mbx->pending = false;
++	ret = mbx_wait(mbx, mbx->pending_ms);
++	mbx->seq_done = mbx->seq;
++	if (ret)
++		mbx_recover(mbx, "render", ret);
++	return ret;
++}
++
++/* Every job starts here: the core on and without work. (An earlier render's error is not ours.) */
++static int mbx_begin(struct mbx *mbx)
++{
++	mbx_finish(mbx);
++	mbx->last_use = jiffies;
++	return mbx_on(mbx);
++}
++
++static void mbx_idle_work(struct work_struct *work)
++{
++	struct mbx *mbx = container_of(to_delayed_work(work), struct mbx, idle_work);
++
++	mutex_lock(&mbx->lock);
++	if (mbx->on) {
++		if (time_before(jiffies, mbx->last_use + msecs_to_jiffies(IDLE_MS))) {
++			schedule_delayed_work(&mbx->idle_work, msecs_to_jiffies(IDLE_MS));
++		} else {
++			mbx_finish(mbx);
++			mbx_off(mbx);
++		}
++	}
++	mutex_unlock(&mbx->lock);
++}
++
++/* ------------------------------------------------------------------ scene memory */
++
++static void mbx_pb_free(struct mbx *mbx)
++{
++	if (!mbx->pb_npages)
++		return;
++	mbx_put_range(mbx, mbx->pb_gpu, mbx->pb_npages);
++	mbx_put_pages(mbx, mbx->pb_pages, mbx->pb_npages - 1);
++	mbx->pb_pages = NULL;
++	mbx->pb_npages = 0;
++}
++
++/* Replaces the old one if there is one. The core has to be reset, or to be given it, afterwards. */
++static int mbx_pb_alloc(struct mbx *mbx, u32 size)
++{
++	u32 n = size >> PAGE_SHIFT, gpu, i;
++	struct page **pages = kvcalloc(n, sizeof(*pages), GFP_KERNEL);
++
++	if (!pages)
++		return -ENOMEM;
++	for (i = 0; i < n - 1; i++) {
++		pages[i] = mbx_get_page(mbx, __GFP_NORETRY | __GFP_NOWARN);
++		if (!pages[i])
++			goto err;
++	}
++	gpu = mbx_get_range(mbx, n, 1);
++	if (!gpu)
++		goto err;
++	mbx_pb_free(mbx);
++	mbx->pb_pages = pages;
++	mbx->pb_gpu = gpu;
++	mbx->pb_npages = n;
++	mbx_set_page(mbx, gpu >> PAGE_SHIFT, mbx->pb_head.dma);
++	for (i = 0; i < n - 1; i++)
++		mbx_set_page(mbx, (gpu >> PAGE_SHIFT) + 1 + i, page_to_phys(pages[i]));
++	return 0;
++err:
++	mbx_put_pages(mbx, pages, n);
++	return -ENOMEM;
++}
++
++/* ------------------------------------------------------------------ jobs */
++
++/* Words that fit into the queue now. Never write without asking: a full queue holds the bus. */
++static int mbx_room(struct mbx *mbx, u32 depth, bool scene)
++{
++	ktime_t start = ktime_get();
++	u32 st, level;
++
++	cond_resched();
++	for (;;) {
++		st = rd(mbx, STATUS);
++		level = ST_LEVEL(st);
++		if (scene && (st & ST_TA_FULL))
++			return -ENOSPC;
++		if (scene && (st & ST_TA_ERROR))
++			return -EIO;
++		if (level < depth)
++			return depth - level;
++		if (ktime_us_delta(ktime_get(), start) > TIMEOUT_MS * 1000)
++			return -ETIMEDOUT;
++		cond_resched();
++	}
++}
++
++static int mbx_copy_words(struct mbx *mbx, u64 user, u32 count, u32 max)
++{
++	if (!count || count > max)
++		return -EINVAL;
++	if (count > mbx->words_cap) {
++		u32 cap = roundup_pow_of_two(max_t(u32, count, 4096));
++
++		vfree(mbx->words);
++		mbx->words_cap = 0;
++		mbx->words = vmalloc(cap * sizeof(u32));
++		if (!mbx->words)
++			return -ENOMEM;
++		mbx->words_cap = cap;
++	}
++	return copy_from_user(mbx->words, u64_to_user_ptr(user), count * sizeof(u32)) ? -EFAULT : 0;
++}
++
++static unsigned int mbx_timeout(u32 ms)
++{
++	return ms ? min_t(u32, ms, TIMEOUT_MAX_MS) : TIMEOUT_MS;
++}
++
++static int mbx_run_2d(struct mbx *mbx, u32 count, u32 timeout_ms)
++{
++	u32 i, off = 0;
++	int room = 0, ret;
++
++	ret = mbx_begin(mbx);
++	if (ret)
++		return ret;
++	drain_write_buffer();
++	mbx_expect(mbx, ST_2D_DONE);
++	for (i = 0; i < count; i++) {
++		if (!room) {
++			room = mbx_room(mbx, FIFO_2D_DEPTH, false);
++			if (room < 0) {
++				ret = room;
++				goto fail;
++			}
++		}
++		writel(mbx->words[i], mbx->fifo_2d + off);
++		off = (off + 4) % FIFO_2D_WINDOW;
++		room--;
++	}
++	ret = room ? 0 : mbx_room(mbx, FIFO_2D_DEPTH, false);
++	if (ret < 0)
++		goto fail;
++	writel(WORDS_END, mbx->fifo_2d);
++	ret = mbx_wait(mbx, mbx_timeout(timeout_ms));
++	if (ret)
++		goto fail;
++	mbx->jobs_2d++;
++	return 0;
++fail:
++	mbx_recover(mbx, "2D", ret);
++	return ret;
++}
++
++/* @a in the even bits, @b in the odd ones */
++static u32 mbx_interleave(u32 a, u32 b)
++{
++	u32 r = 0, i;
++
++	for (i = 0; i < 16; i++)
++		r |= (a >> i & 1) << (2 * i) | (b >> i & 1) << (2 * i + 1);
++	return r;
++}
++
++/* n / 2^shift as a float, 0 < n < 2^24 */
++static u32 mbx_float(u32 n, int shift)
++{
++	int e = fls(n) - 1;
++
++	return (127 + e - shift) << 23 | (n << (23 - e) & 0x7fffff);
++}
++
++struct mbx_tiles { u32 cols, rows, tail; };
++
++static int mbx_tiles(const struct mbx_ta_frame *f, struct mbx_tiles *t)
++{
++	if (!f->width || !f->height || f->width > 1024 || f->height > 1024)
++		return -EINVAL;
++	t->cols = DIV_ROUND_UP(f->width, 16) * 2;	/* of 8 pixels */
++	t->rows = DIV_ROUND_UP(f->height, 16);
++	t->tail = max(mbx_interleave(t->cols, t->rows), mbx_interleave(t->rows, t->cols)) * 4;
++	t->tail = round_up(t->tail, 32);
++	return t->cols * t->rows * 8 > TILES_SIZE || t->tail > TAIL_SIZE ? -EINVAL : 0;
++}
++
++static int mbx_check_packets(const u32 *w, u32 count)
++{
++	u32 i = 0, n;
++
++	while (i < count) {
++		n = w[i] & 0xffff;
++		if (w[i] & ~(MBX_TA_PACKET_END | 0xffff) || !w[i] || n > count - i - 1)
++			return -EINVAL;
++		i += n + 1;
++	}
++	return 0;
++}
++
++static int mbx_send_packets(struct mbx *mbx, const u32 *w, u32 count)
++{
++	const u32 *end = w + count;
++	int room = 0;
++	u32 head, n;
++
++	while (w < end) {
++		head = *w++;
++		for (n = head & 0xffff; n; n--) {
++			if (!room) {
++				room = mbx_room(mbx, TA_DEPTH, true);
++				if (room < 0)
++					return room;
++			}
++			writel(*w++, mbx->ta);
++			room--;
++		}
++		if (head & MBX_TA_PACKET_END)
++			writel(1, mbx->ta_end);
++	}
++	if (!room)
++		room = mbx_room(mbx, TA_DEPTH, true);
++	if (room < 0)
++		return room;
++	writel(WORDS_END, mbx->ta);
++	return 0;
++}
++
++/* What the core draws where nothing covers a pixel: the target as it is */
++static void mbx_set_background(struct mbx *mbx, const struct mbx_ta_frame *f)
++{
++	u32 *p = mbx->pb_head.cpu, stride = f->stride / 4, i;
++
++	p[0] = 0xe0000000;
++	p[1] = 0xa8818000 | (stride & 8 ? 1 : 0);
++	p[2] = 0x0e000000 | (stride >> 4) << 18 | f->dst_gpu >> 7;
++	p[3] = 0xd6887610;
++	p[4] = 0x22220e80;
++	p[7] = mbx_float(2 * f->width, 0);
++	p[10] = mbx_float(2 * f->height, 0);
++	for (i = 11; i <= 16; i++)
++		p[i] = mbx_float(1, 0);
++	p[0x15] = mbx_float(2 * f->width, 11);
++	p[0x19] = mbx_float(2 * f->height, 11);
++}
++
++/* Up to the start of the render; the caller resets the core after an error */
++static int mbx_draw(struct mbx *mbx, struct mbx_ta_frame *f, const struct mbx_tiles *t)
++{
++	u32 cfg = ((t->cols - 1) << 19 & 0x7f00000) | (t->rows - 1) << 10 | 0xe1, i;
++	ktime_t start = ktime_get();
++	int ret;
++
++	mbx_set_background(mbx, f);
++	for (i = 0; i < t->cols * t->rows; i++) {
++		mbx->tiles.cpu[i * 2] = 0x22000000;	/* empty */
++		mbx->tiles.cpu[i * 2 + 1] = 0;
++	}
++	drain_write_buffer();
++
++	/* sort the triangles into tiles */
++	f->stage = MBX_TA_STAGE_TA_INIT;
++	wr(mbx, IRQ_CLEAR, ST_EVENTS);
++	wr(mbx, 0x840, mbx->tail.gpu);
++	wr(mbx, 0x844, mbx->tiles.gpu);
++	wr(mbx, 0x84c, f->width << 16);
++	wr(mbx, 0x850, f->height << 16);
++	wr(mbx, 0x854, 0x3727c5ac);			/* 0.00001 */
++	wr(mbx, 0x858, 0x3727c5ac);
++	wr(mbx, 0x85c, cfg);
++	wr(mbx, 0x864, mbx->ctx.gpu);
++	wr(mbx, 0x820, mbx->ctx2.gpu);
++	wr(mbx, 0x810, 1);
++	wr(mbx, 0x81c, 1);
++	ret = mbx_poll(mbx, ST_CONTEXT, &f->status);
++	if (ret)
++		return ret;
++	memset(mbx->tail.cpu, 0, t->tail);
++	memset(mbx->ctx.cpu, 0, PAGE_SIZE);
++	memset(mbx->ctx2.cpu, 0, PAGE_SIZE);
++	drain_write_buffer();
++	wr(mbx, 0x800, 1);
++	f->stage = MBX_TA_STAGE_FEED;
++	ret = mbx_send_packets(mbx, mbx->words, f->count);
++	if (ret) {
++		f->status = rd(mbx, STATUS);
++		return ret;
++	}
++	f->stage = MBX_TA_STAGE_TA_DONE;
++	ret = mbx_poll(mbx, ST_TA_DONE, &f->status);
++	if (ret)
++		return ret;
++	f->ta_us = ktime_us_delta(ktime_get(), start);
++
++	/* render */
++	f->stage = MBX_TA_STAGE_RENDER_INIT1;
++	wr(mbx, 0x818, 1);
++	ret = mbx_poll(mbx, ST_CONTEXT, &f->status);
++	if (ret)
++		return ret;
++	f->stage = MBX_TA_STAGE_RENDER_INIT2;
++	wr(mbx, 0x814, 1);
++	ret = mbx_poll(mbx, ST_CONTEXT, &f->status);
++	if (ret)
++		return ret;
++	f->stage = MBX_TA_STAGE_RENDER;
++	wr(mbx, 0x85c, cfg);
++	wr(mbx, 0x6ec, 1);
++	wr(mbx, 0x608, mbx->tiles.gpu);
++	wr(mbx, 0x610, 0x30000);			/* no depth buffer */
++	wr(mbx, 0x614, 0x1e3ce508);
++	wr(mbx, 0x618, 0x1e3ce508);
++	wr(mbx, 0x61c, 0x20007);
++	wr(mbx, 0x63c, 0);
++	wr(mbx, 0x644, 0);
++	wr(mbx, 0x648, 1);
++	wr(mbx, 0x64c, 0);
++	wr(mbx, 0x650, 6);				/* 8888 */
++	wr(mbx, 0x654, (f->width - 1) << 16);
++	wr(mbx, 0x658, (f->height - 1) << 16);
++	wr(mbx, 0x65c, f->dst_gpu);
++	wr(mbx, 0x660, f->stride / 4);
++	wr(mbx, 0x674, 0);
++	wr(mbx, 0x6d0, 1);
++	wr(mbx, 0x6dc, mbx_float(1, 0) | 1);
++	wr(mbx, 0x860, (t->cols - 1) | (t->rows - 1) << 16);
++	wr(mbx, 0x60c, mbx->pb_gpu);
++	mbx_expect(mbx, ST_RENDERED);
++	wr(mbx, 0x680, 1);
++	return 0;
++}
++
++static int mbx_run_frame(struct mbx *mbx, struct mbx_ta_frame *f, const struct mbx_tiles *t)
++{
++	unsigned int ms = mbx_timeout(f->timeout_ms);
++	ktime_t start;
++	int ret;
++
++	if (!mbx->pb_npages) {
++		ret = mbx_pb_alloc(mbx, PB_SIZE_MIN);
++		if (ret)
++			return ret;
++		mbx_off(mbx);		/* mbx_begin() starts it with the memory */
++	}
++	ret = mbx_begin(mbx);
++	if (ret)
++		return ret;
++	if (!mbx_is_mapped(mbx, f->dst_gpu, f->stride * f->height))
++		return -EFAULT;
++
++	while ((ret = mbx_draw(mbx, f, t)) == -ENOSPC && mbx->pb_npages < PB_SIZE_MAX >> PAGE_SHIFT) {
++		/* nothing is drawn yet: once more with twice the memory */
++		wr(mbx, SOFT_RESET, SOFT_RESET_ALL);
++		if (mbx_pb_alloc(mbx, mbx->pb_npages << PAGE_SHIFT << 1))
++			break;
++		mbx->grown++;
++		mbx->upset = true;
++		ret = mbx_reset(mbx);
++		if (ret) {
++			mbx_off(mbx);
++			return ret;
++		}
++	}
++	if (ret) {
++		mbx_recover(mbx, "scene", ret);
++		return ret;
++	}
++	mbx->frames++;
++	mbx->ta_us = f->ta_us;
++	start = ktime_get();
++	mbx->pending = true;
++	mbx->pending_ms = ms;
++	if (!++mbx->seq)
++		++mbx->seq;
++	if (f->flags & MBX_TA_ASYNC) {
++		f->seq = mbx->seq;
++	} else {
++		ret = mbx_finish(mbx);
++		mbx->render_us = f->render_us = ktime_us_delta(mbx->t_done, start);
++		if (ret)
++			return ret;
++	}
++	f->stage = MBX_TA_STAGE_DONE;
++	return 0;
++}
++
++/* ------------------------------------------------------------------ buffers */
++
++static void mbx_gem_free(struct drm_gem_object *obj)
++{
++	struct mbx *mbx = to_mbx(obj->dev);
++	struct mbx_bo *bo = to_mbx_bo(obj);
++
++	if (bo->gpu) {
++		mutex_lock(&mbx->lock);
++		mbx_finish(mbx);
++		mbx_put_range(mbx, bo->gpu, bo->npages);
++		if (mbx->on) {
++			drain_write_buffer();
++			if (mbx_load_pages(mbx, bo->gpu >> PAGE_SHIFT, bo->npages))
++				mbx_off(mbx);	/* the core must not keep the pages */
++		}
++		mutex_unlock(&mbx->lock);
++	}
++	mbx_put_pages(mbx, bo->pages, bo->npages);
++	drm_gem_object_release(obj);
++	kfree(bo);
++}
++
++static int mbx_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
++{
++	struct mbx_bo *bo = to_mbx_bo(obj);
++	unsigned long i, n = vma_pages(vma);
++	int ret;
++
++	if (n > bo->npages)
++		return -EINVAL;
++	vma->vm_pgoff = 0;
++	vma->vm_flags |= VM_DONTEXPAND | VM_DONTDUMP;
++	vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
++	if (!bo->cached)
++		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
++	for (i = 0; i < n; i++) {
++		ret = vm_insert_page(vma, vma->vm_start + i * PAGE_SIZE, bo->pages[i]);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++static const struct vm_operations_struct mbx_gem_vm_ops = {
++	.open = drm_gem_vm_open,
++	.close = drm_gem_vm_close,
++};
++
++static const struct drm_gem_object_funcs mbx_gem_funcs = {
++	.free = mbx_gem_free,
++	.mmap = mbx_gem_mmap,
++	.vm_ops = &mbx_gem_vm_ops,
++};
++
++static int mbx_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *file)
++{
++	struct drm_pnx4008_mbx_gem_create *c = data;
++	struct mbx *mbx = to_mbx(drm);
++	struct mbx_bo *bo;
++	u32 i, page;
++	int ret = 0;
++
++	if (!c->size || c->size > SZ_16M || c->pad || c->flags & ~PNX4008_MBX_BO_CACHED)
++		return -EINVAL;
++	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
++	if (!bo)
++		return -ENOMEM;
++	bo->cached = c->flags & PNX4008_MBX_BO_CACHED;
++	bo->npages = PAGE_ALIGN(c->size) >> PAGE_SHIFT;
++	bo->base.funcs = &mbx_gem_funcs;
++	drm_gem_private_object_init(drm, &bo->base, bo->npages << PAGE_SHIFT);
++	bo->pages = kvcalloc(bo->npages, sizeof(*bo->pages), GFP_KERNEL);
++	for (i = 0; bo->pages && i < bo->npages; i++) {
++		bo->pages[i] = mbx_get_page(mbx, __GFP_NORETRY | __GFP_NOWARN);
++		if (!bo->pages[i])
++			break;
++	}
++	if (!bo->pages || i < bo->npages) {
++		ret = -ENOMEM;
++		goto out;
++	}
++
++	mutex_lock(&mbx->lock);
++	bo->gpu = mbx_get_range(mbx, bo->npages, 1);
++	if (bo->gpu) {
++		page = bo->gpu >> PAGE_SHIFT;
++		for (i = 0; i < bo->npages; i++)
++			mbx_set_page(mbx, page + i, page_to_phys(bo->pages[i]));
++		mbx_finish(mbx);
++		if (mbx->on) {
++			drain_write_buffer();
++			ret = mbx_load_pages(mbx, page, bo->npages);
++			if (ret)
++				mbx_off(mbx);
++		}
++	} else {
++		ret = -ENOSPC;
++	}
++	mutex_unlock(&mbx->lock);
++	if (!ret)
++		ret = drm_gem_handle_create(file, &bo->base, &c->handle);
++	c->gpu_addr = bo->gpu;
++out:
++	drm_gem_object_put(&bo->base);		/* the handle holds it now, if there is one */
++	return ret;
++}
++
++static int mbx_ioctl_gem_info(struct drm_device *drm, void *data, struct drm_file *file)
++{
++	struct drm_pnx4008_mbx_gem_info *in = data;
++	struct drm_gem_object *obj = drm_gem_object_lookup(file, in->handle);
++	int ret;
++
++	if (!obj)
++		return -ENOENT;
++	ret = drm_gem_create_mmap_offset(obj);
++	if (!ret) {
++		in->gpu_addr = to_mbx_bo(obj)->gpu;
++		in->size = obj->size;
++		in->mmap_offset = drm_vma_node_offset_addr(&obj->vma_node);
++	}
++	drm_gem_object_put(obj);
++	return ret;
++}
++
++/*
++ * The cache is virtually tagged and holds a buffer's lines under the address of the program, not
++ * the kernel's. It is small: all of it is written back and emptied, for both directions.
++ */
++static int mbx_ioctl_gem_sync(struct drm_device *drm, void *data, struct drm_file *file)
++{
++	struct drm_pnx4008_mbx_gem_sync *sy = data;
++	struct drm_gem_object *obj = drm_gem_object_lookup(file, sy->handle);
++	int ret = 0;
++
++	if (!obj)
++		return -ENOENT;
++	if ((sy->op != MBX_SYNC_CLEAN && sy->op != MBX_SYNC_FLUSH) || sy->offset > obj->size ||
++	    sy->size > obj->size - sy->offset)
++		ret = -EINVAL;
++	else if (to_mbx_bo(obj)->cached)
++		flush_cache_all();
++	drm_gem_object_put(obj);
++	return ret;
++}
++
++/* ------------------------------------------------------------------ the other calls */
++
++static int mbx_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
++{
++	struct drm_pnx4008_mbx_submit *sb = data;
++	struct mbx *mbx = to_mbx(drm);
++	int ret;
++
++	if (sb->flags)
++		return -EINVAL;
++	sb->seq = 0;
++	mutex_lock(&mbx->lock);
++	ret = mbx_copy_words(mbx, sb->words, sb->count, MAX_WORDS_2D);
++	if (!ret)
++		ret = mbx_run_2d(mbx, sb->count, sb->timeout_ms);
++	mutex_unlock(&mbx->lock);
++	return ret;
++}
++
++static int mbx_ioctl_ta_frame(struct drm_device *drm, void *data, struct drm_file *file)
++{
++	struct mbx_ta_frame *f = data;
++	struct mbx *mbx = to_mbx(drm);
++	struct mbx_tiles t;
++	int ret;
++
++	if (f->flags & ~MBX_TA_ASYNC || f->pad || f->dst_gpu & 127 || f->stride & 63 ||
++	    f->stride > 8192 || mbx_tiles(f, &t) || f->stride < f->width * 4)
++		return -EINVAL;
++	f->status = f->ta_us = f->render_us = 0;
++	f->stage = MBX_TA_STAGE_DONE;
++	mutex_lock(&mbx->lock);
++	ret = mbx_copy_words(mbx, f->words, f->count, MAX_WORDS_TA);
++	if (!ret)
++		ret = mbx_check_packets(mbx->words, f->count);
++	if (!ret)
++		ret = mbx_run_frame(mbx, f, &t);
++	mutex_unlock(&mbx->lock);
++	return ret;
++}
++
++static int mbx_ioctl_wait(struct drm_device *drm, void *data, struct drm_file *file)
++{
++	struct mbx_wait *w = data;
++	struct mbx *mbx = to_mbx(drm);
++	int ret = 0;
++
++	mutex_lock(&mbx->lock);
++	if (w->wait_seq && (s32)(w->wait_seq - mbx->seq_done) > 0)
++		ret = (s32)(w->wait_seq - mbx->seq) > 0 ? -EINVAL : mbx_finish(mbx);
++	w->seq_submitted = mbx->seq;
++	w->seq_done = mbx->seq_done;
++	mutex_unlock(&mbx->lock);
++	return ret;
++}
++
++static int mbx_ioctl_get_param(struct drm_device *drm, void *data, struct drm_file *file)
++{
++	struct drm_pnx4008_mbx_get_param *p = data;
++	struct mbx *mbx = to_mbx(drm);
++
++	switch (p->param) {
++	case PNX4008_MBX_PARAM_CORE_ID:
++		p->value = CORE_ID_PNX4008;
++		return 0;
++	case PNX4008_MBX_PARAM_FB_GPU_ADDR:
++		p->value = mbx->fb_gpu;
++		break;
++	case PNX4008_MBX_PARAM_FB_WIDTH:
++		p->value = mbx->fb_width;
++		break;
++	case PNX4008_MBX_PARAM_FB_HEIGHT:
++		p->value = mbx->fb_height;
++		break;
++	case PNX4008_MBX_PARAM_FB_STRIDE:
++		p->value = mbx->fb_stride;
++		break;
++	default:
++		return -EINVAL;
++	}
++	return mbx->fb_gpu ? 0 : -ENODEV;
++}
++
++static int mbx_wait_display(struct mbx *mbx)
++{
++	unsigned long end = jiffies + msecs_to_jiffies(200);
++
++	while (readl(mbx->dum + DUM_DIRTY) || readl(mbx->dum + DUM_STAT) & DUM_STAT_BUSY) {
++		if (time_after(jiffies, end))
++			return -ETIMEDOUT;
++		if (signal_pending(current))
++			return -ERESTARTSYS;
++		usleep_range(300, 500);
++	}
++	return 0;
++}
++
++static int mbx_ioctl_fb_flush(struct drm_device *drm, void *data, struct drm_file *file)
++{
++	struct drm_pnx4008_mbx_fb_flush *fl = data;
++	struct mbx *mbx = to_mbx(drm);
++	u32 i;
++	int ret = 0;
++
++	if (fl->flags & ~(MBX_FB_WAIT_BEFORE | MBX_FB_WAIT_AFTER) || fl->pad ||
++	    fl->y > DUM_CHANNELS * DUM_CH_LINES || fl->height > DUM_CHANNELS * DUM_CH_LINES - fl->y)
++		return -EINVAL;
++	/* the idle driver holds the channels: a mark would stay, and keep it out of STOP */
++	if (!(readl(mbx->dum_ch + DUM_CH_CONF(0)) & DUM_CH_CONF_DIRTY))
++		return -ENXIO;
++	if (fl->flags & MBX_FB_WAIT_BEFORE)
++		ret = mbx_wait_display(mbx);
++	if (ret)
++		return ret;
++	/* (no sleep in here, so the idle driver does not come in between) */
++	for (i = fl->y / DUM_CH_LINES; fl->height && i <= (fl->y + fl->height - 1) / DUM_CH_LINES; i++) {
++		if (!(readl(mbx->dum_ch + DUM_CH_CONF(i)) & DUM_CH_CONF_DIRTY))
++			return -ENXIO;
++		writel(DUM_CH_CTRL_SETDIRTY, mbx->dum_ch + DUM_CH_CTRL(i));
++	}
++	if (fl->flags & MBX_FB_WAIT_AFTER) {
++		ret = mbx_wait_display(mbx);
++		if (ret == -ERESTARTSYS)
++			ret = -EINTR;	/* the lines are marked, do not do that again */
++	}
++	return ret;
++}
++
++static const struct drm_ioctl_desc mbx_ioctls[] = {
++	DRM_IOCTL_DEF_DRV(PNX4008_MBX_GEM_CREATE, mbx_ioctl_gem_create, DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(PNX4008_MBX_GEM_INFO, mbx_ioctl_gem_info, DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(PNX4008_MBX_GEM_SYNC, mbx_ioctl_gem_sync, DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(PNX4008_MBX_SUBMIT, mbx_ioctl_submit, DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(PNX4008_MBX_TA_FRAME, mbx_ioctl_ta_frame, DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(PNX4008_MBX_WAIT, mbx_ioctl_wait, DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(PNX4008_MBX_GET_PARAM, mbx_ioctl_get_param, DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(PNX4008_MBX_FB_FLUSH, mbx_ioctl_fb_flush, DRM_RENDER_ALLOW),
++};
++
++/* Nobody uses the core any more: switch it off and give its memory back */
++static void mbx_lastclose(struct drm_device *drm)
++{
++	struct mbx *mbx = to_mbx(drm);
++
++	mutex_lock(&mbx->lock);
++	mbx_finish(mbx);
++	mbx_off(mbx);
++	mbx_pb_free(mbx);
++	vfree(mbx->words);
++	mbx->words = NULL;
++	mbx->words_cap = 0;
++	mutex_unlock(&mbx->lock);
++}
++
++DEFINE_DRM_GEM_FOPS(mbx_fops);
++
++static const struct drm_driver mbx_drm_driver = {
++	.driver_features = DRIVER_GEM | DRIVER_RENDER,
++	.lastclose = mbx_lastclose,
++	.ioctls = mbx_ioctls,
++	.num_ioctls = ARRAY_SIZE(mbx_ioctls),
++	.fops = &mbx_fops,
++	.name = "pnx4008-mbx",
++	.desc = "PowerVR MBX Lite of the PNX4008",
++	.date = "20261230",
++	.major = 1,
++	.minor = 0,
++};
++
++static int mbx_stats_show(struct seq_file *s, void *unused)
++{
++	struct mbx *mbx = s->private;
++	int b;
++
++	mutex_lock(&mbx->lock);
++	seq_printf(s, "core: %s, started %lu times, the last time in %lu us\n",
++		   mbx->on ? "on" : "off", mbx->starts, mbx->start_us);
++	seq_printf(s, "interrupts: %lu; jobs that ended without one: %lu\n", mbx->irqs, mbx->missed);
++	for (b = 0; b < 16; b++)
++		if (mbx->events[b])
++			seq_printf(s, "  status bit %d: %lu\n", b, mbx->events[b]);
++	seq_printf(s, "3D frames: %lu, the last one: words %u us, render %u us\n",
++		   mbx->frames, mbx->ta_us, mbx->render_us);
++	seq_printf(s, "2D jobs: %lu; resets after errors: %lu, most rounds for one %u\n",
++		   mbx->jobs_2d, mbx->resets, mbx->rounds);
++	seq_printf(s, "scene memory: %lu KB, grown %lu times\n",
++		   mbx->pb_npages * PAGE_SIZE / 1024, mbx->grown);
++	seq_printf(s, "pages mapped: %u of %u\n", bitmap_weight(mbx->used, GPU_PAGES), GPU_PAGES);
++	mutex_unlock(&mbx->lock);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(mbx_stats);
++
++/* ------------------------------------------------------------------ start */
++
++static int mbx_area(struct mbx *mbx, struct mbx_area *a, u32 size, u32 align)
++{
++	u32 i, n = size >> PAGE_SHIFT;
++
++	a->cpu = dmam_alloc_coherent(mbx->dev, size, &a->dma, GFP_KERNEL);
++	if (!a->cpu)
++		return -ENOMEM;
++	a->gpu = mbx_get_range(mbx, n, align);
++	if (!a->gpu)
++		return -ENOSPC;
++	for (i = 0; i < n; i++)
++		mbx_set_page(mbx, (a->gpu >> PAGE_SHIFT) + i, a->dma + i * PAGE_SIZE);
++	return 0;
++}
++
++static int mbx_memory(struct mbx *mbx)
++{
++	void *guard;
++	int i, j, ret;
++
++	guard = dmam_alloc_coherent(mbx->dev, PAGE_SIZE, &mbx->guard, GFP_KERNEL);
++	if (!guard)
++		return -ENOMEM;
++	for (i = 0; i < MMU_DIRS; i++) {
++		mbx->pt[i] = dmam_alloc_coherent(mbx->dev, PAGE_SIZE, &mbx->pt_dma[i], GFP_KERNEL);
++		if (!mbx->pt[i])
++			return -ENOMEM;
++		for (j = 0; j < PT_ENTRIES; j++)
++			mbx->pt[i][j] = mbx->guard;
++	}
++	ret = mbx_area(mbx, &mbx->ctrl, CTRL_SIZE, CTX_ALIGN);
++	if (!ret)
++		ret = mbx_area(mbx, &mbx->tail, TAIL_SIZE, CTX_ALIGN);
++	if (!ret)
++		ret = mbx_area(mbx, &mbx->ctx, PAGE_SIZE, CTX_ALIGN);
++	if (!ret)
++		ret = mbx_area(mbx, &mbx->ctx2, PAGE_SIZE, CTX_ALIGN);
++	if (!ret)
++		ret = mbx_area(mbx, &mbx->tiles, TILES_SIZE, CTX_ALIGN);
++	if (ret)
++		return ret;
++	/* the first page of the scene memory; mbx_pb_alloc() maps it */
++	mbx->pb_head.cpu = dmam_alloc_coherent(mbx->dev, PAGE_SIZE, &mbx->pb_head.dma, GFP_KERNEL);
++	return mbx->pb_head.cpu ? 0 : -ENOMEM;
++}
++
++static int mbx_map_framebuffer(struct mbx *mbx)
++{
++	struct device_node *np = of_parse_phandle(mbx->dev->of_node, "nxp,framebuffer", 0);
++	struct resource res;
++	u32 gpu, i, n;
++	int ret;
++
++	if (!np)
++		return -ENODEV;
++	ret = of_address_to_resource(np, 0, &res);
++	if (!ret)
++		ret = of_property_read_u32(np, "width", &mbx->fb_width);
++	if (!ret)
++		ret = of_property_read_u32(np, "height", &mbx->fb_height);
++	if (!ret)
++		ret = of_property_read_u32(np, "stride", &mbx->fb_stride);
++	of_node_put(np);
++	if (ret)
++		return ret;
++	n = resource_size(&res) >> PAGE_SHIFT;
++	gpu = mbx_get_range(mbx, n, 1);
++	if (!gpu)
++		return -ENOSPC;
++	for (i = 0; i < n; i++)
++		mbx_set_page(mbx, (gpu >> PAGE_SHIFT) + i, res.start + i * PAGE_SIZE);
++	mbx->fb_gpu = gpu;
++	return 0;
++}
++
++/* Not claimed: the clock's register block and the display's are used by others too */
++static void __iomem *mbx_map(struct platform_device *pdev, const char *name)
++{
++	struct resource *res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
++
++	return res ? devm_ioremap(&pdev->dev, res->start, resource_size(res)) : NULL;
++}
++
++static int mbx_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct dentry *dir;
++	struct mbx *mbx;
++	int ret;
++
++	mbx = devm_drm_dev_alloc(dev, &mbx_drm_driver, struct mbx, drm);
++	if (IS_ERR(mbx))
++		return PTR_ERR(mbx);
++	mbx->dev = dev;
++	platform_set_drvdata(pdev, mbx);
++	mutex_init(&mbx->lock);
++	spin_lock_init(&mbx->irq_lock);
++	init_completion(&mbx->done);
++	INIT_DELAYED_WORK(&mbx->idle_work, mbx_idle_work);
++
++	mbx->core = mbx_map(pdev, "core");
++	mbx->ta = mbx_map(pdev, "ta");
++	mbx->fifo_2d = mbx_map(pdev, "2d");
++	mbx->ta_end = mbx_map(pdev, "ta-end");
++	mbx->clock = mbx_map(pdev, "clock");
++	mbx->dum_ch = mbx_map(pdev, "display-channels");
++	mbx->dum = mbx_map(pdev, "display");
++	if (!mbx->core || !mbx->ta || !mbx->fifo_2d || !mbx->ta_end || !mbx->clock ||
++	    !mbx->dum_ch || !mbx->dum)
++		return dev_err_probe(dev, -ENOMEM, "registers\n");
++
++	mbx->irq = platform_get_irq(pdev, 0);
++	if (mbx->irq < 0)
++		return mbx->irq;
++	ret = devm_request_irq(dev, mbx->irq, mbx_irq, IRQF_NO_AUTOEN, dev_name(dev), mbx);
++	if (ret)
++		return dev_err_probe(dev, ret, "interrupt\n");
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (!ret)
++		ret = mbx_memory(mbx);
++	if (ret)
++		return dev_err_probe(dev, ret, "memory\n");
++	ret = mbx_map_framebuffer(mbx);
++	if (ret)
++		dev_warn(dev, "no framebuffer: %d\n", ret);
++
++	/* the core itself is started by the first job only */
++	ret = drm_dev_register(&mbx->drm, 0);
++	if (ret)
++		return ret;
++	dir = debugfs_create_dir("pnx4008-mbx", NULL);
++	debugfs_create_file("stats", 0444, dir, mbx, &mbx_stats_fops);
++	dev_info(dev, "PowerVR MBX Lite, interrupt %d, framebuffer at %08x\n", mbx->irq, mbx->fb_gpu);
++	return 0;
++}
++
++static int __maybe_unused mbx_suspend(struct device *dev)
++{
++	struct mbx *mbx = dev_get_drvdata(dev);
++
++	mutex_lock(&mbx->lock);
++	mbx_finish(mbx);
++	mbx_off(mbx);
++	mutex_unlock(&mbx->lock);
++	return 0;
++}
++
++static const struct dev_pm_ops mbx_pm_ops = {
++	SET_SYSTEM_SLEEP_PM_OPS(mbx_suspend, NULL)
++};
++
++static const struct of_device_id mbx_of_match[] = {
++	{ .compatible = "nxp,pnx4008-mbx" },
++	{ }
++};
++
++static struct platform_driver mbx_driver = {
++	.probe = mbx_probe,
++	.driver = {
++		.name = "pnx4008-mbx",
++		.of_match_table = mbx_of_match,
++		.pm = pm_ptr(&mbx_pm_ops),
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(mbx_driver);
+diff --git a/include/uapi/drm/pnx4008_mbx_drm.h b/include/uapi/drm/pnx4008_mbx_drm.h
+new file mode 100644
+index 000000000..79bd00a36
+--- /dev/null
++++ b/include/uapi/drm/pnx4008_mbx_drm.h
+@@ -0,0 +1,164 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++/*
++ * PowerVR MBX Lite of the Philips/NXP PNX4008: the interface of /dev/dri/renderD*, driver name
++ * "pnx4008-mbx".
++ *
++ * Buffers are GEM objects: create one, mmap() it at the offset from GEM_INFO, free it with
++ * DRM_IOCTL_GEM_CLOSE. Command words name buffers by their address in the GPU; there is one address
++ * space for all programs. Structures and numbers are those of the MBX driver of n72-linux
++ * (https://github.com/n72-linux/linux, apple_mbx_drm.h) as far as they are the same thing here;
++ * the words of a frame are not, see struct mbx_ta_frame.
++ */
++#ifndef _UAPI_PNX4008_MBX_DRM_H_
++#define _UAPI_PNX4008_MBX_DRM_H_
++
++#include "drm.h"
++
++#if defined(__cplusplus)
++extern "C" {
++#endif
++
++#define DRM_PNX4008_MBX_GEM_CREATE	0x00
++#define DRM_PNX4008_MBX_GEM_INFO	0x01
++#define DRM_PNX4008_MBX_GEM_SYNC	0x02
++#define DRM_PNX4008_MBX_SUBMIT		0x03
++#define DRM_PNX4008_MBX_TA_FRAME	0x05
++#define DRM_PNX4008_MBX_WAIT		0x06
++#define DRM_PNX4008_MBX_GET_PARAM	0x07
++#define DRM_PNX4008_MBX_FB_FLUSH	0x08
++
++#define PNX4008_MBX_BO_CACHED	(1 << 0)	/* CPU mapping cached: GEM_SYNC around GPU use */
++
++struct drm_pnx4008_mbx_gem_create {
++	__u64 size;		/* in: bytes, rounded up to pages, at most 16 MiB */
++	__u32 flags;		/* in: PNX4008_MBX_BO_* */
++	__u32 handle;		/* out */
++	__u32 gpu_addr;		/* out: the buffer's address in the GPU */
++	__u32 pad;
++};
++
++struct drm_pnx4008_mbx_gem_info {
++	__u32 handle;		/* in */
++	__u32 gpu_addr;		/* out */
++	__u64 mmap_offset;	/* out: for mmap() on the render node */
++	__u64 size;		/* out: bytes */
++};
++
++#define MBX_SYNC_CLEAN		1	/* the GPU will read what the CPU wrote */
++#define MBX_SYNC_FLUSH		2	/* the CPU will read what the GPU wrote: before the GPU writes */
++
++struct drm_pnx4008_mbx_gem_sync {
++	__u32 handle;
++	__u32 op;		/* MBX_SYNC_* */
++	__u32 offset;
++	__u32 size;
++};
++
++/* 2D command words, without the end word; returns when they are done */
++struct drm_pnx4008_mbx_submit {
++	__u64 words;		/* user pointer to __u32 */
++	__u32 count;
++	__u32 timeout_ms;	/* 0: 500 ms */
++	__u32 flags;		/* 0 */
++	__u32 seq;		/* out: 0 */
++};
++
++/*
++ * One 3D scene, drawn into a target of 32 bits per pixel over what is in it. The target is
++ * mapped in the GPU, 128-byte aligned, its stride a multiple of 64 bytes, and not larger than about
++ * 256 x 512 or 480 x 256 pixels (the tables of the tiles have to fit). The core keeps the depth by
++ * itself while it draws; there is no depth buffer in memory.
++ *
++ * The words come in packets, as this core has a second port where every strip and list has to be
++ * ended: a packet is one word with the number of words that follow (up to 0xffff), with
++ * MBX_TA_PACKET_END if the strip or list ends after them, and then these words. The driver adds
++ * the end of the scene.
++ */
++#define MBX_TA_PACKET_END	(1u << 31)
++#define MBX_TA_ASYNC		(1 << 8)	/* return when the render has started; see WAIT */
++
++/* mbx_ta_frame.stage: which wait failed */
++#define MBX_TA_STAGE_DONE	0
++#define MBX_TA_STAGE_TA_INIT	1
++#define MBX_TA_STAGE_FEED	2
++#define MBX_TA_STAGE_TA_DONE	3
++#define MBX_TA_STAGE_RENDER_INIT1 4
++#define MBX_TA_STAGE_RENDER_INIT2 5
++#define MBX_TA_STAGE_RENDER	6
++
++struct mbx_ta_frame {
++	__u64 words;		/* user pointer to the packets */
++	__u32 count;		/* words of all packets, with their first words */
++	__u32 dst_gpu;
++	__u32 width;		/* pixels */
++	__u32 height;
++	__u32 stride;		/* bytes */
++	__u32 flags;		/* MBX_TA_* */
++	__u32 timeout_ms;	/* for the render; 0: 500 ms */
++	__u32 stage;		/* out: MBX_TA_STAGE_* */
++	__u32 status;		/* out: the core's status when it failed */
++	__u32 ta_us;		/* out: time for the words */
++	union {
++		__u32 render_us;	/* out */
++		__u32 seq;		/* out, MBX_TA_ASYNC: number for WAIT, never 0 */
++	};
++	__u32 pad;		/* 0 */
++};
++
++struct mbx_wait {
++	__u32 wait_seq;		/* in: 0 = only report */
++	__u32 pad;		/* 0: a render has its own time limit */
++	__u32 seq_submitted;	/* out */
++	__u32 seq_done;		/* out */
++};
++
++#define PNX4008_MBX_PARAM_CORE_ID	1
++#define PNX4008_MBX_PARAM_FB_GPU_ADDR	2	/* the display's framebuffer, mapped in the GPU */
++#define PNX4008_MBX_PARAM_FB_WIDTH	3
++#define PNX4008_MBX_PARAM_FB_HEIGHT	4
++#define PNX4008_MBX_PARAM_FB_STRIDE	5	/* bytes */
++
++struct drm_pnx4008_mbx_get_param {
++	__u32 param;
++	__u32 pad;
++	__u64 value;		/* out */
++};
++
++/*
++ * The display controller sends lines to the panel when the CPU writes them, but does not notice
++ * the GPU's writes. This marks lines as changed. WAIT_BEFORE first waits until nothing is on its
++ * way to the panel, WAIT_AFTER until the marked lines are there. No lines (height 0): only wait.
++ * ENXIO: the display is off, nothing marked and nothing waited for.
++ */
++#define MBX_FB_WAIT_BEFORE	(1 << 0)
++#define MBX_FB_WAIT_AFTER	(1 << 1)
++
++struct drm_pnx4008_mbx_fb_flush {
++	__u32 y;
++	__u32 height;
++	__u32 flags;
++	__u32 pad;
++};
++
++#define DRM_IOCTL_PNX4008_MBX_GEM_CREATE \
++	DRM_IOWR(DRM_COMMAND_BASE + DRM_PNX4008_MBX_GEM_CREATE, struct drm_pnx4008_mbx_gem_create)
++#define DRM_IOCTL_PNX4008_MBX_GEM_INFO \
++	DRM_IOWR(DRM_COMMAND_BASE + DRM_PNX4008_MBX_GEM_INFO, struct drm_pnx4008_mbx_gem_info)
++#define DRM_IOCTL_PNX4008_MBX_GEM_SYNC \
++	DRM_IOW(DRM_COMMAND_BASE + DRM_PNX4008_MBX_GEM_SYNC, struct drm_pnx4008_mbx_gem_sync)
++#define DRM_IOCTL_PNX4008_MBX_SUBMIT \
++	DRM_IOWR(DRM_COMMAND_BASE + DRM_PNX4008_MBX_SUBMIT, struct drm_pnx4008_mbx_submit)
++#define DRM_IOCTL_PNX4008_MBX_TA_FRAME \
++	DRM_IOWR(DRM_COMMAND_BASE + DRM_PNX4008_MBX_TA_FRAME, struct mbx_ta_frame)
++#define DRM_IOCTL_PNX4008_MBX_WAIT \
++	DRM_IOWR(DRM_COMMAND_BASE + DRM_PNX4008_MBX_WAIT, struct mbx_wait)
++#define DRM_IOCTL_PNX4008_MBX_GET_PARAM \
++	DRM_IOWR(DRM_COMMAND_BASE + DRM_PNX4008_MBX_GET_PARAM, struct drm_pnx4008_mbx_get_param)
++#define DRM_IOCTL_PNX4008_MBX_FB_FLUSH \
++	DRM_IOW(DRM_COMMAND_BASE + DRM_PNX4008_MBX_FB_FLUSH, struct drm_pnx4008_mbx_fb_flush)
++
++#if defined(__cplusplus)
++}
++#endif
++
++#endif
+-- 
+2.53.0
+

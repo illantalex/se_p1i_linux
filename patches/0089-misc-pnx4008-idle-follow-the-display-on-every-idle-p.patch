@@ -1,7 +1,7 @@
 From 757abf5c0512a4f641e3f533b4879c3fa1eec302 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Sun, 13 Dec 2026 13:15:36 +0100
-Subject: [PATCH 89/89] misc: pnx4008-idle: follow the display on every idle
+Subject: [PATCH 089/136] misc: pnx4008-idle: follow the display on every idle
  path
 
 The display update module's channels are held while the display is off

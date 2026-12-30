@@ -1,8 +1,8 @@
 From a2e921894cde49717037667197b40e3343e723b8 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Sat, 26 Dec 2026 21:46:05 +0100
-Subject: [PATCH] misc: db2001-modem: whole frames, with the modem's wake-up
- rules
+Subject: [PATCH 102/136] misc: db2001-modem: whole frames, with the modem's
+ wake-up rules
 
 The driver for the P1i's modem link passed single bytes on, and the
 program behind it had to keep the modem's rules for the break, CTS and the

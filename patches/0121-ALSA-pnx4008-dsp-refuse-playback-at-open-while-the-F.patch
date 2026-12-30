@@ -1,7 +1,7 @@
 From 87214950283cdc73590379e65072aa5562c5e5f8 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Mon, 28 Dec 2026 15:18:35 +0100
-Subject: [PATCH 121/121] ALSA: pnx4008-dsp: refuse playback at open while the
+Subject: [PATCH 121/136] ALSA: pnx4008-dsp: refuse playback at open while the
  FM radio plays
 
 A player could open the PCM device while Audio Source was FM and was only

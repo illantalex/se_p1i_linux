@@ -1,7 +1,7 @@
 From cb0a856e75b7c72853b44a9c4589b60428f4d144 Mon Sep 17 00:00:00 2001
 From: Illya Antonyuk <illantalex84@gmail.com>
 Date: Sat, 26 Dec 2026 21:46:05 +0100
-Subject: [PATCH] leds: stcf03: only the 12 torch levels that grow
+Subject: [PATCH 103/136] leds: stcf03: only the 12 torch levels that grow
 
 From the 13th torch step on the chip senses the LED current on one
 resistor instead of two in series and starts again from its lowest
