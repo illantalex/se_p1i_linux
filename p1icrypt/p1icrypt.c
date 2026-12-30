@@ -6,7 +6,7 @@
  *
  *   arm-linux-gnueabi-gcc -O2 -Wall -static -o p1icrypt p1icrypt.c
  *   gcc -DSIM -O1 -g -fsanitize=address,undefined -o sim p1icrypt.c -lcrypto	(PC, simulated unit)
- *   p1icrypt aes | speed | rng | dump FILE BYTES SPACING
+ *   p1icrypt aes | speed | modes | rng | dump FILE BYTES SPACING
  */
 #include <fcntl.h>
 #include <stdint.h>
@@ -76,6 +76,7 @@ static void setkey(const uint8_t *k, int len, int dec, int order)
 		const uint8_t *w = k + 4 * (order & 2 ? n - 1 - i : i);
 		wr(P_AES, 0x710 + 4 * i, order & 1 ? le(w) : be(w));
 	}
+	ready();	/* for decryption the unit works out the last round's key first */
 }
 static int block(const uint8_t *in, uint32_t *out, int order)
 {
@@ -101,6 +102,8 @@ static int same(const uint32_t *o, const uint8_t *want, int order)
 	return 1;
 }
 
+#include "modes.h"
+
 int main(int c, char **v)
 {
 	static const uint8_t pt[16] = { 0,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff };
@@ -118,7 +121,7 @@ int main(int c, char **v)
 	atexit(off);
 	old_clk = rd(P_CLK, 0xf8);
 	printf("clock register %08x\n", old_clk);
-	if (c < 2) { printf("only looked; use: p1icrypt aes|speed|rng|dump FILE BYTES SPACING\n"); return 0; }
+	if (c < 2) { printf("only looked; use: p1icrypt aes|speed|modes|rng|dump FILE BYTES SPACING\n"); return 0; }
 	on = 1; wr(P_CLK, 0xf8, old_clk | 1); usleep(1000);
 	old_run = rd(P_MISC, 0x3d0);
 	printf("clock on: %08x, hold register %08x\n", rd(P_CLK, 0xf8), old_run);
@@ -155,6 +158,7 @@ int main(int c, char **v)
 	}
 	wr(P_MISC, 0x3d0, old_run & ~0x20u);
 	printf("AES released: %08x, status %08x\n", rd(P_MISC, 0x3d0), rd(P_AES, 0x7e4));
+	if (!strcmp(v[1], "modes")) return modes();
 	for (d = 0; d < 2; d++) {
 		for (order = 0; order < 16; order++) {
 			setkey(key, 16, d, order);

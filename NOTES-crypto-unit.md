@@ -44,6 +44,23 @@ and 65536 blocks, each made from the one before, match a reference. Speed, 16 KB
 | libcrypto aes-128-gcm | 1.7 |
 | libcrypto chacha20-poly1305 | 6.6 |
 
+After loading a key *for decryption* wait for the ready bit before the first block: the unit works out the last round's
+key first. Without that wait the first block comes out wrong and all others right.
+
+Whole buffers of 4 KB, with four registers moved by one `stm`/`ldm` (`p1icrypt modes`), in MB/s:
+
+| | unit | libcrypto |
+|---|---|---|
+| CTR, 128 / 256 bits | 15.2 / 13.3 | 2.8 / 2.0 |
+| XTS encrypt, 128 / 256 bits | 13.0 / 9.4 | 2.7 / 1.9 |
+| XTS decrypt, 128 / 256 bits | 12.0 / 10.9 | - |
+
+Single runs of 0.7 s; they vary by about 10 %. 3000 key changes per key size were right in both directions.
+
+Who could use it: nothing in this kernel calls AES today; the Wi-Fi module encrypts by itself. SSH and HTTPS would gain
+little, as GCM's checksum stays in software and ChaCha20 is faster there. Disk encryption (dm-crypt with XTS) fits
+best: the Memory Stick reads 7.8 MB/s, far more than software AES-256 can decrypt.
+
 ## Random numbers
 
 Shared part + `0x3D4`: bits 0-1 run, bit 2 ready; a byte is read from + `0x340`. Symbian writes 1 twice, waits for

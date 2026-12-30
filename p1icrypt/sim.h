@@ -1,4 +1,5 @@
 #include <openssl/aes.h>
+#include <openssl/evp.h>
 static uint32_t s_clk = 0x10, s_run = 0x3f, s_rng, a[0x800 / 4]; static int busy, rngw;
 #define DIE(m) do { fprintf(stderr, "SIM: %s\n", m); _exit(9); } while (0)
 static void map(void) {}
@@ -17,9 +18,15 @@ static void wr(int p, unsigned o, uint32_t v) {
 	if (!(s_clk & 1)) DIE("unit written without clock");
 	if (p == P_MISC) { if (o == 0x3d0) { if ((v ^ s_run) & ~0x20u) DIE("other blocks"); s_run = v; } else if (o == 0x3d4) s_rng = v; else DIE("misc write"); return; }
 	if (s_run & 0x20) DIE("AES written while held"); if (busy) DIE("written while busy");
-	a[o / 4] = v;
+	a[o / 4] = v; if (a[0x7e0 / 4] & 1 && o == 0x70c + 4 * (4 + (a[0x7e0 / 4] & 6))) busy = 5;
 	if (o == 0x70c) { uint8_t k[32], i[16], r[16]; int n, bits = 128 + 32 * (a[0x7e0 / 4] & 6), dec = a[0x7e0 / 4] & 1; AES_KEY K;
 		for (n = 0; n < 8; n++) put(k + 4 * n, a[0x710 / 4 + n]);
 		for (n = 0; n < 4; n++) put(i + 4 * n, a[0x700 / 4 + (dec ? 3 - n : n)]);
 		if (dec) { AES_set_decrypt_key(k, bits, &K); AES_decrypt(i, r, &K); } else { AES_set_encrypt_key(k, bits, &K); AES_encrypt(i, r, &K); }
 		for (n = 0; n < 4; n++) a[0x730 / 4 + n] = be_(r + 4 * (dec ? 3 - n : n)); busy = 3; } }
+/* the reference for whole buffers: libcrypto's own modes */
+static void check(EVP_CIPHER *c, const uint8_t *k1, const uint8_t *k2, const uint8_t *iv, const void *in, const void *out) {
+	uint8_t k[64], r[4096]; int l, n = EVP_CIPHER_get_key_length(c); EVP_CIPHER_CTX *x = EVP_CIPHER_CTX_new();
+	memcpy(k, k1, k2 ? n / 2 : n); if (k2) memcpy(k + n / 2, k2, n / 2);
+	EVP_EncryptInit_ex2(x, c, k, iv, NULL); EVP_EncryptUpdate(x, r, &l, in, 4096);
+	printf("  libcrypto: %s\n", l == 4096 && !memcmp(r, out, 4096) ? "the same" : "DIFFERENT"); EVP_CIPHER_CTX_free(x); EVP_CIPHER_free(c); }
