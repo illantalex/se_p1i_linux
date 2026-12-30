@@ -29,7 +29,7 @@ here. No reflashing; `reboot` returns to Symbian.
 | Wi-Fi | Philips BGW200 (802.11b only): `wlan0`, scan, open and WPA2-PSK (CCMP) networks through `wpa_supplicant`; ~450 KB/s each way, ping ~4 ms; polling (below) |
 | Bluetooth | Philips BGB204 (Bluetooth 1.2) as `hci0`, started by hand with `p1i-bt start`: music to Bluetooth headphones (A2DP) with BlueZ and bluez-alsa, also through the DSP with its equalizer (`p1i-bt music`, 12.68); experimental; calls with sound both ways through the DSP, `call.sh -B` (NOTES-modem-audio.md 12.64 to 12.66); Wi-Fi works at the same time |
 
-Not yet: Memory Stick writes by DMA, camera, the GSM
+Not yet: camera, the GSM
 baseband, and power management. The kernel does not initialise the display controller or the
 panel itself, so it relies on starting from Symbian.
 

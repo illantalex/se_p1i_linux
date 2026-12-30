@@ -33,8 +33,17 @@ The device tree's bus needs 0x31000000 in its `ranges`.
   That was the largest part of the 153 us.
 - Per MB the last way needs about 60 % less CPU time than before. Sleeping does not pay, the card is almost always ready at once.
 - Data checked: a whole 2 GB card, in 53 parts, equal with and without DMA.
-- `pnx4008_ms.dma`: 1 = reads (default), 2 = writes, 3 = both. **Writes by DMA have never been run.** Writes through the FIFO:
-  1.2 to 2.4 MB/s, 30 MB read back equal with #271.
+- `pnx4008_ms.dma`: 1 = reads (default), 2 = writes, 3 = both. Writes through the FIFO with #271: 30 MB read back equal.
+- Writes by DMA work, but the card is the limit, so they stay off by default. Direct writes to a file on the 4 GB card:
+
+  | Block | FIFO | DMA |
+  |---|---|---|
+  | 16 KB | 1.9 MB/s | 2.2 MB/s |
+  | 64 KB | 2.6 MB/s | 2.7 MB/s |
+  | 256 KB, 1 MB | 2.8 MB/s | 2.8 MB/s |
+
+  CPU busy at 1 MB blocks: about 64 % with the FIFO, 50 % with DMA. Checked by reading back without DMA, from 4 KB up to 8 MB
+  at a time, 21 of 33 MB written, with the parts of the file around it unchanged and no errors.
 
 A bug in the kernel's `mspro_block.c` found on the way (patch 0132): after each finished request the host sent the last
 command again, and the card refused it, up to three times.
