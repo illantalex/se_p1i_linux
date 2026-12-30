@@ -30,7 +30,7 @@ here. No reflashing; `reboot` returns to Symbian.
 | Bluetooth | Philips BGB204 (Bluetooth 1.2) as `hci0`, started by hand with `p1i-bt start`: music to Bluetooth headphones (A2DP) with BlueZ and bluez-alsa, also through the DSP with its equalizer (`p1i-bt music`, 12.68); experimental; calls with sound both ways through the DSP, `call.sh -B` (NOTES-modem-audio.md 12.64 to 12.66); Wi-Fi works at the same time |
 
 Not yet: camera, the GSM
-baseband, and power management. The kernel does not initialise the display controller or the
+baseband, power management, and 3D graphics (the PowerVR core's 2D part answers in tests, there is no driver). The kernel does not initialise the display controller or the
 panel itself, so it relies on starting from Symbian.
 
 ## Repository layout
@@ -39,6 +39,7 @@ panel itself, so it relies on starting from Symbian.
 |---|---|
 | `patches/` | The kernel changes, 134 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
 | `NOTES-memory-stick-usb.md` | Card reading by DMA, the USB stalls, moving to a bigger card: findings and measurements |
+| `NOTES-powervr-mbx.md` | The PowerVR MBX Lite graphics core: registers, 2D commands, speed, how it works with the display |
 | `p1i.config` | Kernel config fragment, applied with `KCONFIG_ALLCONFIG` on top of `allnoconfig` |
 | `dts/pnx4008-p1i.dts` | Board device tree (the copy to edit; `build.sh` syncs it into `linux/`) |
 | `dts/pnx4008-p1i-host.dts` | The same with the Fast-Port as USB host only (no switching) |
@@ -49,6 +50,7 @@ panel itself, so it relies on starting from Symbian.
 | `btbgb.c` | Starts the Bluetooth chip (Philips BGB204 on UART7) as `hci0`: reset, baud rate, firmware patch, line discipline, restart when the chip is lost; built on its own. Experimental, see NOTES-modem-audio.md 12.57 to 12.63 |
 | `btsco.c` | Opens a call link to Bluetooth headphones and holds it, for `p1i-bt call`; built on its own, goes to `/usr/local/sbin` |
 | `bgwtool.c` | WLAN (Philips BGW200 on SPI1) from user space, the reference for the kernel driver: firmware boot, Init, scan, connect, WPA2; built on its own, used by `rootfs/root/wlanboot.sh`; not usable while the `bgw200` driver has the module |
+| `mbx2d/` | Tests of the graphics core's 2D part (fill and copy) from user space, with a simulated chip for the PC; built on its own, see NOTES-powervr-mbx.md |
 | `initramfs-init.sh` | `/init`: switches to a Linux root on the Memory Stick (partition 2) if there is one, else runs the BusyBox system |
 | `mkdebian.sh` | Builds a minimal Debian armel root (sysvinit) as a tarball, on the PC |
 | `docker-build.sh`, `docker/` | The same builds in a container: only Docker needed on the PC |
