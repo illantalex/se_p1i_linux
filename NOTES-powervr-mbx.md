@@ -1,7 +1,8 @@
 # The PowerVR MBX Lite graphics core of the P1i
 
 Work of 2026-12-30 with kernel #271, all from user space through `/dev/mem`; there is no kernel driver yet. The 2D part
-fills and copies correctly under Linux, and the 3D part shows a turning triangle on the display at 57 frames/s.
+fills and copies correctly under Linux, and the 3D part shows a turning cube with textures on the display at
+59 frames/s.
 
 ## 1. The core
 
@@ -164,13 +165,43 @@ frames in 40 s, 57 frames/s. The last picture was right except for 8 x 8 pixels 
 kernel's text console, which blinks under the shell. `mbx3d.sh` now stops the cursor during a run; after that all pixels were
 right.
 
+### Textures and depth
+
+A textured triangle has the state word 0x10000047 and one pass more in the second word (+ 0x20000). Three texture words follow
+0xe0000000:
+
+| Word | for 128 x 128 ARGB, clamped |
+|---|---|
+| 0xa0000000 + (log2 width - 3 << 24) + (log2 height - 3 << 20) + 0x18000 | size, format; 2 in the top two pairs of bits clamps |
+| 0x12000000 + (address >> 7) | + 0x80000000 smooths between texels |
+| 0x86086610 | texel times colour of the corner |
+
+- Per corner: x, y, z, 1/w, colour, u, v, with u and v from 0 to 1. **The core does the perspective by itself** from 1/w; u and v
+  must not be multiplied by it.
+- Order of the texels in memory: the bits of y and x in turns, the lowest bit of y first.
+- Depth: 0x600 in the second word draws what is nearer or equal, and the depth is written unless bit 7 is set. The background
+  must write 1.0 (0x22200e00). **No depth buffer in memory is needed**, the core keeps the depth while it draws a tile.
+
+On the phone, with the corners worked out again on the PC (`check3d.py`), pixels at edges not judged:
+
+| Picture | Right |
+|---|---|
+| Square with a texture | all |
+| Side of a cube, tilted | background all; texel exact 99.86 %, otherwise the one beside it |
+| Two triangles through each other | all |
+| Turning cube, 4 of 300 frames | background all; texel exact 99.74 to 100 %, otherwise the one beside it |
+
+A cube frame takes 4.3 ms, 3.2 ms of it the render. The 282 words go in 0.35 ms, because the test now asks for the queue's level
+only once for about 100 words. On the display, with smoothed textures (not checked pixel by pixel): 59 frames/s.
+
 ### The test program
 
-`mbx3d/mbx3d.c`, started with `mbx3d/mbx3d.sh start|clear|flat|tri|turn|screen`, with the same protection as the 2D test. Only
-`screen` draws into the visible framebuffer, for 40 s or until the display goes off, and puts the old picture back. `sim3d.h`
+`mbx3d/mbx3d.c`, started with `mbx3d/mbx3d.sh start|clear|flat|tri|turn|screen|tex|persp|cross|cube|spin`, with the same
+protection as the 2D test. Only `screen` and `spin` draw into the visible framebuffer, for 40 s or until the display goes off,
+and put the old picture back. `sim3d.h`
 is the simulated chip for the PC.
 
-Not tried: depth buffer, textures, blending.
+Not tried: blending, other texture formats, mipmaps, large scenes.
 
 ## 8. Sources
 

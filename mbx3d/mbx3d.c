@@ -3,7 +3,7 @@
  * mbx3d -- first test of the 3D part of the PowerVR MBX Lite of the PNX4008 (Sony Ericsson P1i).
  *
  * The chip draws into a buffer of this program (240x320, 32 bpp) and the CPU checks the picture;
- * only `screen` draws into the visible framebuffer, and puts the old picture back at the end.
+ * only `screen` and `spin` draw into the visible framebuffer, and put the old picture back at the end.
  * The chip's memory unit (MMU) maps only this program's pages; every other address the chip can
  * form leads to one guard page, which is checked too. This core has no vertex processor: the
  * corners go in as finished screen coordinates.
@@ -15,7 +15,15 @@
  *   mbx3d turn    300 frames in a row, the triangle turning; every 30th picture is checked
  *   mbx3d screen  the turning triangle on the display for 40 s, or until the display goes off
  *
- * -o FILE writes the picture (240 x 320 words). The clock is switched on here and off again on
+ * Textures (128 x 128) and depth, in scene.h; check3d.py judges the pictures on the PC:
+ *   mbx3d tex     a square with a picture, not turned
+ *   mbx3d persp   one side of a cube with it, tilted
+ *   mbx3d cross   two triangles that pass through each other
+ *   mbx3d cube    300 frames of a turning cube, four of them are kept
+ *   mbx3d spin    the cube on the display, with the shell's screen on its sides, as `screen`
+ *
+ * -o FILE writes the picture (240 x 320 words); for the last group FILE.N.raw and what check3d.py
+ * needs. DEPTH=0..2 in the environment: how the core keeps the depth (see frame()). The clock is switched on here and off again on
  * every way out. Run with swap off and the card unmounted (mbx3d.sh does that).
  * Findings: NOTES-powervr-mbx.md.
  *
@@ -80,7 +88,7 @@ typedef uint32_t u32;
 #define ROWS	(H / 16)
 
 /* the areas: where the chip sees them (all in directory entry 1) and their pages */
-enum { A_PIC, A_PB, A_CTRL, A_TILES0, A_TILES1, A_TAIL, A_CTX, A_CTX2, NAREA };
+enum { A_PIC, A_PB, A_CTRL, A_TILES0, A_TILES1, A_TAIL, A_CTX, A_CTX2, A_TEX, A_DEPTH, NAREA };
 static const struct area { const char *name; u32 va, pages; } area[NAREA] = {
 	[A_PIC]    = { "picture",	0x00500000, STRIDE * H / PG },
 	[A_PB]     = { "scene memory",	0x00600000, 256 },
@@ -90,8 +98,10 @@ static const struct area { const char *name; u32 va, pages; } area[NAREA] = {
 	[A_TAIL]   = { "tail",		0x00720000, 4 },
 	[A_CTX]    = { "context",	0x00740000, 1 },	/* 0x208 bytes, aligned to 16 KB */
 	[A_CTX2]   = { "context 2",	0x00748000, 1 },
+	[A_TEX]    = { "texture",	0x00760000, 16 },
+	[A_DEPTH]  = { "depth",		0x00780000, 75 },	/* 512 bytes per tile */
 };
-#define DATAPG	(STRIDE * H / PG + 256 + 4 + 2 + 2 + 4 + 1 + 1)
+#define DATAPG	(STRIDE * H / PG + 256 + 4 + 2 + 2 + 4 + 1 + 1 + 16 + 75)
 #define P_PT	(DATAPG)
 #define P_GPT	(DATAPG + 1)
 #define P_GUARD	(DATAPG + 2)
@@ -401,14 +411,21 @@ static u32 words_sent;
 
 static void put(u32 v)
 {
-	double t0 = now();
+	static int room;		/* words that fit without another look */
+	double t0;
 
-	while ((rd(STATUS) >> 16 & 0xff) > 100)
-		if (now() - t0 > 200000)
-			die("the queue does not empty");
+	if (!room) {
+		t0 = now();
+		while ((room = 100 - (int)(rd(STATUS) >> 16 & 0xff)) <= 0)
+			if (now() - t0 > 200000)
+				die("the queue does not empty");
+	}
 	data_wr(v);
+	room--;
 	words_sent++;
 }
+
+#include "scene.h"
 
 static void triangle(const struct corner *c, u32 isp, int first)
 {
@@ -431,12 +448,21 @@ static void triangle(const struct corner *c, u32 isp, int first)
 	end_wr(1);
 }
 
-static void frame(u32 back, const struct corner *tri, u32 isp)
+/*
+ * One picture: the background and either a triangle or a scene. The core tests the depth inside of
+ * a tile; depth_way says how it starts: 0 only by the background's depth, 1 also with bit 18 of
+ * 0x85c, 2 with a depth buffer in memory.
+ */
+static int depth_way;
+
+static void frame(u32 back, const struct corner *tri, u32 isp, const struct scene *sc)
 {
 	const struct corner bg[3] = { { 0, 0, back }, { 2 * W, 0, back }, { 0, 2 * H, back } };
 	u32 cfg = ((COLS - 1) << 19 & 0x7f00000) | (ROWS - 1) << 10 | 0xe1, i;
 	double t0;
 
+	if (sc && depth_way)
+		cfg |= depth_way == 2 ? 0xc0000 : 0x40000;
 	words_sent = 0;
 	for (i = 0; i < COLS * ROWS; i++) {	/* empty tiles */
 		at(A_TILES1)[i * 2] = 0x22000000;
@@ -462,9 +488,11 @@ static void frame(u32 back, const struct corner *tri, u32 isp)
 	(void)at(A_CTX2)[0];
 	t0 = now();
 	wr(0x800, 1);
-	triangle(bg, 0x22200e80, 1);
+	triangle(bg, sc ? 0x22200e00 : 0x22200e80, 1);
 	if (tri)
 		triangle(tri, isp, 0);
+	if (sc)
+		put_scene(sc);
 	put(0xf0000000);
 	if (!quiet)
 		printf("%u words sent in %.0f us\n", words_sent, now() - t0);
@@ -480,7 +508,8 @@ static void frame(u32 back, const struct corner *tri, u32 isp)
 	wr(0x85c, cfg);
 	wr(0x6ec, 1);
 	wr(0x608, area[A_TILES1].va);
-	wr(0x610, 0x30000);		/* no depth buffer */
+	/* no depth buffer; or tiles per line, written back */
+	wr(0x610, sc && depth_way == 2 ? (COLS - 1) << 7 | 2 : 0x30000);
 	wr(0x614, 0x1e3ce508);
 	wr(0x618, 0x1e3ce508);
 	wr(0x61c, 0x20007);
@@ -493,7 +522,7 @@ static void frame(u32 back, const struct corner *tri, u32 isp)
 	wr(0x658, (H - 1) << 16);
 	wr(0x65c, picture_va());
 	wr(0x660, STRIDE / 4);
-	wr(0x674, 0);
+	wr(0x674, sc && depth_way == 2 ? area[A_DEPTH].va : 0);
 	wr(0x6d0, 1);
 	wr(0x6dc, fbits(1) | 1);
 	wr(0x860, (COLS - 1) | (ROWS - 1) << 16);
@@ -626,10 +655,12 @@ static void wait_display(void)
 			die("the display controller stays busy");
 }
 
-static int turn(u32 back, u32 isp)
+/* the triangle or the cube, turning */
+static int turn(u32 back, u32 isp, int is_cube)
 {
 	double t0 = now(), t, t_end, sum_frame = 0, sum_render = 0, sum_show = 0, most = 0;
 	unsigned n, looks = 0, frames = screen ? 100000 : 300;
+	static struct scene s;
 	struct corner c[3];
 	int bad = 0;
 	u32 i;
@@ -647,11 +678,20 @@ static int turn(u32 back, u32 isp)
 			break;
 		}
 		/* a quarter turn a second on the display, 7 degrees a frame otherwise */
-		corners(c, screen ? (t - t0) / 1e6 * M_PI / 2 : n * 7 * M_PI / 180);
+		if (is_cube) {
+			float a = screen ? (t - t0) / 1e6 : n * 0.05;
+
+			s.n = 0;
+			s.textured = 1;
+			s.smooth_tex = screen;
+			cube(&s, a, a * 0.7f, 0, 5);
+		} else {
+			corners(c, screen ? (t - t0) / 1e6 * M_PI / 2 : n * 7 * M_PI / 180);
+		}
 		if (screen)
 			wait_display();
 		t = now();
-		frame(back, c, isp);
+		frame(back, is_cube ? NULL : c, isp, is_cube ? &s : NULL);
 		quiet = 1;
 		t_end = now();
 		sum_frame += t_end - t;
@@ -664,6 +704,9 @@ static int turn(u32 back, u32 isp)
 				dumch_wr(CH_CTRL(i), 1);
 			wait_display();
 			sum_show += now() - t_end;
+		} else if (is_cube) {
+			if (n == 0 || n == 77 || n == 150 || n == 299)
+				shoot(&s);
 		} else if (n % 30 == 29) {
 			looks++;
 			bad |= check(back, c);
@@ -677,8 +720,9 @@ static int turn(u32 back, u32 isp)
 	       n, t / 1e6, sum_frame / n, most, sum_render / n);
 	if (screen) {
 		printf("%.1f frames/s; to the display %.0f us\n", n / (t / 1e6), sum_show / n);
-		bad |= check(back, c);
-	} else {
+		if (!is_cube)
+			bad |= check(back, c);
+	} else if (!is_cube) {
 		printf("%u pictures checked\n", looks);
 	}
 	return bad;
@@ -698,12 +742,15 @@ int main(int argc, char **argv)
 
 	setvbuf(stdout, NULL, _IONBF, 0);
 	if ((strcmp(mode, "start") && strcmp(mode, "clear") && strcmp(mode, "flat") && strcmp(mode, "tri") &&
-	     strcmp(mode, "turn") && strcmp(mode, "screen")) ||
+	     strcmp(mode, "turn") && strcmp(mode, "screen") && strcmp(mode, "tex") && strcmp(mode, "persp") &&
+	     strcmp(mode, "cross") && strcmp(mode, "cube") && strcmp(mode, "spin")) ||
 	    (argc != 2 && !file)) {
-		fprintf(stderr, "usage: mbx3d start|clear|flat|tri|turn|screen [-o FILE]\n");
+		fprintf(stderr, "usage: mbx3d start|clear|flat|tri|turn|screen|tex|persp|cross|cube|spin [-o FILE]\n");
 		return 2;
 	}
-	screen = !strcmp(mode, "screen");
+	screen = !strcmp(mode, "screen") || !strcmp(mode, "spin");
+	if (getenv("DEPTH"))
+		depth_way = atoi(getenv("DEPTH"));
 	map_all();
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
@@ -719,8 +766,24 @@ int main(int argc, char **argv)
 		before[i] = fbmem[i];
 	prepare();
 	core_start();
-	if (screen || !strcmp(mode, "turn")) {
-		bad |= turn(back, isp | 0x400000);
+	if (!strcmp(mode, "spin") || !strcmp(mode, "cube")) {
+		make_texture(screen);
+		bad |= turn(back, 0, 1);
+	} else if (!strcmp(mode, "tex") || !strcmp(mode, "persp") || !strcmp(mode, "cross")) {
+		static struct scene s;
+
+		make_texture(0);
+		s.textured = strcmp(mode, "cross") != 0;
+		if (!strcmp(mode, "tex"))
+			flat_square(&s);
+		else if (!strcmp(mode, "persp"))
+			cube(&s, 0.9f, 0.4f, 0, 0);
+		else
+			crossing(&s);
+		frame(back, NULL, 0, &s);
+		shoot(&s);
+	} else if (screen || !strcmp(mode, "turn")) {
+		bad |= turn(back, isp | 0x400000, 0);
 	} else if (strcmp(mode, "start")) {
 		if (!strcmp(mode, "flat"))
 			t = flat;
@@ -728,7 +791,7 @@ int main(int argc, char **argv)
 			t = rgb;
 			isp |= 0x400000;	/* colours change between the corners */
 		}
-		frame(back, t, isp);
+		frame(back, t, isp, NULL);
 		bad |= check(back, t);
 	}
 	bad |= guard_check();
@@ -747,7 +810,9 @@ int main(int argc, char **argv)
 		printf("%s%s: %u of %u pages in use", a == A_PB ? "" : "; ", area[a].name, used, area[a].pages);
 	}
 	printf("\n");
-	if (file && strcmp(mode, "start")) {
+	if (file && nshots) {
+		save_shots(file);
+	} else if (file && strcmp(mode, "start")) {
 		FILE *f = fopen(file, "wb");
 
 		for (y = 0; f && y < H; y++) {
@@ -762,6 +827,7 @@ int main(int argc, char **argv)
 	}
 	for (i = 0; screen && i < STRIDE * H / 4; i++)
 		fbmem[i] = before[i];
-	printf("clock after: %08x\n%s\n", clk_rd(), bad ? "RESULT: NOT RIGHT" : "RESULT: OK");
+	printf("clock after: %08x\n%s\n", clk_rd(), bad ? "RESULT: NOT RIGHT" :
+	       nshots || !strcmp(mode, "spin") ? "RESULT: OK (the picture is not judged here)" : "RESULT: OK");
 	return bad;
 }
