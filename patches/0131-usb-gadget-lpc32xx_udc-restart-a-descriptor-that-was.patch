@@ -1,0 +1,130 @@
+From d444b3dcd9be98140719bb865f7998daf35bb3c3 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Wed, 30 Dec 2026 15:31:19 +0100
+Subject: [PATCH 131/134] usb: gadget: lpc32xx_udc: restart a descriptor that
+ was never started
+
+Under load from the phone to the PC (Sony Ericsson P1i, g_ether) the IN
+endpoint stopped for good, after 4 to 53 MB, until the cable was replugged.
+The debug file showed a request in DMA whose descriptor was untouched
+(status 0), the channel's DMA off and a new descriptor wanted (NDDR): the
+controller had turned DMA off, as after every descriptor, only after the
+driver had put the next one in place and turned DMA on.
+
+The timer that looks for lost ends of transfer now looks for this too, and
+turns DMA on again when it finds it twice in a row; a finished descriptor's
+status is written back late, and starting that one again could send it
+twice. Look every 20 ms instead of 100. "restarts" in the debug file counts.
+
+Tested: 210 MB to the PC in one go, data equal, 32 restarts with a pause of
+0.05 s each. A copy of 2 GB went through with the same done from a script.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/usb/gadget/udc/lpc32xx_udc.c | 50 +++++++++++++++++++++++++---
+ 1 file changed, 45 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/usb/gadget/udc/lpc32xx_udc.c b/drivers/usb/gadget/udc/lpc32xx_udc.c
+index f1ac5df7e..00a384a27 100644
+--- a/drivers/usb/gadget/udc/lpc32xx_udc.c
++++ b/drivers/usb/gadget/udc/lpc32xx_udc.c
+@@ -122,10 +122,14 @@ struct lpc32xx_ep {
+ 	struct timer_list	dd_timer;
+ 	unsigned int		dd_waits;
+ 	unsigned int		lost_eots;
++
++	/* A queued descriptor the controller never started (udc_dma_not_started) */
++	bool			not_started;
++	unsigned int		dma_restarts;
+ };
+ 
+ /* How often an endpoint with a request in DMA is checked for a lost end of transfer */
+-#define LOST_EOT_POLL	(HZ / 10)
++#define LOST_EOT_POLL	(HZ / 50)
+ 
+ enum atx_type {
+ 	ISP1301,
+@@ -497,8 +501,8 @@ static void proc_ep_show(struct seq_file *s, struct lpc32xx_ep *ep)
+ 			ep->is_in ? "in" : "out");
+ 	seq_printf(s, " type %4s", epnames[ep->eptype]);
+ 	seq_printf(s, " ints: %12d", ep->totalints);
+-	seq_printf(s, " pending %d waits %u lost %u", ep->req_pending, ep->dd_waits,
+-		   ep->lost_eots);
++	seq_printf(s, " pending %d waits %u lost %u restarts %u", ep->req_pending,
++		   ep->dd_waits, ep->lost_eots, ep->dma_restarts);
+ 
+ 	if (list_empty(&ep->queue))
+ 		seq_printf(s, "\t(queue empty)\n");
+@@ -1012,6 +1016,7 @@ static int udc_ep_in_req_dma(struct lpc32xx_udc *udc, struct lpc32xx_ep *ep)
+ 	u32 hwep = ep->hwep_num;
+ 
+ 	ep->req_pending = 1;
++	ep->not_started = false;
+ 
+ 	/* There will always be a request waiting here */
+ 	req = list_entry(ep->queue.next, struct lpc32xx_request, queue);
+@@ -1040,6 +1045,7 @@ static int udc_ep_out_req_dma(struct lpc32xx_udc *udc, struct lpc32xx_ep *ep)
+ 	u32 hwep = ep->hwep_num;
+ 
+ 	ep->req_pending = 1;
++	ep->not_started = false;
+ 
+ 	/* There will always be a request waiting here */
+ 	req = list_entry(ep->queue.next, struct lpc32xx_request, queue);
+@@ -2205,9 +2211,42 @@ static bool udc_lost_eot(struct lpc32xx_udc *udc, struct lpc32xx_ep *ep)
+ 	return true;
+ }
+ 
++/*
++ * A descriptor the controller never started. Seen on the PNX4008 under load (g_ether, phone to
++ * PC): the controller turned the channel's DMA off, as after every descriptor, only after the
++ * driver had put the next one into the UDCA and turned DMA on. It then asks for a new
++ * descriptor (NDDR) while the one it has is untouched (no status), and the endpoint stood still
++ * for good. Turn DMA on again. The status of a finished descriptor is written back late, and
++ * starting that one again could send it twice, so this must be found on two looks in a row.
++ * Must be called with the lock; true asks for the second look.
++ */
++static bool udc_dma_not_started(struct lpc32xx_udc *udc, struct lpc32xx_ep *ep)
++{
++	u32 mask = 1 << ep->hwep_num;
++	struct lpc32xx_request *req;
++
++	req = list_first_entry(&ep->queue, struct lpc32xx_request, queue);
++	if (!req->dd_desc_ptr || READ_ONCE(req->dd_desc_ptr->dd_status) ||
++	    readl(USBD_EPDMAST(udc->udp_baseaddr)) & mask ||
++	    !(readl(USBD_NDDRTINTST(udc->udp_baseaddr)) & mask)) {
++		ep->not_started = false;
++		return false;
++	}
++	if (!ep->not_started) {
++		ep->not_started = true;
++		return true;
++	}
++	ep->not_started = false;
++	ep->dma_restarts++;
++	writel(mask, USBD_NDDRTINTCLR(udc->udp_baseaddr));
++	udc_ep_dma_enable(udc, ep->hwep_num);
++	return false;
++}
++
+ /*
+  * Timer: a descriptor whose end of transfer came early, looked at again; otherwise, while
+- * a request is in DMA, the check for a lost end of transfer every LOST_EOT_POLL.
++ * a request is in DMA, the check for a lost end of transfer and for a descriptor that was
++ * never started every LOST_EOT_POLL.
+  */
+ static void udc_dd_timer(struct timer_list *t)
+ {
+@@ -2220,7 +2259,8 @@ static void udc_dd_timer(struct timer_list *t)
+ 		if (ep->req_pending && !list_empty(&ep->queue))
+ 			udc_handle_dma_ep(udc, ep);
+ 	} else if (!udc_lost_eot(udc, ep) && ep->req_pending && !list_empty(&ep->queue)) {
+-		mod_timer(&ep->dd_timer, jiffies + LOST_EOT_POLL);
++		mod_timer(&ep->dd_timer, jiffies +
++			  (udc_dma_not_started(udc, ep) ? 1 : LOST_EOT_POLL));
+ 	}
+ 	spin_unlock_irqrestore(&udc->lock, flags);
+ }
+-- 
+2.53.0
+

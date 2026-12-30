@@ -21,7 +21,7 @@ here. No reflashing; `reboot` returns to Symbian.
 | FM radio | Si4703 tuner (`/dev/radio0`, `fm.sh`), its audio through the DSP to speaker or headphones, switchable with ALSA playback (below) |
 | Touchscreen | `lpc32xx_ts` (`/dev/input/event1`) |
 | RTC | the SoC RTC Symbian keeps running (UTC), set from NTP |
-| Memory Stick | Memory Stick Micro slot read/write (`/dev/mspblk0p1`, FAT), 4-bit mode: reads 4.2 MB/s, writes ~1.6 MB/s; polling |
+| Memory Stick | Memory Stick Micro slot read/write (`/dev/mspblk0p1`, FAT), 4-bit mode: reads 7.8 MB/s by DMA, writes ~2 MB/s (NOTES-memory-stick-usb.md) |
 | Debian | trixie armel (sysvinit) from the Memory Stick's Linux partition, root shells on the display and serial console; ~12 MB RAM used at idle |
 | USB | device mode on the Fast-Port connector: Ethernet gadget (CDC ECM, 12 Mbit/s), phone 192.168.7.2; `pc-usbnet.sh` on the PC shares its internet connection |
 | USB host | OHCI (full speed) on the Fast-Port, switched to and from device mode by what is plugged in (`p1i-usbmode`, below); tested: SIMCom A7672E LTE modem (RNDIS + AT ports), 6.7 Mbit/s download |
@@ -29,7 +29,7 @@ here. No reflashing; `reboot` returns to Symbian.
 | Wi-Fi | Philips BGW200 (802.11b only): `wlan0`, scan, open and WPA2-PSK (CCMP) networks through `wpa_supplicant`; ~450 KB/s each way, ping ~4 ms; polling (below) |
 | Bluetooth | Philips BGB204 (Bluetooth 1.2) as `hci0`, started by hand with `p1i-bt start`: music to Bluetooth headphones (A2DP) with BlueZ and bluez-alsa, also through the DSP with its equalizer (`p1i-bt music`, 12.68); experimental; calls with sound both ways through the DSP, `call.sh -B` (NOTES-modem-audio.md 12.64 to 12.66); Wi-Fi works at the same time |
 
-Not yet: fast or interrupt-driven Memory Stick access, camera, the GSM
+Not yet: Memory Stick writes by DMA, camera, the GSM
 baseband, and power management. The kernel does not initialise the display controller or the
 panel itself, so it relies on starting from Symbian.
 
@@ -37,7 +37,8 @@ panel itself, so it relies on starting from Symbian.
 
 | Path | What |
 |---|---|
-| `patches/` | The kernel changes, 130 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
+| `patches/` | The kernel changes, 134 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
+| `NOTES-memory-stick-usb.md` | Card reading by DMA, the USB stalls, moving to a bigger card: findings and measurements |
 | `p1i.config` | Kernel config fragment, applied with `KCONFIG_ALLCONFIG` on top of `allnoconfig` |
 | `dts/pnx4008-p1i.dts` | Board device tree (the copy to edit; `build.sh` syncs it into `linux/`) |
 | `dts/pnx4008-p1i-host.dts` | The same with the Fast-Port as USB host only (no switching) |

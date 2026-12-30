@@ -1,0 +1,381 @@
+From 30971803c09159924c26c2f196fca3a528f0881e Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Wed, 30 Dec 2026 15:31:20 +0100
+Subject: [PATCH 133/134] memstick: pnx4008_ms: read by DMA, poll without the
+ slow timer
+
+A read of 512 bytes took 153 us with the CPU busy all the time, about 26 us
+of it on the wire. Most went into the poll helpers, which read the 32 kHz
+timer for their timeout at every 8 bytes: look at the status up to 400
+times in a tight loop first. The data of reads now come through the PL080
+DMA controller, which has the card as its only user here, so one channel is
+driven directly. A failed DMA transfer is an I/O error, and DMA is not used
+again. Writes keep the FIFO unless the parameter dma has bit 1 set, which is
+not tested yet.
+
+Also wait only 5 ms for the card's INT, each time, and let the card core ask
+with GET_INT then: one slow write used to turn the waiting off for good.
+
+P1i: 7.8 MB/s instead of 3.4, 2 GB read equal with and without DMA. Sleeping
+until the controller's interrupt was slower (4.4 to 4.9 MB/s), left out.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/memstick/host/pnx4008_ms.c | 213 ++++++++++++++++++++++++++---
+ 1 file changed, 195 insertions(+), 18 deletions(-)
+
+diff --git a/drivers/memstick/host/pnx4008_ms.c b/drivers/memstick/host/pnx4008_ms.c
+index db17782cd..f63333997 100644
+--- a/drivers/memstick/host/pnx4008_ms.c
++++ b/drivers/memstick/host/pnx4008_ms.c
+@@ -11,12 +11,16 @@
+  * vpbusms.dll): the card clock comes from MS_CTRL in the clock block (HCLK PLL divided
+  * down, bits 6-7 set, bit 5 = clock enable), card power and card detect are board GPIOs.
+  *
+- * This version polls: requests run in a work item, card detect is sampled periodically.
++ * Requests run in a work item, which polls; the data of reads come by DMA (parameter dma).
++ * Sleeping until the controller's interrupt (SYSTEM bit 13 enables it, as Symbian does) was
++ * tried and is slower: the card is usually ready at once, and there is one interrupt per
++ * 512 bytes. Card detect is sampled periodically.
+  * 4-bit parallel mode is offered to the card unless pnx4008_ms.par4=0.
+  */
+ 
+ #include <linux/clk.h>
+ #include <linux/delay.h>
++#include <linux/dma-mapping.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+@@ -24,9 +28,11 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_qos.h>
+ #include <linux/scatterlist.h>
+ #include <linux/slab.h>
+ #include <linux/workqueue.h>
++#include <linux/amba/pl080.h>	/* needs the types from above */
+ 
+ #define MS_COMMAND		0x00	/* TPC << 12 | data length */
+ #define MS_DATA			0x04
+@@ -65,11 +71,49 @@ static bool par4 = true;
+ module_param(par4, bool, 0444);
+ MODULE_PARM_DESC(par4, "Offer 4-bit parallel mode to the card (default: on)");
+ 
++#define MS_DMA_READ		BIT(0)
++#define MS_DMA_WRITE		BIT(1)
++static unsigned int dma = MS_DMA_READ;
++module_param(dma, uint, 0644);
++MODULE_PARM_DESC(dma, "Data by DMA: 0 = none, 1 = reads, 2 = writes, 3 = both (default: 1)");
++
++/*
++ * Status reads in a tight loop before a wait with a timeout: the poll helpers read the 32 kHz
++ * timer for it, a slow register, and there is a wait for every 8 bytes.
++ */
++#define MS_TIGHT_POLLS		400
+ #define MS_FIFO_TIMEOUT_US	100000
+ #define MS_CMD_TIMEOUT_US	500000
++#define MS_INT_TIMEOUT_US	5000	/* MSINT gets lost now and then: ask the card then */
+ #define MS_BUSY_POLLS		16	/* questions to a busy card before sleeping in between */
+ #define MS_CD_POLL		msecs_to_jiffies(500)
+ 
++/*
++ * The DMA controller is an ARM PL080 (its registers as Symbian's dma.dll uses them), and the
++ * card is its only user, so one channel is driven from here: with 512 bytes per transfer the
++ * dmaengine framework would cost about what DMA saves. Channel, request line and bursts are
++ * Symbian's. No DMA interrupt: the card controller reports the end of the transfer.
++ */
++#define DMA_CLK_EN		BIT(0)		/* in DMACLK_CTRL */
++#define DMA_CH			6
++#define DMA_REQ_MS		4
++#define DMA_CH_REG(r)		(PL080_Cx_BASE(DMA_CH) + (r))
++#define DMA_CTL_COMMON		(PL080_WIDTH_32BIT << PL080_CONTROL_SWIDTH_SHIFT | \
++				 PL080_WIDTH_32BIT << PL080_CONTROL_DWIDTH_SHIFT)
++#define DMA_CTL_READ		(DMA_CTL_COMMON | PL080_CONTROL_DST_INCR | \
++				 PL080_BSIZE_1 << PL080_CONTROL_SB_SIZE_SHIFT | \
++				 PL080_BSIZE_64 << PL080_CONTROL_DB_SIZE_SHIFT)
++#define DMA_CTL_WRITE		(DMA_CTL_COMMON | PL080_CONTROL_SRC_INCR | \
++				 PL080_BSIZE_64 << PL080_CONTROL_SB_SIZE_SHIFT | \
++				 PL080_BSIZE_1 << PL080_CONTROL_DB_SIZE_SHIFT)
++#define DMA_CFG_READ		(PL080_CONFIG_ENABLE | \
++				 DMA_REQ_MS << PL080_CONFIG_SRC_SEL_SHIFT | \
++				 PL080_FLOW_PER2MEM << PL080_CONFIG_FLOW_CONTROL_SHIFT)
++#define DMA_CFG_WRITE		(PL080_CONFIG_ENABLE | \
++				 DMA_REQ_MS << PL080_CONFIG_DST_SEL_SHIFT | \
++				 PL080_FLOW_MEM2PER << PL080_CONFIG_FLOW_CONTROL_SHIFT)
++#define DMA_END_TIMEOUT_US	1000
++
+ struct pnx4008_ms {
+ 	struct device *dev;
+ 	struct memstick_host *msh;
+@@ -85,7 +129,13 @@ struct pnx4008_ms {
+ 	u32 sys;
+ 	bool present;
+ 	bool powered;
+-	bool no_msint;
++	struct pm_qos_request qos;
++	bool awake;		/* clocks held: DMA may run */
++	void __iomem *dma;
++	void __iomem *dma_clk;
++	phys_addr_t data_phys;
++	bool dma_on;
++	bool dma_failed;
+ };
+ 
+ static void pnx4008_ms_set_clock(struct pnx4008_ms *host, unsigned long hz)
+@@ -113,10 +163,19 @@ static void pnx4008_ms_reset(struct pnx4008_ms *host)
+ static int pnx4008_ms_wait(struct pnx4008_ms *host, u32 bits, u32 *status, bool atomic,
+ 			   unsigned int timeout_us)
+ {
+-	u32 st;
++	unsigned int n;
++	u32 st = 0;
+ 	int ret;
+ 
+-	if (atomic)
++	for (n = MS_TIGHT_POLLS; n; n--) {
++		st = readl(host->base + MS_STATUS);
++		if (st & (bits | MS_STAT_TOE | MS_STAT_CRC))
++			break;
++	}
++
++	if (n)
++		ret = 0;
++	else if (atomic)
+ 		ret = readl_poll_timeout_atomic(host->base + MS_STATUS, st,
+ 						st & (bits | MS_STAT_TOE | MS_STAT_CRC), 0,
+ 						timeout_us);
+@@ -157,9 +216,93 @@ static int pnx4008_ms_xfer(struct pnx4008_ms *host, u8 *buf, unsigned int len, b
+ 	return 0;
+ }
+ 
++static bool pnx4008_ms_dma_start(struct pnx4008_ms *host, struct memstick_request *req,
++				 bool write)
++{
++	enum dma_data_direction dir = write ? DMA_TO_DEVICE : DMA_FROM_DEVICE;
++	unsigned int len = req->sg.length;
++	u32 mem;
++
++	if (!req->long_data || !host->dma || host->dma_failed || !host->awake ||
++	    !(dma & (write ? MS_DMA_WRITE : MS_DMA_READ)))
++		return false;
++	/* Whole cache lines only: nothing next to the data may be lost with them */
++	if (!IS_ALIGNED(req->sg.offset | len, dma_get_cache_alignment()) || !len)
++		return false;
++	if (dma_map_sg(host->dev, &req->sg, 1, dir) != 1)
++		return false;
++	mem = sg_dma_address(&req->sg);
++
++	if (!host->dma_on) {
++		writel(readl(host->dma_clk) | DMA_CLK_EN, host->dma_clk);
++		writel(0, host->dma + DMA_CH_REG(PL080_CH_CONFIG));
++		writel(PL080_CONFIG_ENABLE, host->dma + PL080_CONFIG);
++		host->dma_on = true;
++	}
++	writel(BIT(DMA_CH), host->dma + PL080_TC_CLEAR);
++	writel(BIT(DMA_CH), host->dma + PL080_ERR_CLEAR);
++	writel(write ? mem : host->data_phys, host->dma + DMA_CH_REG(PL080_CH_SRC_ADDR));
++	writel(write ? host->data_phys : mem, host->dma + DMA_CH_REG(PL080_CH_DST_ADDR));
++	writel(0, host->dma + DMA_CH_REG(PL080_CH_LLI));
++	writel((write ? DMA_CTL_WRITE : DMA_CTL_READ) | len / 4,
++	       host->dma + DMA_CH_REG(PL080_CH_CONTROL));
++	writel(write ? DMA_CFG_WRITE : DMA_CFG_READ, host->dma + DMA_CH_REG(PL080_CH_CONFIG));
++	return true;
++}
++
++static bool pnx4008_ms_dma_over(struct pnx4008_ms *host)
++{
++	return !(readl(host->dma + PL080_EN_CHAN) & BIT(DMA_CH)) ||
++	       readl(host->base + MS_STATUS) & (MS_STAT_TOE | MS_STAT_CRC);
++}
++
++/* After a wait for the card controller's end of transfer, with its result in @ret */
++static int pnx4008_ms_dma_end(struct pnx4008_ms *host, struct memstick_request *req,
++			      bool write, int ret)
++{
++	u32 en, err, st;
++	bool over;
++
++	/*
++	 * RDY can still be the previous command's when the wait starts, so the transfer is
++	 * over when the channel says so, and RDY counts only after that.
++	 */
++	if (!ret && read_poll_timeout_atomic(pnx4008_ms_dma_over, over, over, 0,
++					     MS_FIFO_TIMEOUT_US, false, host))
++		ret = -EIO;
++	if (!ret)
++		ret = pnx4008_ms_wait(host, MS_STAT_RDY, &st, false, MS_CMD_TIMEOUT_US);
++	if (!ret && st & (MS_STAT_TOE | MS_STAT_CRC))
++		ret = st & MS_STAT_TOE ? -ETIME : -EILSEQ;
++	err = readl(host->dma + PL080_RAW_ERR_STATUS) & BIT(DMA_CH);
++	/* Not the card's fault, as TOE and CRC are, which the card core repeats */
++	if (err || (ret && !(readl(host->base + MS_STATUS) & (MS_STAT_TOE | MS_STAT_CRC))))
++		ret = -EIO;
++	if (ret == -EIO) {
++		/*
++		 * No repetition: the card may think it has delivered these data and would send
++		 * the next ones. An I/O error now, and the next request without DMA.
++		 */
++		host->msh->retries = 0;
++		dev_err(host->dev, "DMA %s failed (control %08x%s), not using it any more\n",
++			write ? "write" : "read",
++			readl(host->dma + DMA_CH_REG(PL080_CH_CONTROL)),
++			err ? ", bus error" : "");
++		host->dma_failed = true;
++	}
++	writel(0, host->dma + DMA_CH_REG(PL080_CH_CONFIG));
++	/* Reads back as disabled only once the channel has stopped touching memory */
++	if (readl_poll_timeout_atomic(host->dma + PL080_EN_CHAN, en, !(en & BIT(DMA_CH)), 0,
++				      DMA_END_TIMEOUT_US))
++		dev_err(host->dev, "DMA channel does not stop\n");
++	dma_unmap_sg(host->dev, &req->sg, 1, write ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
++	return ret;
++}
++
+ static void pnx4008_ms_execute(struct pnx4008_ms *host, struct memstick_request *req)
+ {
+ 	bool write = req->data_dir == WRITE;
++	bool by_dma = false;
+ 	unsigned int len;
+ 	u8 *buf;
+ 	u32 st;
+@@ -172,8 +315,6 @@ static void pnx4008_ms_execute(struct pnx4008_ms *host, struct memstick_request
+ 			return;
+ 		}
+ 		buf = host->buf;
+-		if (write)
+-			sg_copy_to_buffer(&req->sg, 1, buf, len);
+ 	} else {
+ 		len = req->data_len;
+ 		buf = req->data;
+@@ -181,23 +322,26 @@ static void pnx4008_ms_execute(struct pnx4008_ms *host, struct memstick_request
+ 
+ 	writel(host->sys | MS_SYS_INTCLR | MS_SYS_FCLR, host->base + MS_SYSTEM);
+ 	writel(host->sys, host->base + MS_SYSTEM);
++	if (req->long_data) {
++		by_dma = pnx4008_ms_dma_start(host, req, write);
++		if (write && !by_dma)
++			sg_copy_to_buffer(&req->sg, 1, buf, len);
++	}
+ 	writel((req->tpc & 0xf) << 12 | len, host->base + MS_COMMAND);
+ 
+-	ret = len ? pnx4008_ms_xfer(host, buf, len, write) : 0;
++	ret = len && !by_dma ? pnx4008_ms_xfer(host, buf, len, write) : 0;
+ 	if (!ret)
+ 		ret = pnx4008_ms_wait(host, MS_STAT_RDY, &st, false, MS_CMD_TIMEOUT_US);
++	if (by_dma)
++		ret = pnx4008_ms_dma_end(host, req, write, ret);
+ 	/*
+-	 * Not known yet whether STATUS.MSINT is reported in serial mode, where the card core
+-	 * also reads INT with GET_INT. If it never comes, say so once and stop waiting.
++	 * The card's INT may not show up here: a write can take longer than this waits, and it
++	 * got lost now and then when the card paused. The card core then asks with GET_INT.
+ 	 */
+-	if (!ret && req->need_card_int && !host->no_msint) {
+-		ret = pnx4008_ms_wait(host, MS_STAT_MSINT, &st, false, MS_CMD_TIMEOUT_US);
+-		if (ret == -ETIME && !(st & MS_STAT_TOE)) {
+-			dev_info(host->dev, "no MSINT after TPC %x (status %04x), not waiting for it\n",
+-				 req->tpc, st);
+-			host->no_msint = true;
++	if (!ret && req->need_card_int) {
++		ret = pnx4008_ms_wait(host, MS_STAT_MSINT, &st, false, MS_INT_TIMEOUT_US);
++		if (ret == -ETIME && !(st & MS_STAT_TOE))
+ 			ret = 0;
+-		}
+ 	}
+ 
+ 	st = readl(host->base + MS_STATUS);
+@@ -206,7 +350,7 @@ static void pnx4008_ms_execute(struct pnx4008_ms *host, struct memstick_request
+ 	if (ret)
+ 		dev_dbg(host->dev, "TPC %x len %u: error %d, status %04x\n", req->tpc, len, ret,
+ 			st);
+-	else if (req->long_data && !write)
++	else if (req->long_data && !write && !by_dma)
+ 		sg_copy_from_buffer(&req->sg, 1, buf, len);
+ }
+ 
+@@ -229,6 +373,11 @@ static void pnx4008_ms_req_work(struct work_struct *work)
+ 	struct pnx4008_ms *host = container_of(work, struct pnx4008_ms, req_work);
+ 	unsigned int busy = 0;
+ 
++	/* The bus has to keep running for DMA while the CPU sleeps in a wait */
++	host->awake = dma && host->dma && !host->dma_failed;
++	if (host->awake)
++		cpu_latency_qos_update_request(&host->qos, 0);
++
+ 	while (!memstick_next_req(host->msh, &host->req)) {
+ 		if (!host->present || !host->powered)
+ 			host->req->error = -ETIME;
+@@ -241,6 +390,9 @@ static void pnx4008_ms_req_work(struct work_struct *work)
+ 		else
+ 			cond_resched();
+ 	}
++
++	if (host->awake)
++		cpu_latency_qos_update_request(&host->qos, PM_QOS_DEFAULT_VALUE);
+ }
+ 
+ static void pnx4008_ms_request(struct memstick_host *msh)
+@@ -304,6 +456,25 @@ static void pnx4008_ms_cd_work(struct work_struct *work)
+ 	schedule_delayed_work(&host->cd_work, MS_CD_POLL);
+ }
+ 
++/* Optional: without the DMA controller in the device tree, or its clock, no DMA */
++static void pnx4008_ms_dma_init(struct platform_device *pdev, struct pnx4008_ms *host)
++{
++	struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	void __iomem *base, *clk;
++
++	if (!platform_get_resource(pdev, IORESOURCE_MEM, 3))
++		return;
++	base = devm_platform_ioremap_resource(pdev, 2);
++	clk = devm_platform_ioremap_resource(pdev, 3);
++	if (IS_ERR(base) || IS_ERR(clk) || dma_set_mask_and_coherent(host->dev, DMA_BIT_MASK(32))) {
++		dev_warn(host->dev, "no DMA\n");
++		return;
++	}
++	host->data_phys = res->start + MS_DATA;
++	host->dma_clk = clk;
++	host->dma = base;
++}
++
+ static int pnx4008_ms_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -349,6 +520,9 @@ static int pnx4008_ms_probe(struct platform_device *pdev)
+ 		goto err_free;
+ 	}
+ 
++	pnx4008_ms_dma_init(pdev, host);
++	cpu_latency_qos_add_request(&host->qos, PM_QOS_DEFAULT_VALUE);
++
+ 	INIT_WORK(&host->req_work, pnx4008_ms_req_work);
+ 	INIT_DELAYED_WORK(&host->cd_work, pnx4008_ms_cd_work);
+ 	msh->request = pnx4008_ms_request;
+@@ -359,12 +533,14 @@ static int pnx4008_ms_probe(struct platform_device *pdev)
+ 
+ 	ret = memstick_add_host(msh);
+ 	if (ret)
+-		goto err_free;
++		goto err_qos;
+ 
+ 	schedule_delayed_work(&host->cd_work, 0);
+ 	dev_info(dev, "Memory Stick host, card clock from %lu Hz\n", clk_get_rate(host->pll));
+ 	return 0;
+ 
++err_qos:
++	cpu_latency_qos_remove_request(&host->qos);
+ err_free:
+ 	memstick_free_host(msh);
+ 	return ret;
+@@ -379,6 +555,7 @@ static int pnx4008_ms_remove(struct platform_device *pdev)
+ 	host->present = false;
+ 	memstick_remove_host(msh);
+ 	cancel_work_sync(&host->req_work);
++	cpu_latency_qos_remove_request(&host->qos);
+ 	memstick_free_host(msh);
+ 	return 0;
+ }
+-- 
+2.53.0
+

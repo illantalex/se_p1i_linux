@@ -1,0 +1,37 @@
+From 56ea502ddfb46358dc3850f80a978e5dd58d5d56 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Wed, 30 Dec 2026 15:31:19 +0100
+Subject: [PATCH 132/134] memstick: mspro_block: do not repeat the last
+ transfer of a request
+
+mspro_block_complete_req() returned 0 once a block request was complete.
+The host then takes the card's current request
+for a new one and sends the last TPC again; the card refuses it, and it is
+repeated up to three times, for reads and writes. Return -EAGAIN, as when
+there is nothing to do.
+
+Seen with the PNX4008's host driver: 51 refused commands during the start of
+the P1i before, none after.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/memstick/core/mspro_block.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/drivers/memstick/core/mspro_block.c b/drivers/memstick/core/mspro_block.c
+index 61cf75d4a..928b2c483 100644
+--- a/drivers/memstick/core/mspro_block.c
++++ b/drivers/memstick/core/mspro_block.c
+@@ -742,6 +742,9 @@ static int mspro_block_complete_req(struct memstick_dev *card, int error)
+ 			__blk_mq_end_request(msb->block_req,
+ 						errno_to_blk_status(error));
+ 			msb->block_req = NULL;
++			/* Finished: with 0 the host would send the last TPC again */
++			if (!error)
++				error = -EAGAIN;
+ 		}
+ 	} else {
+ 		if (!error)
+-- 
+2.53.0
+
