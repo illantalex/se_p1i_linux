@@ -1,0 +1,51 @@
+#!/bin/sh
+# quake-p1i [standing] [QUAKE OPTIONS] -- Quake on the P1i, from fbshell's list or a shell.
+#
+# fbshell shares the display, so it is stopped while the game runs and goes on afterwards, whatever way
+# the game ends. p1ikbd holds the keypad for itself, so it ends for that time and is started again. Everything the game says goes to $LOG, not to a terminal
+# that nobody reads meanwhile.
+DIR=${QUAKE_DIR:-/media/card/games/quake}
+BIN=${QUAKE_BIN:-/usr/local/bin/quake}
+LOG=${QUAKE_LOG:-/tmp/quake.log}
+LAYOUT=lying
+ARGS="-pcm ${QUAKE_PCM:-none}"	# no sound yet: QUAKE_PCM=default switches it on
+[ "$1" = standing ] && { shift; LAYOUT=standing; ARGS="$ARGS -portrait"; }
+
+[ -r "$DIR/id1/pak0.pak" ] || { echo "$DIR/id1/pak0.pak is missing (the shareware episode's file)"; exit 1; }
+[ -c /dev/dri/renderD128 ] || { echo "no /dev/dri/renderD128: kernel #276 or later is needed"; exit 1; }
+[ -e "$DIR/id1/config.cfg" ] || cp "$DIR/id1/first.cfg" "$DIR/id1/config.cfg"
+# the keys for this position only when it changed, so that keys changed in the game's menu stay
+if [ "$(cat "$DIR/id1/layout" 2>/dev/null)" != $LAYOUT ]; then
+	ARGS="$ARGS +exec $LAYOUT.cfg"
+	echo $LAYOUT > "$DIR/id1/layout"
+fi
+
+BLINK=/sys/class/graphics/fbcon/cursor_blink
+SHELLPID=$(cat /run/fbshell.pid 2>/dev/null)
+[ "$(cat "/proc/$SHELLPID/comm" 2>/dev/null)" = fbshell ] || SHELLPID=
+GAME=
+back() {
+	trap - EXIT
+	if [ -n "$GAME" ]; then	# it has to let go of the keypad before p1ikbd can have it
+		kill "$GAME" 2>/dev/null
+		( sleep 3; kill -KILL "$GAME" ) 2>/dev/null &
+		wait "$GAME"
+	fi
+	echo 1 > "$BLINK" 2>/dev/null
+	[ -n "$KBD" ] && setsid "$KBD" </dev/null >/dev/null 2>&1
+	KBD=
+	[ -n "$SHELLPID" ] && kill -CONT "$SHELLPID"
+}
+trap back EXIT
+trap 'exit 1' HUP INT TERM
+
+[ -n "$SHELLPID" ] && kill -STOP "$SHELLPID"
+KBD=$(command -v p1ikbd) && killall p1ikbd 2>/dev/null || KBD=
+echo 0 > "$BLINK" 2>/dev/null
+"$BIN" -basedir "$DIR" -mem 24 -noconinput $ARGS "$@" </dev/null >"$LOG" 2>&1 &
+GAME=$!
+wait "$GAME"
+rc=$?
+GAME=
+[ "$rc" = 0 ] || { back; echo "Quake ended with $rc:"; tail -5 "$LOG"; }
+exit "$rc"

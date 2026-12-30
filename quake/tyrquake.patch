@@ -1,0 +1,28 @@
+diff --git a/common/gl_rsurf.c b/common/gl_rsurf.c
+index 106a2ba..7943893 100644
+--- a/common/gl_rsurf.c
++++ b/common/gl_rsurf.c
+@@ -1446,7 +1446,8 @@ DrawSkyLayers(triangle_buffer_t *buffer, materialchain_t *materialchain, texture
+     subdivisions = qclamp((int)r_sky_quality.value, 1, MAX_SKY_QUALITY);
+     ds = 1.0f / subdivisions;
+ 
+-    vec3_t *baseverts = alloca((subdivisions + 1) * sizeof(vec3_t));
++    /* one more: the far edge is stored after the last visible column */
++    vec3_t *baseverts = alloca((subdivisions + 2) * sizeof(vec3_t));
+ 
+     materialchain_t dummy = {
+         .numverts = tribuf_min_verts,
+diff --git a/common/snd_dma.c b/common/snd_dma.c
+index 8e4852b..3f3e8fc 100644
+--- a/common/snd_dma.c
++++ b/common/snd_dma.c
+@@ -279,6 +279,9 @@ S_Init(void)
+ void
+ S_ClearOverflow()
+ {
++    if (!known_sfx)
++        return; /* -nosound */
++
+     S_StopAllSounds(true);
+     struct known_sfx *known = known_sfx->overflow;
+ 

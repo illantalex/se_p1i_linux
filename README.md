@@ -52,6 +52,8 @@ panel itself, so it relies on starting from Symbian.
 | `bgwtool.c` | WLAN (Philips BGW200 on SPI1) from user space, the reference for the kernel driver: firmware boot, Init, scan, connect, WPA2; built on its own, used by `rootfs/root/wlanboot.sh`; not usable while the `bgw200` driver has the module |
 | `mbx2d/` | Tests of the graphics core's 2D part (fill and copy) from user space, with a simulated chip for the PC; built on its own, see NOTES-powervr-mbx.md |
 | `mbx3d/` | The same for the 3D part: triangles and a cube with textures, also on the display; with `-DDRM` through the kernel driver, with tests of the driver |
+| `gles/` | OpenGL ES 1.1 and EGL on the kernel driver, with tests on the PC and demos |
+| `quake/` | Quake (TyrQuake) on `gles/` and the floating point unit; the game's data is not included |
 | `initramfs-init.sh` | `/init`: switches to a Linux root on the Memory Stick (partition 2) if there is one, else runs the BusyBox system |
 | `mkdebian.sh` | Builds a minimal Debian armel root (sysvinit) as a tarball, on the PC |
 | `docker-build.sh`, `docker/` | The same builds in a container: only Docker needed on the PC |

@@ -292,6 +292,19 @@ Debian armel does not use it by itself. Programs built with `-mfloat-abi=softfp 
 libraries. The library here gains only 0 to 8 % (`make OPT="-O2 -mfloat-abi=softfp -mfpu=vfp"`), because its usual way is in
 integers; that is still about twice as fast as its floating point way with the VFP, which fog, point lights and shine take.
 
+### Quake
+
+`quake/` is TyrQuake on this library, built for the floating point unit. The first demo runs at 17.8 frames/s at 320x240
+(`timedemo demo1`, 969 frames, without sound). The processor is busy about 90 % of the time, so the core is not the limit:
+
+| Work | Share of the processor time |
+|---|---|
+| moving and clipping corners in the library | 32 % |
+| calls to the kernel driver | 13 % |
+| copying and clearing memory | 10 % |
+| storing changed textures (light, water) | 5 % |
+| the rest, mostly the game | 40 % |
+
 ## 10. Sources
 
 - The way Symbian's own driver, 2D and OpenGL ES libraries use the registers; nothing of them is included here.
@@ -300,4 +313,4 @@ integers; that is still about twice as fast as its floating point way with the V
 - The kernel half of the Nokia N800/N810 driver (GPL, 2010), with register names, at Software Heritage: origin
   `https://gitorious.org/mbx-n8x0/mbx-n8x0-modules.git`.
 
-Open: PVRTC and logic operations on the core; a real program.
+Open: PVRTC and logic operations on the core; faster corners in the library; Quake's sound.
