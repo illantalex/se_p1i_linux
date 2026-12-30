@@ -313,4 +313,4 @@ integers; that is still about twice as fast as its floating point way with the V
 - The kernel half of the Nokia N800/N810 driver (GPL, 2010), with register names, at Software Heritage: origin
   `https://gitorious.org/mbx-n8x0/mbx-n8x0-modules.git`.
 
-Open: PVRTC and logic operations on the core; faster corners in the library; Quake's sound.
+Open: PVRTC and logic operations on the core; faster corners in the library.

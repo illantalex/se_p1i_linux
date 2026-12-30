@@ -8,6 +8,7 @@
  */
 #include <dlfcn.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,7 +31,7 @@ static int (*pcm_drop)(snd_pcm_t *pcm);
 static int (*pcm_close)(snd_pcm_t *pcm);
 static const char *(*pcm_strerror)(int err);
 
-#define FRAMES 512		/* in one write: 23 ms at 22050 Hz */
+#define FRAMES 256		/* in one write: 23 ms at 11025 Hz */
 
 static dma_t the_shm;
 static snd_pcm_t *pcm;
@@ -38,13 +39,15 @@ static pthread_t thread;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile int running;
 static int read_index;		/* samples */
+static int played;		/* frames */
+static int dropouts, late;	/* the device ran dry; the game had not mixed in time */
 
 static void *
 SND_Thread(void *unused)
 {
     int16_t out[FRAMES * 2];
     const int count = FRAMES * the_shm.channels;
-    int i, errors = 0;
+    int i, ahead, errors = 0;
     long n;
 
     while (running) {
@@ -56,14 +59,19 @@ SND_Thread(void *unused)
 
 	    for (i = 0; i < count; i++)
 		out[i] = in[(read_index + i) & (the_shm.samples - 1)];
+	    ahead = (paintedtime * the_shm.channels - read_index) & (the_shm.samples - 1);
+	    late += ahead < count || ahead > the_shm.samples / 2;
 	    read_index = (read_index + count) & (the_shm.samples - 1);
+	    played += FRAMES;
 	}
 	pthread_mutex_unlock(&lock);
 	n = pcm_writei(pcm, out, FRAMES);
 	if (n >= 0) {
 	    errors = 0;
-	} else if (pcm_recover(pcm, (int)n, 1) < 0 || ++errors > 20) {
-	    break;		/* the device is gone: the game goes on without sound */
+	} else {
+	    dropouts++;
+	    if (pcm_recover(pcm, (int)n, 1) < 0 || ++errors > 20)
+		break;		/* the device is gone: the game goes on without sound */
 	}
     }
     running = 0;
@@ -106,7 +114,7 @@ SNDDMA_Init(void)
     /* also without sound: S_InitRamp() reads the rate */
     shm = &the_shm;
     memset(shm, 0, sizeof(*shm));
-    shm->speed = 22050;
+    shm->speed = 11025;		/* as the game's sounds: making them 22050 Hz takes 17 s at the start */
     i = COM_CheckParm("-sndspeed");
     if (i && i < com_argc - 1)
 	shm->speed = atoi(com_argv[i + 1]);
@@ -136,7 +144,7 @@ SNDDMA_Init(void)
     }
     shm->buffer = Hunk_AllocName(shm->samples * 2, "shm->buffer");
     memset(shm->buffer, 0, shm->samples * 2);
-    read_index = 0;
+    read_index = played = 0;
     snd_blocked = 0;
     running = 1;
     if (pthread_create(&thread, NULL, SND_Thread, NULL)) {
@@ -144,6 +152,8 @@ SNDDMA_Init(void)
 	pcm_close(pcm);
 	return false;
     }
+    /* the game keeps the processor busy; without the right to do this it only stutters sooner */
+    pthread_setschedparam(thread, SCHED_FIFO, &(struct sched_param){ .sched_priority = 10 });
     Con_Printf("Sound: %s, %d Hz\n", name, shm->speed);
     return true;
 }
@@ -151,9 +161,8 @@ SNDDMA_Init(void)
 int
 SNDDMA_GetDMAPos(void)
 {
-    pthread_mutex_lock(&lock);
+    /* TyrQuake asks for this between SNDDMA_LockBuffer() and SNDDMA_UnlockBuffer(): the lock is held */
     shm->samplepos = read_index;
-    pthread_mutex_unlock(&lock);
     return shm->samplepos;
 }
 
@@ -167,6 +176,7 @@ SNDDMA_Shutdown(void)
     pcm_drop(pcm);
     pcm_close(pcm);
     pcm = NULL;
+    Sys_Printf("Sound: %d s played, %d dropouts, %d times late\n", played / the_shm.speed, dropouts, late);
 }
 
 void SNDDMA_Submit(void) {}

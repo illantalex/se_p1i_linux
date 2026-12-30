@@ -40,7 +40,8 @@ runs.
 | menu | Back | the same |
 | leave the game | power key | the same |
 
-`quake-p1i` starts without sound for now; `QUAKE_PCM=default quake-p1i` or another ALSA name (`btheadphones`) switches it on.
+`quake-p1i` starts without sound. `QUAKE_PCM=default quake-p1i` switches it on, at the phone's volume and on its output, so set both
+before; other ALSA names, such as `btheadphones`, are not tried yet. It plays at 11025 Hz, the rate of nearly all of the game's sounds.
 
 Quake keeps its settings and saved games in `~/.tyrquake/id1/`.
 

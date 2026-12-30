@@ -8,7 +8,7 @@ DIR=${QUAKE_DIR:-/media/card/games/quake}
 BIN=${QUAKE_BIN:-/usr/local/bin/quake}
 LOG=${QUAKE_LOG:-/tmp/quake.log}
 LAYOUT=lying
-ARGS="-pcm ${QUAKE_PCM:-none}"	# no sound yet: QUAKE_PCM=default switches it on
+ARGS="-pcm ${QUAKE_PCM:-none}"	# silent; QUAKE_PCM=default switches the sound on
 [ "$1" = standing ] && { shift; LAYOUT=standing; ARGS="$ARGS -portrait"; }
 
 [ -r "$DIR/id1/pak0.pak" ] || { echo "$DIR/id1/pak0.pak is missing (the shareware episode's file)"; exit 1; }

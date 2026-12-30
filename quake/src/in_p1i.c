@@ -3,11 +3,13 @@
  * TyrQuake's keys and touchscreen on the P1i, from /dev/input (evdev).
  *
  * The keypad, the jog dial and the touchscreen are taken for the game alone (EVIOCGRAB), so that a
- * shell in the background does not see the keys. The power key ends the game.
+ * shell in the background does not see the keys. The power key ends the game, and so does SIGTERM,
+ * which quake-p1i sends.
  * Moving a finger on the touchscreen looks around, like a mouse; in the menus the keys do.
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <linux/input.h>
 #include <stdio.h>
 #include <string.h>
@@ -33,6 +35,13 @@ static cvar_t touch_tap = { "touch_tap", "1", CVAR_CONFIG };	/* a short touch is
 #define MAXDEV 8
 static int devs[MAXDEV];
 static int ndevs;
+static volatile sig_atomic_t ended;
+
+static void
+IN_Ended(int sig)
+{
+    ended = 1;
+}
 
 static float look_x, look_y;
 static struct {
@@ -135,6 +144,8 @@ IN_P1i_Events(void)
     struct input_event ev[32];
     int i, k, n;
 
+    if (ended)
+	Sys_Quit();
     if (touch.tap_until && Sys_DoubleTime() >= touch.tap_until) {
 	touch.tap_until = 0;
 	Key_Event(K_MOUSE1, false);
@@ -165,6 +176,7 @@ IN_Init(void)
     char path[32];
     int i, fd;
 
+    signal(SIGTERM, IN_Ended);
     if (COM_CheckParm("-noinput"))
 	return;
     for (i = 0; i < MAXDEV; i++) {
