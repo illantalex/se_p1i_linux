@@ -51,7 +51,7 @@ panel itself, so it relies on starting from Symbian.
 | `btsco.c` | Opens a call link to Bluetooth headphones and holds it, for `p1i-bt call`; built on its own, goes to `/usr/local/sbin` |
 | `bgwtool.c` | WLAN (Philips BGW200 on SPI1) from user space, the reference for the kernel driver: firmware boot, Init, scan, connect, WPA2; built on its own, used by `rootfs/root/wlanboot.sh`; not usable while the `bgw200` driver has the module |
 | `mbx2d/` | Tests of the graphics core's 2D part (fill and copy) from user space, with a simulated chip for the PC; built on its own, see NOTES-powervr-mbx.md |
-| `mbx3d/` | The same for the 3D part: background and one triangle |
+| `mbx3d/` | The same for the 3D part: a triangle, still or turning, also on the display |
 | `initramfs-init.sh` | `/init`: switches to a Linux root on the Memory Stick (partition 2) if there is one, else runs the BusyBox system |
 | `mkdebian.sh` | Builds a minimal Debian armel root (sysvinit) as a tarball, on the PC |
 | `docker-build.sh`, `docker/` | The same builds in a container: only Docker needed on the PC |

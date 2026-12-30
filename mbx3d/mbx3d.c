@@ -2,7 +2,8 @@
 /*
  * mbx3d -- first test of the 3D part of the PowerVR MBX Lite of the PNX4008 (Sony Ericsson P1i).
  *
- * The chip draws into a buffer of this program (240x320, 32 bpp) and the CPU checks the picture.
+ * The chip draws into a buffer of this program (240x320, 32 bpp) and the CPU checks the picture;
+ * only `screen` draws into the visible framebuffer, and puts the old picture back at the end.
  * The chip's memory unit (MMU) maps only this program's pages; every other address the chip can
  * form leads to one guard page, which is checked too. This core has no vertex processor: the
  * corners go in as finished screen coordinates.
@@ -11,6 +12,8 @@
  *   mbx3d clear   one frame with only the background, a triangle larger than the screen
  *   mbx3d flat    background and a triangle of one colour
  *   mbx3d tri     background and a triangle with a red, a green and a blue corner
+ *   mbx3d turn    300 frames in a row, the triangle turning; every 30th picture is checked
+ *   mbx3d screen  the turning triangle on the display for 40 s, or until the display goes off
  *
  * -o FILE writes the picture (240 x 320 words). The clock is switched on here and off again on
  * every way out. Run with swap off and the card unmounted (mbx3d.sh does that).
@@ -60,6 +63,19 @@ typedef uint32_t u32;
 #define W	240
 #define H	320
 #define STRIDE	1024
+
+#define FB_PHYS		0x81000000u
+#define DUM_PHYS	0x400bc000u	/* display controller */
+#define DUM_STAT	0x08
+#define DUM_BUSY	0x40000000u
+#define DUM_DIRTY	0x20		/* a bit for 10 lines */
+#define DUMCH_PHYS	0x400b8000u	/* its 32 channels, 0x100 apart */
+#define CH_CONF(i)	((i) * 0x100 + 0x08)
+#define CH_CTRL(i)	((i) * 0x100 + 0x10)
+#ifndef SCREEN_S
+#define SCREEN_S	40		/* seconds */
+#endif
+#define VA_SCREEN	0x00580000u	/* where the chip sees the framebuffer, in `screen` only */
 #define COLS	(W / 8)			/* tiles of 8 x 16 pixels */
 #define ROWS	(H / 16)
 
@@ -84,6 +100,10 @@ static const struct area { const char *name; u32 va, pages; } area[NAREA] = {
 static volatile u32 *mem;
 static u32 phys[NPG];
 static int clk_is_on;
+static int screen;			/* draw into the framebuffer */
+static int quiet;			/* do not report every step */
+static double spent;			/* us the last wait_for() took */
+static u32 before[STRIDE * H / 4];	/* the shell's picture */
 #define PAGE_OF(p)	(mem + (p) * PG / 4)
 #define PT		PAGE_OF(P_PT)
 #define GPT		PAGE_OF(P_GPT)
@@ -108,8 +128,24 @@ static double now(void)
 
 static u32 fbits(float f) { u32 u; memcpy(&u, &f, 4); return u; }
 
+static u32 picture_va(void) { return screen ? VA_SCREEN : area[A_PIC].va; }
+
 #ifndef SIM
-static volatile u32 *core, *ta_data, *ta_end, *clk;
+static volatile u32 *core, *ta_data, *ta_end, *clk, *fbmem, *dum, *dumch;
+static u32 dum_rd(u32 r) { return dum[r / 4]; }
+static u32 dumch_rd(u32 r) { return dumch[r / 4]; }
+static void dumch_wr(u32 r, u32 v) { dumch[r / 4] = v; }
+static int display_on(void)
+{
+	int fd = open("/sys/class/backlight/backlight/bl_power", O_RDONLY);
+	char c = '?';
+
+	if (fd < 0 || read(fd, &c, 1) != 1)
+		c = '?';
+	if (fd >= 0)
+		close(fd);
+	return c == '0';
+}
 static u32 rd(u32 r) { return core[r / 4]; }
 static void wr(u32 r, u32 v) { core[r / 4] = v; }
 static void data_wr(u32 v) { *ta_data = v; }
@@ -206,10 +242,19 @@ static void map_all(void)
 	ta_data = mmap(NULL, PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, CORE_PHYS + TA_DATA);
 	ta_end = mmap(NULL, PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, CORE_PHYS + TA_END);
 	clk = mmap(NULL, PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, CLK_PHYS);
+	if (screen) {
+		fbmem = mmap(NULL, STRIDE * H, PROT_READ | PROT_WRITE, MAP_SHARED, fd, FB_PHYS);
+		dum = mmap(NULL, PG, PROT_READ, MAP_SHARED, fd, DUM_PHYS);
+		dumch = mmap(NULL, 2 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, DUMCH_PHYS);
+		if (fbmem == MAP_FAILED || dum == MAP_FAILED || dumch == MAP_FAILED)
+			die("mmap of the display");
+	}
 	if (core == MAP_FAILED || ta_data == MAP_FAILED || ta_end == MAP_FAILED || clk == MAP_FAILED)
 		die("mmap of the registers");
 }
 #endif
+
+static volatile u32 *picture(void) { return screen ? fbmem : at(A_PIC); }
 
 static u32 pattern(u32 i) { return 0x00a50000u ^ (i * 0x01000193u); }
 
@@ -237,7 +282,7 @@ static void prepare(void)
 	/* the background object: the picture as it was, for pixels nothing covers */
 	pb[0] = 0xe0000000;
 	pb[1] = 0xa8800000 | 0x18000 | (stride_px & 8 ? 1 : 0);
-	pb[2] = 0x0e000000 | (stride_px >> 4) << 18 | area[A_PIC].va >> 7;
+	pb[2] = 0x0e000000 | (stride_px >> 4) << 18 | picture_va() >> 7;
 	pb[3] = 0xd6887610;
 	pb[4] = 0x22220e80;
 	pb[7] = fbits(2 * W);
@@ -272,7 +317,9 @@ static u32 wait_for(const char *what, u32 all, unsigned ms)
 			die("no answer");
 		}
 	}
-	printf("%s: status %08x after %.0f us\n", what, st, now() - t0);
+	spent = now() - t0;
+	if (!quiet)
+		printf("%s: status %08x after %.0f us\n", what, st, spent);
 	wr(IRQ_CLEAR, all);
 	return st;
 }
@@ -305,6 +352,8 @@ static void core_start(void)
 	for (a = 0; a < NAREA; a++)
 		for (i = 0; i < area[a].pages; i++)
 			PT[area[a].va / PG % 1024 + i] = phys[first_page(a) + i];
+	for (i = 0; screen && i < STRIDE * H / PG; i++)
+		PT[VA_SCREEN / PG % 1024 + i] = FB_PHYS + i * PG;
 	for (i = 0; i < 1024; i++)	/* (reading back also empties the write buffer) */
 		if (GPT[i] != phys[P_GUARD])
 			die("page table");
@@ -388,6 +437,11 @@ static void frame(u32 back, const struct corner *tri, u32 isp)
 	u32 cfg = ((COLS - 1) << 19 & 0x7f00000) | (ROWS - 1) << 10 | 0xe1, i;
 	double t0;
 
+	words_sent = 0;
+	for (i = 0; i < COLS * ROWS; i++) {	/* empty tiles */
+		at(A_TILES1)[i * 2] = 0x22000000;
+		at(A_TILES1)[i * 2 + 1] = 0;
+	}
 	/* sort into tiles */
 	wr(IRQ_CLEAR, 0xffff);
 	wr(0x840, area[A_TAIL].va);
@@ -412,9 +466,10 @@ static void frame(u32 back, const struct corner *tri, u32 isp)
 	if (tri)
 		triangle(tri, isp, 0);
 	put(0xf0000000);
-	printf("%u words sent in %.0f us\n", words_sent, now() - t0);
+	if (!quiet)
+		printf("%u words sent in %.0f us\n", words_sent, now() - t0);
 	wait_for("tiles", ST_TA_DONE, 500);
-	for (i = 0; i < 4; i++)
+	for (i = 0; !quiet && i < 4; i++)
 		printf("  tile %u: %08x %08x\n", i * 199, at(A_TILES1)[i * 398], at(A_TILES1)[i * 398 + 1]);
 
 	/* render */
@@ -436,7 +491,7 @@ static void frame(u32 back, const struct corner *tri, u32 isp)
 	wr(0x650, 6);			/* 8888 */
 	wr(0x654, (W - 1) << 16);
 	wr(0x658, (H - 1) << 16);
-	wr(0x65c, area[A_PIC].va);
+	wr(0x65c, picture_va());
 	wr(0x660, STRIDE / 4);
 	wr(0x674, 0);
 	wr(0x6d0, 1);
@@ -465,39 +520,52 @@ static int guard_check(void)
 
 static int channel(u32 c, int n) { return c >> (n * 8) & 255; }
 
+/* in 1/65536, without floating point in the loops: the CPU has none and would take seconds */
 static int check(u32 back, const struct corner *t)
 {
-	volatile u32 *pic = at(A_PIC);
+	volatile u32 *pic = picture();
 	u32 x, y, in = 0, in_ok = 0, out = 0, out_ok = 0, edge = 0, untouched = 0, pad = 0, shown = 0;
-	int worst = 0, n;
-	double area2 = 0;
+	int32_t row[3] = { 0 }, right[3] = { 0 }, down[3] = { 0 }, d[3];	/* distance from an edge */
+	int64_t share[3][3] = { { 0 } };	/* of a corner's colour, for a distance of 1 */
+	int worst = 0, n, k;
 
-	if (t)
-		area2 = (double)(t[1].x - t[0].x) * (t[2].y - t[0].y) -
-			(double)(t[2].x - t[0].x) * (t[1].y - t[0].y);
-	for (y = 0; y < H; y++)
+	if (t) {
+		double area2 = (double)(t[1].x - t[0].x) * (t[2].y - t[0].y) -
+			       (double)(t[2].x - t[0].x) * (t[1].y - t[0].y);
+
+		for (k = 0; k < 3; k++) {	/* edge k is opposite of corner k; inside is positive */
+			const struct corner *p = &t[(k + 1) % 3], *q = &t[(k + 2) % 3];
+			double len = hypot(q->x - p->x, q->y - p->y) * (area2 < 0 ? -1 : 1);
+
+			right[k] = lround(-(q->y - p->y) / len * 65536);
+			down[k] = lround((q->x - p->x) / len * 65536);
+			row[k] = lround(((q->x - p->x) * (0.5 - p->y) - (q->y - p->y) * (0.5 - p->x)) /
+					len * 65536);
+			for (n = 0; n < 3; n++)
+				share[k][n] = llround(len / area2 * channel(t[k].colour, n) * 65536);
+		}
+	}
+	for (y = 0; y < H; y++) {
+		memcpy(d, row, sizeof(d));
+		for (k = 0; k < 3; k++)
+			row[k] += down[k];
 		for (x = 0; x < STRIDE / 4; x++) {
 			u32 i = y * STRIDE / 4 + x, v = pic[i];
-			double b[3], near = 1e9;
-			int inside = t != NULL, k, err = 0;
+			int inside = t != NULL, close = 0, err = 0;
+			int32_t e[3];
 
 			if (x >= W) {
-				pad += v != pattern(i);
+				pad += v != (screen ? before[i] : pattern(i));
 				continue;
 			}
 			untouched += v == pattern(i);
 			for (k = 0; t && k < 3; k++) {
-				const struct corner *p = &t[(k + 1) % 3], *q = &t[(k + 2) % 3];
-				double e = (q->x - p->x) * (y + 0.5 - p->y) - (q->y - p->y) * (x + 0.5 - p->x);
-				double d = fabs(e) / hypot(q->x - p->x, q->y - p->y);
-
-				b[k] = e / area2;
-				if (b[k] < 0)
-					inside = 0;
-				if (d < near)
-					near = d;
+				e[k] = d[k];
+				d[k] += right[k];
+				inside &= e[k] >= 0;
+				close |= e[k] > -65536 && e[k] < 65536;
 			}
-			if (t && near < 1.0) {	/* either side is right */
+			if (close) {	/* within a pixel of an edge (or its extension) either is right */
 				edge++;
 				continue;
 			}
@@ -511,12 +579,12 @@ static int check(u32 back, const struct corner *t)
 			}
 			in++;
 			for (n = 0; n < 3; n++) {
-				double want = b[0] * channel(t[0].colour, n) + b[1] * channel(t[1].colour, n) +
-					      b[2] * channel(t[2].colour, n);
-				int e = (int)lround(fabs(channel(v, n) - want));
+				int want = (e[0] * share[0][n] + e[1] * share[1][n] + e[2] * share[2][n] +
+					    (1ll << 31)) >> 32;
+				int diff = abs(channel(v, n) - want);
 
-				if (e > err)
-					err = e;
+				if (diff > err)
+					err = diff;
 			}
 			if (err > worst)
 				worst = err;
@@ -525,11 +593,95 @@ static int check(u32 back, const struct corner *t)
 			else if (shown++ < 6)
 				printf("  x %u y %u: %08x inside\n", x, y, v);
 		}
+	}
 	printf("background: %u of %u right; triangle: %u of %u right (largest difference %d of 255)\n",
 	       out_ok, out, in_ok, in, worst);
 	printf("%u pixels at an edge not judged; %u untouched; %u changed right of the picture\n",
 	       edge, untouched, pad);
 	return in_ok != in || out_ok != out || pad;
+}
+
+/* ----------------------------------------------------------------- many frames */
+
+static void corners(struct corner *c, double angle)
+{
+	static const u32 colour[3] = { 0xffff0000, 0xff00ff00, 0xff0000ff };
+	int i;
+
+	for (i = 0; i < 3; i++) {
+		double a = angle + i * 2 * M_PI / 3;
+
+		c[i].x = 120 + 105 * sin(a);
+		c[i].y = 160 - 105 * cos(a);
+		c[i].colour = colour[i];
+	}
+}
+
+static void wait_display(void)
+{
+	double t0 = now();
+
+	while (dum_rd(DUM_DIRTY) || dum_rd(DUM_STAT) & DUM_BUSY)
+		if (now() - t0 > 500000)
+			die("the display controller stays busy");
+}
+
+static int turn(u32 back, u32 isp)
+{
+	double t0 = now(), t, t_end, sum_frame = 0, sum_render = 0, sum_show = 0, most = 0;
+	unsigned n, looks = 0, frames = screen ? 100000 : 300;
+	struct corner c[3];
+	int bad = 0;
+	u32 i;
+
+	if (screen)
+		for (i = 0; i < 32; i++)
+			if ((dumch_rd(CH_CONF(i)) & 0xffff) != 0xa026)
+				die("the display does not refresh itself");
+	for (n = 0; n < frames; n++) {
+		t = now();
+		if (screen && t - t0 > SCREEN_S * 1e6)
+			break;
+		if (screen && !display_on()) {
+			printf("the display went off\n");
+			break;
+		}
+		/* a quarter turn a second on the display, 7 degrees a frame otherwise */
+		corners(c, screen ? (t - t0) / 1e6 * M_PI / 2 : n * 7 * M_PI / 180);
+		if (screen)
+			wait_display();
+		t = now();
+		frame(back, c, isp);
+		quiet = 1;
+		t_end = now();
+		sum_frame += t_end - t;
+		sum_render += spent;
+		if (t_end - t > most && n)
+			most = t_end - t;
+		if (screen) {
+			/* the display controller does not notice the chip's writes */
+			for (i = n ? 5 : 0; i < (n ? 27 : 32); i++)
+				dumch_wr(CH_CTRL(i), 1);
+			wait_display();
+			sum_show += now() - t_end;
+		} else if (n % 30 == 29) {
+			looks++;
+			bad |= check(back, c);
+		}
+	}
+	quiet = 0;
+	if (!n)
+		return 1;
+	t = now() - t0;
+	printf("%u frames in %.1f s; a frame %.0f us (longest %.0f), of that render %.0f us\n",
+	       n, t / 1e6, sum_frame / n, most, sum_render / n);
+	if (screen) {
+		printf("%.1f frames/s; to the display %.0f us\n", n / (t / 1e6), sum_show / n);
+		bad |= check(back, c);
+	} else {
+		printf("%u pictures checked\n", looks);
+	}
+	return bad;
 }
 
 int main(int argc, char **argv)
@@ -545,11 +697,13 @@ int main(int argc, char **argv)
 	int bad = 0, y;
 
 	setvbuf(stdout, NULL, _IONBF, 0);
-	if ((strcmp(mode, "start") && strcmp(mode, "clear") && strcmp(mode, "flat") && strcmp(mode, "tri")) ||
+	if ((strcmp(mode, "start") && strcmp(mode, "clear") && strcmp(mode, "flat") && strcmp(mode, "tri") &&
+	     strcmp(mode, "turn") && strcmp(mode, "screen")) ||
 	    (argc != 2 && !file)) {
-		fprintf(stderr, "usage: mbx3d start|clear|flat|tri [-o FILE]\n");
+		fprintf(stderr, "usage: mbx3d start|clear|flat|tri|turn|screen [-o FILE]\n");
 		return 2;
 	}
+	screen = !strcmp(mode, "screen");
 	map_all();
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
@@ -559,9 +713,15 @@ int main(int argc, char **argv)
 	signal(SIGPIPE, on_signal);
 	if (clk_rd())
 		die("the clock is already on: somebody else uses the chip");
+	if (screen && !display_on())
+		die("the display is off");
+	for (i = 0; screen && i < STRIDE * H / 4; i++)
+		before[i] = fbmem[i];
 	prepare();
 	core_start();
-	if (strcmp(mode, "start")) {
+	if (screen || !strcmp(mode, "turn")) {
+		bad |= turn(back, isp | 0x400000);
+	} else if (strcmp(mode, "start")) {
 		if (!strcmp(mode, "flat"))
 			t = flat;
 		if (!strcmp(mode, "tri")) {
@@ -594,12 +754,14 @@ int main(int argc, char **argv)
 			u32 line[W];
 
 			for (i = 0; i < W; i++)
-				line[i] = at(A_PIC)[y * STRIDE / 4 + i];
+				line[i] = picture()[y * STRIDE / 4 + i];
 			fwrite(line, 4, W, f);
 		}
 		if (f)
 			fclose(f);
 	}
+	for (i = 0; screen && i < STRIDE * H / 4; i++)
+		fbmem[i] = before[i];
 	printf("clock after: %08x\n%s\n", clk_rd(), bad ? "RESULT: NOT RIGHT" : "RESULT: OK");
 	return bad;
 }

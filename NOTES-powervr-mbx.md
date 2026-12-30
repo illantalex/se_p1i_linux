@@ -1,7 +1,7 @@
 # The PowerVR MBX Lite graphics core of the P1i
 
 Work of 2026-12-30 with kernel #271, all from user space through `/dev/mem`; there is no kernel driver yet. The 2D part
-fills and copies correctly under Linux, and the 3D part draws its first triangles.
+fills and copies correctly under Linux, and the 3D part shows a turning triangle on the display at 57 frames/s.
 
 ## 1. The core
 
@@ -81,8 +81,9 @@ itself when the CPU writes them, **does not notice the chip's writes**: its dirt
 while a write by the CPU set its bit within 0.1 ms.
 
 So the lines have to be marked by hand: 1 to 0x400B8010 + 0x100 for each 10 lines. That set exactly the 12 bits of a
-rectangle of 120 lines, the transfer took about 20 ms, and the rectangle was on the panel. By that one measurement a whole
-screen would take about 50 ms, so the panel rather than the drawing limits animation.
+rectangle of 120 lines, and the rectangle was on the panel. In the 3D test 220 lines took 12.5 to 13 ms from the marks until
+0x400BC020 was 0 and bit 30 of 0x400BC008 clear, so a whole screen takes a little under 20 ms. That, and not the drawing,
+limits animation.
 
 ## 6. The test program
 
@@ -154,12 +155,22 @@ After the last corner comes a 1 to +0xc00000. The background is a triangle large
 Before the render each frame took about 0.6 ms: 42 words in 0.5 ms (the test asks for the queue's level before every word) and
 0.06 ms until the tiles were sorted. The guard page was untouched.
 
+Many frames in a row (`turn`, 300 frames in the program's own memory, every 30th picture checked, all right): 4.0 ms per frame,
+2.8 ms of it the render. The core gives the scene memory back by itself after each render; it went through all 256 pages and
+used them again. Only the tile table, the tail and the context areas are set back for each frame.
+
+On the display (`screen`, straight into the framebuffer, each frame started when the transfer of the one before had ended): 2270
+frames in 40 s, 57 frames/s. The last picture was right except for 8 x 8 pixels in the bottom left corner: the cursor of the
+kernel's text console, which blinks under the shell. `mbx3d.sh` now stops the cursor during a run; after that all pixels were
+right.
+
 ### The test program
 
-`mbx3d/mbx3d.c`, started with `mbx3d/mbx3d.sh start|clear|flat|tri`, with the same protection as the 2D test. It draws only into
-its own memory. `sim3d.h` is the simulated chip for the PC.
+`mbx3d/mbx3d.c`, started with `mbx3d/mbx3d.sh start|clear|flat|tri|turn|screen`, with the same protection as the 2D test. Only
+`screen` draws into the visible framebuffer, for 40 s or until the display goes off, and puts the old picture back. `sim3d.h`
+is the simulated chip for the PC.
 
-Not tried: depth buffer, textures, blending, several frames in a row, drawing into the visible framebuffer.
+Not tried: depth buffer, textures, blending.
 
 ## 8. Sources
 
