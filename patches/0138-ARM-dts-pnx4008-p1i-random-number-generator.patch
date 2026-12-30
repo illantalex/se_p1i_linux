@@ -1,0 +1,32 @@
+From 9a8febf1329f23862a2a747f710efe3e250958f6 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Wed, 30 Dec 2026 23:29:27 +0100
+Subject: [PATCH 138/138] ARM: dts: pnx4008-p1i: random number generator
+
+The shared registers of the crypto unit and its clock enable.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ arch/arm/boot/dts/pnx4008-p1i.dts | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/arch/arm/boot/dts/pnx4008-p1i.dts b/arch/arm/boot/dts/pnx4008-p1i.dts
+index 729eb43fb..de93ab641 100755
+--- a/arch/arm/boot/dts/pnx4008-p1i.dts
++++ b/arch/arm/boot/dts/pnx4008-p1i.dts
+@@ -527,6 +527,12 @@ audio-dsp@400c0000 {
+ 			headphone-amp-gpios = <&gpio 5 16 GPIO_ACTIVE_HIGH>;
+ 		};
+ 
++		/* the noise source in the crypto unit (Discretix); the clock register is shared */
++		rng@400d2000 {
++			compatible = "nxp,pnx4008-rng";
++			reg = <0x400d2000 0x1000>, <0x400040f8 0x4>;
++		};
++
+ 		/*
+ 		 * PowerVR MBX Lite: registers, the queues for 3D and 2D commands, its clock enable, and
+ 		 * the display update module, which does not notice what this core draws
+-- 
+2.53.0
+

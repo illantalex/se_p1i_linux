@@ -527,6 +527,12 @@
 			headphone-amp-gpios = <&gpio 5 16 GPIO_ACTIVE_HIGH>;
 		};
 
+		/* the noise source in the crypto unit (Discretix); the clock register is shared */
+		rng@400d2000 {
+			compatible = "nxp,pnx4008-rng";
+			reg = <0x400d2000 0x1000>, <0x400040f8 0x4>;
+		};
+
 		/*
 		 * PowerVR MBX Lite: registers, the queues for 3D and 2D commands, its clock enable, and
 		 * the display update module, which does not notice what this core draws

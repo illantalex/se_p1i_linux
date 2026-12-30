@@ -1,0 +1,210 @@
+From be919e428851eb33dbccb9125bab01de1720928a Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Wed, 30 Dec 2026 23:29:27 +0100
+Subject: [PATCH 137/138] hwrng: pnx4008: random number generator of the crypto
+ unit
+
+The crypto unit of the PNX4008 (Discretix) has a noise source: switched on
+with a control register, ready after a status bit, read byte by byte. The
+bytes are raw: 48.6 % of the bits are set and neighbours depend on each other
+a little, about 6 bits of entropy a byte. The driver claims 4, leaves pauses
+between the bytes, and refuses data when one value repeats 9 times.
+
+Tested on the Sony Ericsson P1i, also after STOP mode: the kernel's random
+number generator is ready 1.7 s after the start instead of 13 s.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/char/hw_random/Kconfig       |  14 +++
+ drivers/char/hw_random/Makefile      |   1 +
+ drivers/char/hw_random/pnx4008-rng.c | 141 +++++++++++++++++++++++++++
+ 3 files changed, 156 insertions(+)
+ create mode 100644 drivers/char/hw_random/pnx4008-rng.c
+
+diff --git a/drivers/char/hw_random/Kconfig b/drivers/char/hw_random/Kconfig
+index 3da8e85f8..b6c282c22 100644
+--- a/drivers/char/hw_random/Kconfig
++++ b/drivers/char/hw_random/Kconfig
+@@ -111,6 +111,20 @@ config HW_RANDOM_IPROC_RNG200
+ 
+ 	  If unsure, say Y.
+ 
++config HW_RANDOM_PNX4008
++	tristate "Philips/NXP PNX4008 HW Random Number Generator support"
++	depends on (ARM && OF) || COMPILE_TEST
++	depends on HAS_IOMEM
++	help
++	  This driver provides kernel-side support for the noise source in
++	  the crypto unit of the PNX4008 (Sony Ericsson P1i and other
++	  Symbian phones).
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called pnx4008-rng.
++
++	  If unsure, say N.
++
+ config HW_RANDOM_GEODE
+ 	tristate "AMD Geode HW Random Number Generator support"
+ 	depends on X86_32 && PCI
+diff --git a/drivers/char/hw_random/Makefile b/drivers/char/hw_random/Makefile
+index 3e948cf04..1541efe0e 100644
+--- a/drivers/char/hw_random/Makefile
++++ b/drivers/char/hw_random/Makefile
+@@ -10,6 +10,7 @@ obj-$(CONFIG_HW_RANDOM_INTEL) += intel-rng.o
+ obj-$(CONFIG_HW_RANDOM_AMD) += amd-rng.o
+ obj-$(CONFIG_HW_RANDOM_ATMEL) += atmel-rng.o
+ obj-$(CONFIG_HW_RANDOM_BA431) += ba431-rng.o
++obj-$(CONFIG_HW_RANDOM_PNX4008) += pnx4008-rng.o
+ obj-$(CONFIG_HW_RANDOM_GEODE) += geode-rng.o
+ obj-$(CONFIG_HW_RANDOM_N2RNG) += n2-rng.o
+ n2-rng-y := n2-drv.o n2-asm.o
+diff --git a/drivers/char/hw_random/pnx4008-rng.c b/drivers/char/hw_random/pnx4008-rng.c
+new file mode 100644
+index 000000000..8945ea98d
+--- /dev/null
++++ b/drivers/char/hw_random/pnx4008-rng.c
+@@ -0,0 +1,141 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Random number generator in the crypto unit (Discretix) of the Philips/NXP PNX4008
++ *
++ * The generator gives raw noise, not finished random numbers: in 3 MB read on a Sony Ericsson
++ * P1i 48.6 % of the bits were set, neighbouring bits depended on each other a little, and the
++ * most frequent byte came 3.4 times as often as it should. That is about 6 bits of entropy in
++ * a byte; the quality below claims 4, and the kernel mixes the bytes anyway.
++ */
++
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/hw_random.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++
++/* registers of the unit's shared part */
++#define RNG_DATA		0x340		/* read as a byte */
++#define RNG_CTRL		0x3d4
++#define RNG_CTRL_ON		BIT(0)
++#define RNG_CTRL_RUN		GENMASK(1, 0)
++#define RNG_CTRL_READY		BIT(2)
++
++#define CRYPTO_CLK_ON		BIT(0)		/* of the clock register; other bits are not ours */
++
++#define RNG_SPACING		4		/* reads of the control register before each byte */
++#define RNG_SKIP		16		/* bytes left out after switching on */
++#define RNG_REPEAT_MAX		9		/* equal bytes in a row: 2^-32 at 4 bits a byte */
++
++struct pnx4008_rng {
++	struct hwrng rng;
++	struct device *dev;
++	void __iomem *base;
++	void __iomem *clk;
++	u8 last;
++	unsigned int repeats;
++};
++
++static u8 pnx4008_rng_byte(struct pnx4008_rng *priv)
++{
++	int i;
++
++	/* without a pause neighbouring bytes depend on each other much more */
++	for (i = 0; i < RNG_SPACING; i++)
++		readl(priv->base + RNG_CTRL);
++	return readb(priv->base + RNG_DATA);
++}
++
++/* The core calls this for one reader at a time. */
++static int pnx4008_rng_read(struct hwrng *rng, void *data, size_t max, bool wait)
++{
++	struct pnx4008_rng *priv = container_of(rng, struct pnx4008_rng, rng);
++	u32 clk = readl(priv->clk), val;
++	u8 *buf = data;
++	size_t i;
++	int ret;
++
++	writel(clk | CRYPTO_CLK_ON, priv->clk);
++	writel(RNG_CTRL_ON, priv->base + RNG_CTRL);
++	writel(RNG_CTRL_ON, priv->base + RNG_CTRL);	/* twice, as Symbian does */
++	ret = readl_poll_timeout(priv->base + RNG_CTRL, val, val & RNG_CTRL_READY, 20, 50000);
++	if (ret) {
++		dev_err_ratelimited(priv->dev, "not ready, control %08x\n", val);
++		goto off;
++	}
++
++	for (i = 0; i < RNG_SKIP; i++)
++		pnx4008_rng_byte(priv);
++
++	for (i = 0; i < max; i++) {
++		buf[i] = pnx4008_rng_byte(priv);
++		if (buf[i] != priv->last)
++			priv->repeats = 0;
++		priv->last = buf[i];
++		if (++priv->repeats >= RNG_REPEAT_MAX) {
++			dev_err_ratelimited(priv->dev, "stuck at %02x\n", buf[i]);
++			memzero_explicit(buf, max);
++			ret = -EIO;
++			goto off;
++		}
++	}
++	ret = max;
++off:
++	writel(readl(priv->base + RNG_CTRL) & ~RNG_CTRL_RUN, priv->base + RNG_CTRL);
++	return ret;
++}
++
++static int pnx4008_rng_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct pnx4008_rng *priv;
++	struct resource *res;
++	int ret;
++
++	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++	priv->dev = dev;
++
++	priv->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(priv->base))
++		return PTR_ERR(priv->base);
++	/* one register among others, so it is not claimed */
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
++	if (!res)
++		return -EINVAL;
++	priv->clk = devm_ioremap(dev, res->start, resource_size(res));
++	if (!priv->clk)
++		return -ENOMEM;
++
++	priv->rng.name = "pnx4008";
++	priv->rng.read = pnx4008_rng_read;
++	priv->rng.quality = 512;		/* of 1024: 4 bits a byte */
++
++	ret = devm_hwrng_register(dev, &priv->rng);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot register\n");
++	dev_info(dev, "random number generator\n");
++	return 0;
++}
++
++static const struct of_device_id pnx4008_rng_match[] = {
++	{ .compatible = "nxp,pnx4008-rng" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, pnx4008_rng_match);
++
++static struct platform_driver pnx4008_rng_driver = {
++	.probe = pnx4008_rng_probe,
++	.driver = {
++		.name = "pnx4008-rng",
++		.of_match_table = pnx4008_rng_match,
++	},
++};
++module_platform_driver(pnx4008_rng_driver);
++
++MODULE_DESCRIPTION("Random number generator of the PNX4008's crypto unit");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

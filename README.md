@@ -40,6 +40,7 @@ panel itself, so it relies on starting from Symbian.
 | `patches/` | The kernel changes, 134 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
 | `NOTES-memory-stick-usb.md` | Card reading by DMA, the USB stalls, moving to a bigger card: findings and measurements |
 | `NOTES-powervr-mbx.md` | The PowerVR MBX Lite graphics core: the kernel driver, registers, 2D commands, 3D frames, speed, how it works with the display |
+| `NOTES-crypto-unit.md` | The crypto unit: registers, AES, the random number generator and its driver |
 | `p1i.config` | Kernel config fragment, applied with `KCONFIG_ALLCONFIG` on top of `allnoconfig` |
 | `dts/pnx4008-p1i.dts` | Board device tree (the copy to edit; `build.sh` syncs it into `linux/`) |
 | `dts/pnx4008-p1i-host.dts` | The same with the Fast-Port as USB host only (no switching) |
@@ -50,6 +51,7 @@ panel itself, so it relies on starting from Symbian.
 | `btbgb.c` | Starts the Bluetooth chip (Philips BGB204 on UART7) as `hci0`: reset, baud rate, firmware patch, line discipline, restart when the chip is lost; built on its own. Experimental, see NOTES-modem-audio.md 12.57 to 12.63 |
 | `btsco.c` | Opens a call link to Bluetooth headphones and holds it, for `p1i-bt call`; built on its own, goes to `/usr/local/sbin` |
 | `bgwtool.c` | WLAN (Philips BGW200 on SPI1) from user space, the reference for the kernel driver: firmware boot, Init, scan, connect, WPA2; built on its own, used by `rootfs/root/wlanboot.sh`; not usable while the `bgw200` driver has the module |
+| `p1icrypt/` | Test of the crypto unit from user space: AES, speed, random numbers; with a simulated unit for the PC; built on its own, see NOTES-crypto-unit.md |
 | `mbx2d/` | Tests of the graphics core's 2D part (fill and copy) from user space, with a simulated chip for the PC; built on its own, see NOTES-powervr-mbx.md |
 | `mbx3d/` | The same for the 3D part: triangles and a cube with textures, also on the display; with `-DDRM` through the kernel driver, with tests of the driver |
 | `gles/` | OpenGL ES 1.1 and EGL on the kernel driver, with tests on the PC and demos |
