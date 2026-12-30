@@ -8,7 +8,7 @@ read from Symbian's driver and library; what is marked *tested* was tried on the
 
 | Address | Block | State |
 |---|---|---|
-| `0x400D0000` | public key | not read yet |
+| `0x400D0000` | public key: calculations with numbers of 512 bits | read, not tried |
 | `0x400D1000` | DES: data `0x200`, `0x204`, keys from `0x208`, mode `0x220`, result `0x238`, `0x23C`, status `0x2C0` | not tried |
 | `0x400D2000` | shared part: block control and random numbers | *tested* |
 | `0x400D3000` | hash | not read yet |
@@ -62,3 +62,30 @@ bytes follow each other. `/dev/hwrng` shows the raw bytes; programs should use `
 
 With the driver (kernel #279) the kernel's generator is ready 1.7 s after the start instead of 13 s. `/dev/hwrng`
 gives 1.2 MB/s, 512 KB read through it look like the samples above, and `/dev/urandom` shows none of the unevenness.
+
+## Public key block
+
+Read from Symbian's library, not tried. It calculates with numbers of 512 bits; the library puts RSA and
+Diffie-Hellman with longer numbers together from such pieces. There is no command for elliptic curves.
+
+| Offset | Register |
+|---|---|
+| `0x080`, `0x0C0`, `0x100` | operands, 16 words each |
+| `0x140`-`0x158` | the bits above the 512 of each number |
+| `0x180` | result, 16 words |
+| `0x1C0` | write: command (such as `0x02183E00`, `0x0250BE00`, `0x06090201`); read: bit 31 = ready |
+| `0x1C4` | a length for command `0x06090201` |
+
+It would not make an SSH login faster. Of the 3.0 s that a login over USB takes, the key calculations are about 40 ms;
+the rest is mostly the start of the server's programs. Software, libcrypto on the phone:
+
+| | ms |
+|---|---|
+| X25519: new key, shared secret | 5, 11 |
+| Ed25519: sign, verify | 10, 14 |
+| P-256: sign, verify | 8, 18 |
+| RSA 2048: sign, verify | 324, 9 |
+| loading libcrypto | 124 |
+| starting `sshd-session` | 430 |
+
+Only RSA signatures are slow, and nothing on the phone needs them.
