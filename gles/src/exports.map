@@ -1,0 +1,9 @@
+/* Public ABI of libp1igles.so.1 (= libEGL.so.1 = libGLESv1_CM.so.1). */
+{
+	global:
+		gl[A-Z]*;
+		egl[A-Z]*;
+		p1i_egl_*;
+	local:
+		*;
+};

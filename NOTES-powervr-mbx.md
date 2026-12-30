@@ -244,7 +244,38 @@ Before that the driver ran in an ARM926 kernel under QEMU with the kernel's lock
 with a missing or stuck interrupt, a render that never ends, two programs at once and a killed one. Those faults have not been
 provoked on the phone.
 
-## 9. Sources
+## 9. The OpenGL ES library
+
+`gles/` is OpenGL ES 1.1 and EGL for this driver, made from n72-gles; what is different is in `gles/README.md`. What the core
+showed while it was tried (2026-12-30, kernel #276, 43 pictures compared with the PC's):
+
+- **Right on the core**: strips, fans, all blending factors, alpha test, all depth functions, ARGB 8888/4444/1555, RGB 565, L 8,
+  A 8, LA 88, two textures at once, mipmaps (nearest, linear and between two levels), depth offset. PVRTC, dual-texture DOT3 and
+  logic operations are written but were not tried on it.
+- **Colours are in perspective** too, like textures.
+- A depth offset of 1 is about 2^-17 of the depth range.
+- Combine operation 3 is not a subtraction but 1 - (x + y).
+- A blend of source ZERO, destination ONE must still be marked as translucent (0x2000), or the core draws the colour.
+- Bits 5 to 8 of the first texture word, the colour mask of n72-gles, change nothing on this core.
+
+| 240 x 320, into memory | a second |
+|---|---|
+| 2048 triangles, textured | 75 to 77 |
+| 2048 triangles, one light | 71 to 76 |
+| 500 triangles, textured | 190 to 205 |
+| 200 draws of 10 textured triangles | 42 to 43 |
+| 10 times the whole picture, textured, opaque | 143 to 146 |
+| 10 times the whole picture opaque and 10 times blended | 19 |
+| a new 256 x 224 texture and the whole picture | 95 to 98 |
+
+So opaque layers are almost free, because only the front one is drawn, and a blended one over the whole picture takes 4.6 ms.
+Before triangles went as strips, half of the time was their words' way into the core. The gears demo (2400 corners, lit) makes
+39 frames/s on the display, standing or lying; the picture is right.
+
+The PNX4008's clock code in old kernels has a clock `vfp9_ck` (0x40040000 bit 4, it is on), so the ARM926 probably has a VFP9
+floating point unit. Kernel #276 is built without CONFIG_VFP; not tried yet.
+
+## 10. Sources
 
 - The way Symbian's own driver, 2D and OpenGL ES libraries use the registers; nothing of them is included here.
 - <https://github.com/n72-linux/linux> (branch `n72`, `drivers/gpu/drm/mbx`) and <https://github.com/n72-linux/n72-gles>: a
@@ -252,4 +283,4 @@ provoked on the phone.
 - The kernel half of the Nokia N800/N810 driver (GPL, 2010), with register names, at Software Heritage: origin
   `https://gitorious.org/mbx-n8x0/mbx-n8x0-modules.git`.
 
-Open: an OpenGL ES library; blending, other texture formats, mipmaps.
+Open: PVRTC and logic operations on the core; the floating point unit; a real program.
