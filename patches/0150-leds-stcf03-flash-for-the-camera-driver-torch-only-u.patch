@@ -1,0 +1,422 @@
+From 21bd0849568d45c89568bba49c4120b78626ec83 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Thu, 31 Dec 2026 23:05:06 +0100
+Subject: [PATCH 150/152] leds: stcf03: flash for the camera driver, torch only
+ up to 114 mA
+
+Functions for the P1i's camera driver to prepare the flash, switch it on and
+end it. The chip ends it by itself after at most 1 s, and the LED is not used
+while it is warm. The torch goes off for the flash and comes back after it.
+
+The torch had 12 levels, the last one about 229 mA by the board's resistors,
+which is above the chip's 200 mA torch range. Stop at the 8th, 114 mA: that is
+Symbian's current for a steady light.
+
+Checked against a simulated chip (currents, times, each single I2C error) and
+on the P1i by reading the chip's registers.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/leds/Kconfig        |   7 +-
+ drivers/leds/leds-stcf03.c  | 249 ++++++++++++++++++++++++++++++++----
+ include/linux/leds-stcf03.h |  48 +++++++
+ 3 files changed, 273 insertions(+), 31 deletions(-)
+ create mode 100644 include/linux/leds-stcf03.h
+
+diff --git a/drivers/leds/Kconfig b/drivers/leds/Kconfig
+index b649cc01e..8be7b661f 100644
+--- a/drivers/leds/Kconfig
++++ b/drivers/leds/Kconfig
+@@ -349,12 +349,13 @@ config LEDS_LP3944
+ 	  module will be called leds-lp3944.
+ 
+ config LEDS_STCF03
+-	tristate "LED Support for the ST STCF03 flash LED driver (torch mode)"
++	tristate "LED Support for the ST STCF03 flash LED driver"
+ 	depends on LEDS_CLASS
+ 	depends on I2C
+ 	help
+-	  This option enables the torch mode of the STMicroelectronics STCF03
+-	  camera flash LED driver, as found in the Sony Ericsson P1i.
++	  This option enables the STMicroelectronics STCF03 camera flash LED
++	  driver, as found in the Sony Ericsson P1i: its torch as a LED
++	  device, its flash for the camera driver.
+ 
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called leds-stcf03.
+diff --git a/drivers/leds/leds-stcf03.c b/drivers/leds/leds-stcf03.c
+index 16f394850..6cebd625a 100644
+--- a/drivers/leds/leds-stcf03.c
++++ b/drivers/leds/leds-stcf03.c
+@@ -1,59 +1,238 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+- * ST STCF03 camera flash LED driver, torch mode only.
++ * ST STCF03 camera flash LED driver, for the Sony Ericsson P1i.
+  *
+- * Flash mode also needs the chip's TRIG input, which on the Sony Ericsson P1i is driven
+- * by the camera ISP, so only the I2C-controlled torch is exposed: brightness 1..12 maps
+- * to the first 12 of the 16 torch current steps (exponential), 0 is off. For these the
+- * chip senses the LED current on two resistors in series (RFL + RTR), from the 13th on RFL
+- * alone, with the reference voltage back at its start. The current only goes on growing
+- * there if the board's resistors have the datasheet's ratio; on the P1i the 13th step is
+- * darker than the 12th and the 16th does not reach it either.
++ * The LED device is the torch. The flash is not for user space: it needs the chip's TRIG input
++ * as well, which on the P1i the main camera's image processor holds high while it is on, and
++ * the camera driver switches it with the functions in <linux/leds-stcf03.h>.
+  *
+- * Registers: CMD 0x00 (PWR_ON bit 7, TRIG_EN 6, TCH_ON 5, NTC_ON 4, FTIM 3:0),
+- * DIM 0x01 (TDIM torch current and FDIM flash current, one nibble each), AUX 0x02,
+- * STAT 0x03.
++ * Registers: CMD 0x00 (PWR_ON bit 7, TRIG_EN 6, TCH_ON 5, NTC_ON 4, FTIM 3:0: the longest time
++ * the flash stays on, in steps of 100 ms), DIM 0x01 (torch current in the high half, flash
++ * current in the low one), AUX 0x02, STAT 0x03. The chip clears DIM while it is off.
++ *
++ * Currents are the chip's reference voltage for the step, divided by the resistors on the
++ * board: 0.34 ohms for the flash, 0.99 ohms for the torch up to its 12th step; from the 13th on
++ * the torch uses the 0.34 ohms as well, with the voltage back at its start.
++ *
++ * Limits: Symbian's own, 114 mA for the steady light and 471 mA for the flash, and for the
++ * latter at most 1 s instead of 1.5 s. The chip watches the LED's temperature and switches it
++ * off when it is too hot.
+  */
+ 
+-#include <linux/bits.h>
++#include <linux/delay.h>
+ #include <linux/i2c.h>
+ #include <linux/leds.h>
++#include <linux/leds-stcf03.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
+ 
+ #define STCF03_CMD		0x00
+ #define STCF03_CMD_PWR_ON	BIT(7)
++#define STCF03_CMD_TRIG_EN	BIT(6)
+ #define STCF03_CMD_TCH_ON	BIT(5)
++#define STCF03_CMD_NTC_ON	BIT(4)
+ #define STCF03_DIM		0x01
+-#define STCF03_TORCH_LEVELS	12
++#define STCF03_STAT		0x03
++#define STCF03_TORCH_LEVELS	8		/* 33, 40, 47, 57, 68, 80, 96, 114 mA */
+ 
+ struct stcf03 {
+ 	struct i2c_client *client;
+ 	struct led_classdev cdev;
++	struct mutex lock;		/* the chip and what follows */
++	u8 torch;			/* level, 0 is off */
++	bool flash;			/* prepared or on; the torch has to wait */
++	bool down;			/* the machine is going down */
+ };
+ 
+-static int stcf03_brightness_set(struct led_classdev *cdev, enum led_brightness value)
++/* The flash steps up to Symbian's; those below 4 are brighter than it, for the other resistor */
++static const struct {
++	u16 ma;
++	u8 dim;
++} stcf03_flash_steps[] = {
++	{ 471, 13 }, { 394, 12 }, { 332, 11 }, { 279, 10 }, { 232, 9 },
++	{ 197, 8 }, { 165, 7 }, { 138, 6 }, { 118, 5 }, { 97, 4 },
++};
++
++static int stcf03_write(struct stcf03 *stcf03, u8 reg, u8 val)
++{
++	return i2c_smbus_write_byte_data(stcf03->client, reg, val);
++}
++
++static int stcf03_read(struct stcf03 *stcf03, u8 reg)
++{
++	return i2c_smbus_read_byte_data(stcf03->client, reg);
++}
++
++/* The torch as last asked for. This also ends the flash. */
++static int stcf03_torch(struct stcf03 *stcf03)
+ {
+-	struct stcf03 *stcf03 = container_of(cdev, struct stcf03, cdev);
+-	struct i2c_client *client = stcf03->client;
+ 	int ret;
+ 
+-	if (value == LED_OFF)
+-		return i2c_smbus_write_byte_data(client, STCF03_CMD, 0);
++	if (!stcf03->torch)
++		return stcf03_write(stcf03, STCF03_CMD, 0);
+ 
+ 	/* On first: the chip clears DIM while it is off (shutdown mode) */
+-	ret = i2c_smbus_write_byte_data(client, STCF03_CMD,
+-					STCF03_CMD_PWR_ON | STCF03_CMD_TCH_ON);
++	ret = stcf03_write(stcf03, STCF03_CMD, STCF03_CMD_PWR_ON | STCF03_CMD_TCH_ON);
+ 	if (ret)
+ 		return ret;
++	return stcf03_write(stcf03, STCF03_DIM, (stcf03->torch - 1) << 4);
++}
+ 
+-	/*
+-	 * Tests on the P1i did not settle which nibble of DIM is TDIM, so write the level to
+-	 * both. The other one is FDIM, which has no effect: flash mode is never enabled.
+-	 */
+-	return i2c_smbus_write_byte_data(client, STCF03_DIM, (value - 1) * 0x11);
++static int stcf03_brightness_set(struct led_classdev *cdev, enum led_brightness value)
++{
++	struct stcf03 *stcf03 = container_of(cdev, struct stcf03, cdev);
++	int ret = 0;
++
++	mutex_lock(&stcf03->lock);
++	stcf03->torch = min_t(unsigned int, value, STCF03_TORCH_LEVELS);
++	if (stcf03->down)
++		stcf03->torch = 0;
++	if (!stcf03->flash)		/* else after the flash */
++		ret = stcf03_torch(stcf03);
++	mutex_unlock(&stcf03->lock);
++	return ret;
+ }
+ 
++/* The chip at this node with its lock taken, or NULL. The driver is never unbound. */
++static struct stcf03 *stcf03_get(struct device_node *np)
++{
++	struct i2c_client *client = np ? of_find_i2c_device_by_node(np) : NULL;
++	struct stcf03 *stcf03;
++
++	if (!client)
++		return NULL;
++	stcf03 = i2c_get_clientdata(client);
++	put_device(&client->dev);
++	if (stcf03)
++		mutex_lock(&stcf03->lock);
++	return stcf03;
++}
++
++/**
++ * stcf03_flash_prepare() - make the chip ready for the flash, without light
++ * @np: the chip's device tree node
++ * @ma: current; the step at or below it is taken
++ *
++ * The torch goes off until stcf03_flash_off(), which must follow if this returns 0.
++ *
++ * Return: 0, a negative error code, or, if the LED must not be used now, status bits
++ * (STCF03_STAT_WARM or one of STCF03_STAT_FAULTS).
++ */
++int stcf03_flash_prepare(struct device_node *np, unsigned int ma)
++{
++	struct stcf03 *stcf03 = stcf03_get(np);
++	int i, ret;
++
++	if (!stcf03)
++		return -ENODEV;
++	if (stcf03->down || stcf03->flash) {
++		ret = stcf03->down ? -ESHUTDOWN : -EBUSY;
++		goto out;
++	}
++	for (i = 0; i < ARRAY_SIZE(stcf03_flash_steps) - 1; i++)
++		if (stcf03_flash_steps[i].ma <= ma)
++			break;
++
++	/* Reading the status clears what is left from before */
++	ret = stcf03_write(stcf03, STCF03_CMD, STCF03_CMD_PWR_ON | STCF03_CMD_NTC_ON);
++	if (!ret)
++		ret = stcf03_write(stcf03, STCF03_DIM, stcf03_flash_steps[i].dim);
++	if (!ret)
++		ret = min(stcf03_read(stcf03, STCF03_STAT), 0);
++	usleep_range(2000, 3000);
++	if (!ret)
++		ret = stcf03_read(stcf03, STCF03_STAT);
++	if (ret > 0)
++		ret &= STCF03_STAT_FAULTS | STCF03_STAT_WARM;
++
++	/* No flash at a current that is not the one asked for */
++	if (!ret) {
++		ret = stcf03_read(stcf03, STCF03_DIM);
++		if (ret >= 0)
++			ret = ret == stcf03_flash_steps[i].dim ? 0 : -EIO;
++	}
++	if (ret)
++		stcf03_torch(stcf03);
++	else
++		stcf03->flash = true;
++out:
++	mutex_unlock(&stcf03->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(stcf03_flash_prepare);
++
++/**
++ * stcf03_flash_on() - the light, after stcf03_flash_prepare()
++ * @np: the chip's device tree node
++ * @ms: the chip ends the flash by itself after this time, give or take a fifth
++ *
++ * Return: 0 or a negative error code; -EINVAL if it is not prepared (any more).
++ */
++int stcf03_flash_on(struct device_node *np, unsigned int ms)
++{
++	unsigned int ftim = clamp_t(unsigned int, ms, STCF03_FLASH_MIN_MS,
++				    STCF03_FLASH_MAX_MS) / 100;
++	struct stcf03 *stcf03 = stcf03_get(np);
++	int ret = -EINVAL;
++
++	if (!stcf03)
++		return -ENODEV;
++	if (stcf03->flash)
++		ret = stcf03_write(stcf03, STCF03_CMD,
++				   STCF03_CMD_PWR_ON | STCF03_CMD_TRIG_EN | ftim);
++	mutex_unlock(&stcf03->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(stcf03_flash_on);
++
++/**
++ * stcf03_flash_off() - end the flash; the torch comes back if it was on
++ * @np: the chip's device tree node
++ *
++ * May be called at any time, also without stcf03_flash_prepare().
++ *
++ * Return: a negative error code, or what has happened since stcf03_flash_on(): status bits
++ * and STCF03_TIMEOUT. STCF03_STAT_FLASHING: the light was on up to this call.
++ */
++int stcf03_flash_off(struct device_node *np)
++{
++	struct stcf03 *stcf03 = stcf03_get(np);
++	int cmd, stat, before, i, ret = 0;
++
++	if (!stcf03)
++		return -ENODEV;
++	if (!stcf03->flash)
++		goto out;
++
++	cmd = stcf03_read(stcf03, STCF03_CMD);
++	before = stcf03_read(stcf03, STCF03_STAT);
++	for (i = 0; i < 3; i++) {
++		ret = stcf03_write(stcf03, STCF03_CMD, STCF03_CMD_PWR_ON);
++		if (!ret)
++			break;
++	}
++	stat = stcf03_read(stcf03, STCF03_STAT);
++	stcf03->flash = false;
++	ret = stcf03_torch(stcf03) ?: ret;
++	if (ret) {
++		dev_err(&stcf03->client->dev, "cannot end the flash (%d)\n", ret);
++		goto out;
++	}
++	ret = before < 0 ? before : stat < 0 ? stat : before | stat;
++	/* The chip takes TRIG_EN back when the time is over. NTC_ON: it was only prepared. */
++	if (ret >= 0 && !(ret & STCF03_STAT_FAULTS) && cmd >= 0 &&
++	    !(cmd & (STCF03_CMD_TRIG_EN | STCF03_CMD_NTC_ON)))
++		ret |= STCF03_TIMEOUT;
++	dev_dbg(&stcf03->client->dev, "after the flash: command %02x, status %02x %02x\n",
++		cmd, before, stat);
++out:
++	mutex_unlock(&stcf03->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(stcf03_flash_off);
++
+ static int stcf03_probe(struct i2c_client *client)
+ {
+ 	struct led_init_data init_data = {
+@@ -67,6 +246,7 @@ static int stcf03_probe(struct i2c_client *client)
+ 	if (!stcf03)
+ 		return -ENOMEM;
+ 
++	mutex_init(&stcf03->lock);
+ 	stcf03->client = client;
+ 	stcf03->cdev.max_brightness = STCF03_TORCH_LEVELS;
+ 	stcf03->cdev.brightness_set_blocking = stcf03_brightness_set;
+@@ -76,13 +256,25 @@ static int stcf03_probe(struct i2c_client *client)
+ 	if (ret)
+ 		return dev_err_probe(&client->dev, ret, "no response\n");
+ 
++	ret = devm_led_classdev_register_ext(&client->dev, &stcf03->cdev, &init_data);
++	if (ret)
++		return ret;
+ 	i2c_set_clientdata(client, stcf03);
+-	return devm_led_classdev_register_ext(&client->dev, &stcf03->cdev, &init_data);
++	return 0;
+ }
+ 
+ static void stcf03_shutdown(struct i2c_client *client)
+ {
+-	i2c_smbus_write_byte_data(client, STCF03_CMD, 0);
++	struct stcf03 *stcf03 = i2c_get_clientdata(client);
++
++	if (!stcf03)
++		return;
++	mutex_lock(&stcf03->lock);
++	stcf03->down = true;
++	stcf03->flash = false;
++	stcf03->torch = 0;
++	stcf03_torch(stcf03);
++	mutex_unlock(&stcf03->lock);
+ }
+ 
+ static const struct of_device_id stcf03_of_match[] = {
+@@ -101,6 +293,7 @@ static struct i2c_driver stcf03_driver = {
+ 	.driver = {
+ 		.name = "leds-stcf03",
+ 		.of_match_table = stcf03_of_match,
++		.suppress_bind_attrs = true,	/* the camera driver uses it */
+ 	},
+ 	.probe_new = stcf03_probe,
+ 	.shutdown = stcf03_shutdown,
+@@ -108,5 +301,5 @@ static struct i2c_driver stcf03_driver = {
+ };
+ module_i2c_driver(stcf03_driver);
+ 
+-MODULE_DESCRIPTION("ST STCF03 flash LED driver (torch mode)");
++MODULE_DESCRIPTION("ST STCF03 flash LED driver");
+ MODULE_LICENSE("GPL");
+diff --git a/include/linux/leds-stcf03.h b/include/linux/leds-stcf03.h
+new file mode 100644
+index 000000000..4603d851e
+--- /dev/null
++++ b/include/linux/leds-stcf03.h
+@@ -0,0 +1,48 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* ST STCF03 camera flash LED driver: the flash, for the camera driver */
++#ifndef __LINUX_LEDS_STCF03_H
++#define __LINUX_LEDS_STCF03_H
++
++#include <linux/bits.h>
++#include <linux/errno.h>
++#include <linux/kconfig.h>
++
++struct device_node;
++
++/* Bits of the chip's status register */
++#define STCF03_STAT_FLASHING	BIT(6)
++#define STCF03_STAT_LED		BIT(5)		/* no LED */
++#define STCF03_STAT_WARM	BIT(4)		/* the LED; a warning only */
++#define STCF03_STAT_HOT		BIT(3)		/* the LED; the chip has switched it off */
++#define STCF03_STAT_CHIP_HOT	BIT(2)		/* the same for the chip itself */
++#define STCF03_STAT_FAULTS	(STCF03_STAT_LED | STCF03_STAT_HOT | STCF03_STAT_CHIP_HOT)
++/* Not from the chip: the flash was still on when its time limit was reached */
++#define STCF03_TIMEOUT		BIT(8)
++
++#define STCF03_FLASH_MIN_MA	97
++#define STCF03_FLASH_MAX_MA	471
++#define STCF03_FLASH_MIN_MS	100
++#define STCF03_FLASH_MAX_MS	1000
++
++#if IS_ENABLED(CONFIG_LEDS_STCF03)
++int stcf03_flash_prepare(struct device_node *np, unsigned int ma);
++int stcf03_flash_on(struct device_node *np, unsigned int ms);
++int stcf03_flash_off(struct device_node *np);
++#else
++static inline int stcf03_flash_prepare(struct device_node *np, unsigned int ma)
++{
++	return -ENODEV;
++}
++
++static inline int stcf03_flash_on(struct device_node *np, unsigned int ms)
++{
++	return -ENODEV;
++}
++
++static inline int stcf03_flash_off(struct device_node *np)
++{
++	return -ENODEV;
++}
++#endif
++
++#endif
+-- 
+2.53.0
+

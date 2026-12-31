@@ -14,12 +14,12 @@ here. No reflashing; `reboot` returns to Symbian.
 |---|---|
 | Display | framebuffer console (240x320, 30x20 text), Symbian's display setup kept (`simple-framebuffer`) |
 | Keypad | full QWERTZ keyboard, side keys, camera key, jog dial (Up/Down/Enter); shell on `tty1` typed through `p1ikbd` (below) |
-| Backlights | display (PWM, 8 levels) and keypad; camera-flash LED as a torch (STCF03, 12 levels) |
+| Backlights | display (PWM, 8 levels) and keypad; camera-flash LED as a torch (STCF03, 8 levels up to 114 mA, the most Symbian uses for a steady light) |
 | Core | interrupts (MIC/SIC1/SIC2), tickless MSTIM clocksource/clockevent, watchdog reboot |
 | Buses | I2C1/I2C2, SoC GPIO, STMPE801 GPIO expander |
 | Sound | ALSA playback, 8-48 kHz stereo, through the audio DSP on a stream Symbian started (headphones; see the handover's README) |
 | FM radio | Si4703 tuner (`/dev/radio0`, `fm.sh`), its audio through the DSP to speaker or headphones, switchable with ALSA playback (below) |
-| Cameras | the main 3 megapixel camera (`/dev/video1`): viewfinder up to 320x240, autofocus, JPEG photos up to 2048x1536; the small video-call camera (`/dev/video0`): 176x144 and 128x96 at 12 frames a second (below) |
+| Cameras | the main 3 megapixel camera (`/dev/video1`): viewfinder up to 320x240, autofocus, JPEG photos up to 2048x1536, flash; the small video-call camera (`/dev/video0`): 176x144 and 128x96 at 12 frames a second (below) |
 | Touchscreen | `lpc32xx_ts` (`/dev/input/event1`) |
 | RTC | the SoC RTC Symbian keeps running (UTC), set from NTP |
 | Memory Stick | Memory Stick Micro slot read/write (`/dev/mspblk0p1`, FAT), 4-bit mode: reads 7.8 MB/s by DMA, writes ~2 MB/s (NOTES-memory-stick-usb.md) |
@@ -30,7 +30,7 @@ here. No reflashing; `reboot` returns to Symbian.
 | Wi-Fi | Philips BGW200 (802.11b only): `wlan0`, scan, open and WPA2-PSK (CCMP) networks through `wpa_supplicant`; ~450 KB/s each way, ping ~4 ms; polling (below) |
 | Bluetooth | Philips BGB204 (Bluetooth 1.2) as `hci0`, started by hand with `p1i-bt start`: music to Bluetooth headphones (A2DP) with BlueZ and bluez-alsa, also through the DSP with its equalizer (`p1i-bt music`, 12.68); experimental; calls with sound both ways through the DSP, `call.sh -B` (NOTES-modem-audio.md 12.64 to 12.66); Wi-Fi works at the same time |
 
-Not yet: the camera light, calls and data over the phone's own mobile network (of the GSM baseband only the battery, power
+Not yet: calls and data over the phone's own mobile network (of the GSM baseband only the battery, power
 key, LED and sound services are used), changing the processor's speed, Linux's suspend, and a standard battery driver.
 Deep sleep while the display is off works (`pnx4008-idle`, see "Hardware notes"), and so does 3D graphics (`gles/`).
 The kernel does not initialise the display controller or the panel itself, so it relies on starting from Symbian.
@@ -39,7 +39,7 @@ The kernel does not initialise the display controller or the panel itself, so it
 
 | Path | What |
 |---|---|
-| `patches/` | The kernel changes, 149 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
+| `patches/` | The kernel changes, 152 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
 | `NOTES-memory-stick-usb.md` | Card reading by DMA, the USB stalls, moving to a bigger card: findings and measurements |
 | `NOTES-powervr-mbx.md` | The PowerVR MBX Lite graphics core: the kernel driver, registers, 2D commands, 3D frames, speed, how it works with the display |
 | `NOTES-crypto-unit.md` | The crypto unit: registers, AES, the random number generator and its driver |
@@ -189,7 +189,19 @@ Controls: `brightness`, `contrast`, `white_balance_auto_preset` (1 automatic, 2 
 3 fluorescent, 6 daylight, 8 cloudy), `zoom_absolute` (0 to 21, less for large photos, none
 at 2048x1536), `compression_quality`, `auto_focus_start` and `auto_focus_status`. The camera
 stays on for up to 5 seconds between two streams while a program keeps it open, so that a
-viewfinder can turn into a photo. The light is not supported.
+viewfinder can turn into a photo.
+
+The flash is off unless a program asks for it:
+
+    v4l2-ctl -d /dev/video1 -c led_mode=1        # 0: off again
+
+It then lights for the first photo of a stream, from one frame before the photo to its end
+(0.2 s in good light, 0.8 s in poor light), and the setting stays until it is changed.
+`intensity_flash_mode` is the current in mA (97 to 471), `strobe_timeout` the longest time in
+microseconds (up to 1 s, kept by the LED's driver chip by itself), and `faults` says why a
+flash was cut short or left out, for example because the LED is too hot. The camera measures
+the light before the flash, so very near objects can come out too bright. The kernel does not
+know the battery's level: a program should not use the flash when it is low.
 
 ### Small camera
 

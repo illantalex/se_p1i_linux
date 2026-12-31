@@ -1,0 +1,320 @@
+From 75a923ebcd9e14d5ca9626581e68182a2dc298c5 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Thu, 31 Dec 2026 23:05:06 +0100
+Subject: [PATCH 151/152] media: nxp: pnx4008-camera: flash for the main camera
+
+The standard flash controls: LED mode (off by default), longest time, current
+and faults. The LED lights for the first photo of a stream.
+
+The image processor holds the LED chip's trigger line high all the time, so
+the light starts when the chip is told to: at the start of the frame before
+the photo, because rows of the photo are already exposed then. It ends with the
+photo's last data, when the stream stops, and at shutdown.
+
+Tested on the P1i: photos without flash, with 97 mA and with 471 mA in poor
+light (average 70, 110 and 148 of 255), a full-size one, and a program killed
+while the light was on: off 10 ms later. All sizes of both cameras, card reads
+during the preview and v4l2-compliance without streaming (49 of 49 each) as
+before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/media/platform/nxp/Kconfig          |   3 +-
+ drivers/media/platform/nxp/pnx4008-camera.c | 143 +++++++++++++++++++-
+ 2 files changed, 140 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/media/platform/nxp/Kconfig b/drivers/media/platform/nxp/Kconfig
+index add23f857..23f7ab1ca 100644
+--- a/drivers/media/platform/nxp/Kconfig
++++ b/drivers/media/platform/nxp/Kconfig
+@@ -20,6 +20,7 @@ config VIDEO_PNX4008_CAMERA
+ 	depends on V4L_PLATFORM_DRIVERS
+ 	depends on VIDEO_DEV && I2C && OF && HAS_DMA
+ 	depends on ARCH_MULTI_V5 || COMPILE_TEST
++	depends on LEDS_STCF03 != m
+ 	select VIDEOBUF2_CORE
+ 	select VIDEOBUF2_MEMOPS
+ 	help
+@@ -27,7 +28,7 @@ config VIDEO_PNX4008_CAMERA
+ 	  Sony Ericsson P1i: the video-call camera (OmniVision OV6680),
+ 	  whose settings come from the firmware file p1i-camera/ov6680.bin,
+ 	  and the main camera (Motion MV9319) with viewfinder, autofocus
+-	  and JPEG photos up to 2048x1536.
++	  and JPEG photos up to 2048x1536, with flash if LEDS_STCF03 is on.
+ 
+ # mem2mem drivers
+ 
+diff --git a/drivers/media/platform/nxp/pnx4008-camera.c b/drivers/media/platform/nxp/pnx4008-camera.c
+index ca0b899a6..ec5e225cc 100644
+--- a/drivers/media/platform/nxp/pnx4008-camera.c
++++ b/drivers/media/platform/nxp/pnx4008-camera.c
+@@ -12,6 +12,10 @@
+  * its own, a Motion MV9319: pictures up to 320x240 in NV12 for a viewfinder and photos up to
+  * 2048x1536 as finished JPEG files. It runs its own software and takes commands over I2C.
+  *
++ * The flash LED has a driver chip of its own, an STCF03. With the LED mode control set to "Flash"
++ * it is on for the first photo of a stream, from one frame before it to its end.
++ * Current and longest time are controls too.
++ *
+  * Power and clocks are on only while streaming; for the main camera also for some seconds
+  * between two streams, so that a photo can follow the viewfinder with its focus and exposure.
+  *
+@@ -30,6 +34,7 @@
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
++#include <linux/leds-stcf03.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+@@ -145,13 +150,21 @@
+ #define MV9319_FOCUS_STATUS	0x30
+ #define MV9319_OK		0xbb		/* in the two registers above */
+ #define MV9319_FAILED		0xcb
+-#define MV9319_LIGHT		0x96
+-#define MV9319_LIGHT_OFF	1
++/* The trigger line of the flash LED, it seems. With Symbian's 1 it is high while the chip runs. */
++#define MV9319_STROBE		0x96
++#define MV9319_STROBE_ON	1
+ #define MV9319_NEGATIVE		BIT(7)		/* for brightness and contrast */
+ 
+ #define MV9319_SETTLE_MS	1500		/* automatic exposure */
+ #define MV9319_IDLE_MS		5000		/* power off after this long without a stream */
+ 
++/*
++ * The flash takes two frames of a photo, 0.32 s in good light and 0.82 s in poor light: with a
++ * shorter one the lower part of the photo stays dark. The LED's driver chip ends it after this
++ * time, give or take a fifth, if nobody else does.
++ */
++#define CAM_FLASH_MS		1000
++
+ /*
+  * The firmware file: "P1iCAM1\0", then sections up to the end of the file, each with the
+  * register and value pairs to write, in this order.
+@@ -248,6 +261,11 @@ struct pnx4008_cam {
+ 	/* main camera */
+ 	struct v4l2_ctrl *brightness, *contrast, *white, *zoom, *quality;
+ 	struct v4l2_ctrl *focus_start, *focus_status;
++	struct v4l2_ctrl *flash_mode, *flash_ms, *flash_ma, *flash_fault;
++	struct device_node *flash;	/* the LED's driver chip, if there is one */
++	bool flash_ready;		/* and not used yet */
++	bool flash_used;		/* or at least prepared */
++	struct work_struct flash_on_work, flash_off_work;
+ 	struct mutex cmd_lock;		/* one command to its image processor at a time */
+ 	struct work_struct focus_work;
+ 	struct delayed_work idle_work;
+@@ -592,7 +610,7 @@ static int mv9319_start(struct pnx4008_cam *cam)
+ 	if (!ret)
+ 		ret = mv9319_wait(cam, MV9319_READY, 0xff, MV9319_READY_YES, 3000);
+ 	if (!ret)
+-		ret = cam_i2c_write(cam, MV9319_ADDR, MV9319_LIGHT, MV9319_LIGHT_OFF);
++		ret = cam_i2c_write(cam, MV9319_ADDR, MV9319_STROBE, MV9319_STROBE_ON);
+ 	msleep(100);
+ 	if (!ret)
+ 		ret = mv9319_cmds(cam, cmds, ARRAY_SIZE(cmds));
+@@ -726,7 +744,7 @@ static int mv9319_s_ctrl(struct v4l2_ctrl *ctrl)
+ 		/* Not from here: it takes a while, and the frames would wait */
+ 		schedule_work(&cam->focus_work);
+ 		return 0;
+-	default:			/* the quality: for the next photo */
++	default:			/* the quality and the flash: for the next photo */
+ 		return 0;
+ 	}
+ 	mutex_lock(&cam->cmd_lock);
+@@ -737,6 +755,79 @@ static int mv9319_s_ctrl(struct v4l2_ctrl *ctrl)
+ 
+ static const struct v4l2_ctrl_ops mv9319_ctrl_ops = { .s_ctrl = mv9319_s_ctrl };
+ 
++/* ---- the flash ----------------------------------------------------------------------------- */
++
++static void cam_flash_result(struct pnx4008_cam *cam, int stat)
++{
++	u32 fault = 0;
++
++	if (stat < 0) {
++		dev_err(cam->dev, "flash LED: error %d\n", stat);
++		return;
++	}
++	if (stat & STCF03_STAT_LED)
++		fault |= V4L2_FLASH_FAULT_OVER_VOLTAGE;
++	if (stat & STCF03_STAT_HOT)
++		fault |= V4L2_FLASH_FAULT_LED_OVER_TEMPERATURE;
++	if (stat & STCF03_STAT_CHIP_HOT)
++		fault |= V4L2_FLASH_FAULT_OVER_TEMPERATURE;
++	if (stat & STCF03_TIMEOUT)
++		fault |= V4L2_FLASH_FAULT_TIMEOUT;
++	v4l2_ctrl_s_ctrl(cam->flash_fault, fault);
++}
++
++/*
++ * Before a photo. A LED that is too warm, or does not answer, is no reason not to take it.
++ */
++static void cam_flash_prepare(struct pnx4008_cam *cam)
++{
++	int ret;
++
++	if (!cam->flash)
++		return;
++	v4l2_ctrl_s_ctrl(cam->flash_fault, 0);
++	if (cam->flash_mode->cur.val != V4L2_FLASH_LED_MODE_FLASH)
++		return;
++	ret = stcf03_flash_prepare(cam->flash, cam->flash_ma->cur.val);
++	if (ret) {
++		if (ret > 0 && ret & STCF03_STAT_WARM) {
++			dev_info(cam->dev, "flash LED too warm, photo without flash\n");
++			ret |= STCF03_STAT_HOT;
++		}
++		cam_flash_result(cam, ret);
++		return;
++	}
++	cam->flash_used = true;
++	WRITE_ONCE(cam->flash_ready, true);
++}
++
++/* Both from the interrupt: one frame before the photo, and at its end */
++static void cam_flash_on_work(struct work_struct *work)
++{
++	struct pnx4008_cam *cam = container_of(work, struct pnx4008_cam, flash_on_work);
++	int ret = stcf03_flash_on(cam->flash, cam->flash_ms->cur.val / 1000);
++
++	if (ret)
++		dev_err(cam->dev, "flash LED: error %d\n", ret);
++}
++
++static void cam_flash_off_work(struct work_struct *work)
++{
++	struct pnx4008_cam *cam = container_of(work, struct pnx4008_cam, flash_off_work);
++
++	if (xchg(&cam->flash_used, false))
++		cam_flash_result(cam, stcf03_flash_off(cam->flash));
++}
++
++/* With the interrupt off; there is no light after this */
++static void cam_flash_end(struct pnx4008_cam *cam)
++{
++	WRITE_ONCE(cam->flash_ready, false);
++	cancel_work_sync(&cam->flash_on_work);
++	cancel_work_sync(&cam->flash_off_work);
++	cam_flash_off_work(&cam->flash_off_work);
++}
++
+ /* The size of a buffer */
+ static unsigned int cam_bytes(const struct cam_dev *d)
+ {
+@@ -925,6 +1016,8 @@ static void cam_frame_done(struct pnx4008_cam *cam, u64 now, enum vb2_buffer_sta
+ /* A photo that is not whole goes back as an error: it may be too long for the buffer again */
+ static void cam_photo_done(struct pnx4008_cam *cam, u64 now, unsigned int len)
+ {
++	if (READ_ONCE(cam->flash_used))
++		queue_work(system_highpri_wq, &cam->flash_off_work);
+ 	vb2_set_plane_payload(&cam->cur->vb.vb2_buf, 0, len);
+ 	cam_frame_done(cam, now, len ? VB2_BUF_STATE_DONE : VB2_BUF_STATE_ERROR);
+ }
+@@ -998,6 +1091,10 @@ static irqreturn_t cam_irq(int irq, void *data)
+ 		if (cam_dma_start(cam)) {
+ 			cam_fifo(cam, true);
+ 			cam->state = CAM_ARMED;
++			if (cam->flash_ready) {
++				cam->flash_ready = false;
++				queue_work(system_highpri_wq, &cam->flash_on_work);
++			}
+ 		}
+ 	}
+ 	spin_unlock(&cam->slock);
+@@ -1248,6 +1345,8 @@ static int cam_main_start(struct pnx4008_cam *cam)
+ 	}
+ 	if (!ret)
+ 		ret = mv9319_photo(cam, d->size);
++	if (!ret)
++		cam_flash_prepare(cam);
+ out:
+ 	if (ret)
+ 		dev_err(cam->dev, "cannot start the main camera (%d)\n", ret);
+@@ -1308,6 +1407,7 @@ static void cam_stop_streaming(struct vb2_queue *q)
+ 	if (cam->powered == d) {		/* unless shut down already */
+ 		disable_irq(cam->irq);
+ 		cam_halt(cam);
++		cam_flash_end(cam);
+ 		if (d->main) {
+ 			flush_work(&cam->focus_work);
+ 			schedule_delayed_work(&cam->idle_work, msecs_to_jiffies(MV9319_IDLE_MS));
+@@ -1583,7 +1683,7 @@ static int cam_main_ctrls(struct pnx4008_cam *cam)
+ 			    BIT(V4L2_WHITE_BALANCE_FLUORESCENT) |
+ 			    BIT(V4L2_WHITE_BALANCE_DAYLIGHT) | BIT(V4L2_WHITE_BALANCE_CLOUDY);
+ 
+-	v4l2_ctrl_handler_init(h, 7);
++	v4l2_ctrl_handler_init(h, 11);
+ 	cam->brightness = v4l2_ctrl_new_std(h, &mv9319_ctrl_ops, V4L2_CID_BRIGHTNESS,
+ 					    -5, 5, 1, 0);
+ 	cam->contrast = v4l2_ctrl_new_std(h, &mv9319_ctrl_ops, V4L2_CID_CONTRAST, -6, 6, 1, 0);
+@@ -1601,6 +1701,25 @@ static int cam_main_ctrls(struct pnx4008_cam *cam)
+ 					      V4L2_AUTO_FOCUS_STATUS_BUSY |
+ 					      V4L2_AUTO_FOCUS_STATUS_REACHED |
+ 					      V4L2_AUTO_FOCUS_STATUS_FAILED, 0, 0);
++	if (!cam->flash)
++		return h->error;
++
++	cam->flash_mode = v4l2_ctrl_new_std_menu(h, &mv9319_ctrl_ops, V4L2_CID_FLASH_LED_MODE,
++						 V4L2_FLASH_LED_MODE_FLASH, 0,
++						 V4L2_FLASH_LED_MODE_NONE);
++	cam->flash_ms = v4l2_ctrl_new_std(h, &mv9319_ctrl_ops, V4L2_CID_FLASH_TIMEOUT,
++					  STCF03_FLASH_MIN_MS * 1000, STCF03_FLASH_MAX_MS * 1000,
++					  100000, CAM_FLASH_MS * 1000);
++	cam->flash_ma = v4l2_ctrl_new_std(h, &mv9319_ctrl_ops, V4L2_CID_FLASH_INTENSITY,
++					  STCF03_FLASH_MIN_MA, STCF03_FLASH_MAX_MA, 1,
++					  STCF03_FLASH_MAX_MA);
++	cam->flash_fault = v4l2_ctrl_new_std(h, &mv9319_ctrl_ops, V4L2_CID_FLASH_FAULT, 0,
++					     V4L2_FLASH_FAULT_OVER_VOLTAGE |
++					     V4L2_FLASH_FAULT_TIMEOUT |
++					     V4L2_FLASH_FAULT_OVER_TEMPERATURE |
++					     V4L2_FLASH_FAULT_LED_OVER_TEMPERATURE, 0, 0);
++	if (cam->flash_fault)
++		cam->flash_fault->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+ 	return h->error;
+ }
+ 
+@@ -1656,6 +1775,11 @@ static void cam_put_i2c(void *data)
+ 	i2c_put_adapter(data);
+ }
+ 
++static void cam_put_node(void *data)
++{
++	of_node_put(data);
++}
++
+ static void cam_remove_qos(void *data)
+ {
+ 	cpu_latency_qos_remove_request(data);
+@@ -1684,6 +1808,8 @@ static int cam_probe(struct platform_device *pdev)
+ 	spin_lock_init(&cam->slock);
+ 	INIT_WORK(&cam->focus_work, mv9319_focus_work);
+ 	INIT_DELAYED_WORK(&cam->idle_work, cam_idle_work);
++	INIT_WORK(&cam->flash_on_work, cam_flash_on_work);
++	INIT_WORK(&cam->flash_off_work, cam_flash_off_work);
+ 	platform_set_drvdata(pdev, cam);
+ 
+ 	cam->cif = devm_platform_ioremap_resource(pdev, 0);
+@@ -1721,6 +1847,12 @@ static int cam_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	if (IS_ENABLED(CONFIG_LEDS_STCF03))
++		cam->flash = of_parse_phandle(dev->of_node, "flash-leds", 0);
++	ret = devm_add_action_or_reset(dev, cam_put_node, cam->flash);
++	if (ret)
++		return ret;
++
+ 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+ 	if (ret)
+ 		return ret;
+@@ -1775,6 +1907,7 @@ static void cam_shutdown(struct platform_device *pdev)
+ 	if (cam->active) {
+ 		disable_irq(cam->irq);
+ 		cam_halt(cam);
++		cam_flash_end(cam);
+ 	}
+ 	flush_work(&cam->focus_work);
+ 	if (cam->powered)
+-- 
+2.53.0
+

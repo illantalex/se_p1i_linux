@@ -1,0 +1,42 @@
+From 4ce36c3c91dc9b3246480c9a308b8e237906b678 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Thu, 31 Dec 2026 23:05:07 +0100
+Subject: [PATCH 152/152] ARM: dts: pnx4008-p1i: flash LED for the camera
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ arch/arm/boot/dts/pnx4008-p1i.dts | 10 +++++-----
+ 1 file changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm/boot/dts/pnx4008-p1i.dts b/arch/arm/boot/dts/pnx4008-p1i.dts
+index 2be78df55..d8d4e162a 100755
+--- a/arch/arm/boot/dts/pnx4008-p1i.dts
++++ b/arch/arm/boot/dts/pnx4008-p1i.dts
+@@ -359,12 +359,11 @@ i2c2: i2c@400a8000 {
+ 			clock-frequency = <100000>;
+ 
+ 			/*
+-			 * STCF03 camera flash LED driver (power sheet), torch mode only: its TRIG
+-			 * input comes from the camera ISP. Verified by hand with i2cset: CMD 0xa0
+-			 * (PWR_ON | TCH_ON) lights the torch; the torch level is one nibble of
+-			 * DIM (the driver writes both).
++			 * STCF03 camera flash LED driver N4120 (power sheet). Its TRIG input, which
++			 * fires the flash, comes from the main camera's image processor (GPIO22);
++			 * sense resistors 0.34 ohms (flash) and 0.34 + 0.65 ohms (torch).
+ 			 */
+-			led-controller@30 {
++			flash_led: led-controller@30 {
+ 				compatible = "st,stcf03";
+ 				reg = <0x30>;
+ 				color = <LED_COLOR_ID_WHITE>;
+@@ -577,6 +576,7 @@ camera@400d8000 {
+ 			interrupts = <4 IRQ_TYPE_LEVEL_LOW>;
+ 			clocks = <&hclk>;
+ 			i2c-bus = <&i2c1>;
++			flash-leds = <&flash_led>;
+ 			power-gpios = <&gpio 5 21 GPIO_ACTIVE_HIGH>;
+ 			reset-gpios = <&gpio 5 11 GPIO_ACTIVE_LOW>;
+ 			select-gpios = <&gpio 5 4 GPIO_ACTIVE_HIGH>;
+-- 
+2.53.0
+
