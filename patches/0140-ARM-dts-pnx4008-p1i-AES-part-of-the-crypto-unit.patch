@@ -1,0 +1,32 @@
+From ce1fac6f7f8e23c5c4f2994639b071ce1c805706 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Thu, 31 Dec 2026 09:06:33 +0100
+Subject: [PATCH 140/140] ARM: dts: pnx4008-p1i: AES part of the crypto unit
+
+Its registers, the unit's block control register and the clock enable.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ arch/arm/boot/dts/pnx4008-p1i.dts | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/arch/arm/boot/dts/pnx4008-p1i.dts b/arch/arm/boot/dts/pnx4008-p1i.dts
+index de93ab641..0db1b700c 100755
+--- a/arch/arm/boot/dts/pnx4008-p1i.dts
++++ b/arch/arm/boot/dts/pnx4008-p1i.dts
+@@ -533,6 +533,12 @@ rng@400d2000 {
+ 			reg = <0x400d2000 0x1000>, <0x400040f8 0x4>;
+ 		};
+ 
++		/* AES in the same unit, with its bit in the block control register, and the clock */
++		crypto@400d5000 {
++			compatible = "nxp,pnx4008-aes";
++			reg = <0x400d5000 0x1000>, <0x400d23d0 0x4>, <0x400040f8 0x4>;
++		};
++
+ 		/*
+ 		 * PowerVR MBX Lite: registers, the queues for 3D and 2D commands, its clock enable, and
+ 		 * the display update module, which does not notice what this core draws
+-- 
+2.53.0
+

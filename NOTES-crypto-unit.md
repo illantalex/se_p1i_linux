@@ -1,7 +1,7 @@
 # The PNX4008's crypto unit
 
-The PNX4008 has a security unit from Discretix. Under Linux its random number generator has a driver,
-`pnx4008-rng`; its AES part works from user space with `p1icrypt/`. The addresses and registers below were
+The PNX4008 has a security unit from Discretix. Under Linux its random number generator and its AES part
+have drivers, `pnx4008-rng` and `pnx4008-aes`; `p1icrypt/` tests both. The addresses and registers below were
 read from Symbian's driver and library; what is marked *tested* was tried on the P1i.
 
 ## Blocks
@@ -58,8 +58,30 @@ Whole buffers of 4 KB, with four registers moved by one `stm`/`ldm` (`p1icrypt m
 Single runs of 0.7 s; they vary by about 10 %. 3000 key changes per key size were right in both directions.
 
 Who could use it: nothing in this kernel calls AES today; the Wi-Fi module encrypts by itself. SSH and HTTPS would gain
-little, as GCM's checksum stays in software and ChaCha20 is faster there. Disk encryption (dm-crypt with XTS) fits
-best: the Memory Stick reads 7.8 MB/s, far more than software AES-256 can decrypt.
+little, as GCM's checksum stays in software and ChaCha20 is faster there.
+
+### Driver
+
+`drivers/crypto/pnx4008-aes.c` gives the kernel `ecb(aes)`, `cbc(aes)` and `ctr(aes)` with all three key sizes. Programs
+reach them through AF_ALG sockets; `p1icrypt/algtest.c` shows how and measures the speed. The unit holds one key, so
+the driver loads the key again for every piece of data (up to a page) and holds a lock for that piece.
+
+The kernel tests the three modes against published values when the driver starts; `/proc/crypto` shows the result as
+`selftest`. In QEMU, with a simulated unit behind the driver, these tests and the kernel's extra random ones pass,
+two programs at once get right results, and a unit that never becomes ready gives an error.
+
+On the phone (kernel #280) the kernel's tests and `algtest` are right, also two at once and after a night with 847456
+times in STOP mode. Speed with 256-bit keys, much the same for all three modes:
+
+| Bytes a request | MB/s |
+|---|---|
+| 16 | 0.05 |
+| 256 | 0.8 |
+| 1024 | 2.5 |
+| 4096 | 4.5 |
+| 16384 and more | 5 to 6 |
+
+A request costs about 0.3 ms by itself, so below about 1 KB software (2.0 MB/s for CTR) is the better choice.
 
 ## Random numbers
 

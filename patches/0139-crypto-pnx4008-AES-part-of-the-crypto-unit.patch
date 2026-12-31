@@ -1,0 +1,448 @@
+From 8da7978996ab645533879a381af749c6c218b088 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Thu, 31 Dec 2026 09:06:33 +0100
+Subject: [PATCH 139/140] crypto: pnx4008: AES part of the crypto unit
+
+The crypto unit of the PNX4008 (Discretix) calculates AES blocks with keys
+of 128, 192 and 256 bits. It has no memory access of its own and is done
+after about a microsecond, so the processor carries the data and waits.
+The driver makes ecb, cbc and ctr from it.
+
+Tested on the Sony Ericsson P1i: the crypto self-tests pass, also right after
+a night with STOP mode. 5 to 6 MB/s through AF_ALG with 256-bit keys.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/crypto/Kconfig       |  13 ++
+ drivers/crypto/Makefile      |   1 +
+ drivers/crypto/pnx4008-aes.c | 382 +++++++++++++++++++++++++++++++++++
+ 3 files changed, 396 insertions(+)
+ create mode 100644 drivers/crypto/pnx4008-aes.c
+
+diff --git a/drivers/crypto/Kconfig b/drivers/crypto/Kconfig
+index c30b5a39c..a07fbf936 100644
+--- a/drivers/crypto/Kconfig
++++ b/drivers/crypto/Kconfig
+@@ -13,6 +13,19 @@ if CRYPTO_HW
+ 
+ source "drivers/crypto/allwinner/Kconfig"
+ 
++config CRYPTO_DEV_PNX4008_AES
++	tristate "AES of the Philips/NXP PNX4008"
++	depends on (ARM && OF) || COMPILE_TEST
++	depends on HAS_IOMEM
++	select CRYPTO_SKCIPHER
++	select CRYPTO_LIB_AES
++	help
++	  AES in the ECB, CBC and CTR modes with the crypto unit of the
++	  PNX4008 (Sony Ericsson P1i and other Symbian phones).
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called pnx4008-aes.
++
+ config CRYPTO_DEV_PADLOCK
+ 	tristate "Support for VIA PadLock ACE"
+ 	depends on X86 && !UML
+diff --git a/drivers/crypto/Makefile b/drivers/crypto/Makefile
+index 116de173a..7da065df6 100644
+--- a/drivers/crypto/Makefile
++++ b/drivers/crypto/Makefile
+@@ -32,6 +32,7 @@ obj-$(CONFIG_CRYPTO_DEV_OMAP_DES) += omap-des.o
+ obj-$(CONFIG_CRYPTO_DEV_OMAP_SHAM) += omap-sham.o
+ obj-$(CONFIG_CRYPTO_DEV_PADLOCK_AES) += padlock-aes.o
+ obj-$(CONFIG_CRYPTO_DEV_PADLOCK_SHA) += padlock-sha.o
++obj-$(CONFIG_CRYPTO_DEV_PNX4008_AES) += pnx4008-aes.o
+ obj-$(CONFIG_CRYPTO_DEV_PPC4XX) += amcc/
+ obj-$(CONFIG_CRYPTO_DEV_QAT) += qat/
+ obj-$(CONFIG_CRYPTO_DEV_QCE) += qce/
+diff --git a/drivers/crypto/pnx4008-aes.c b/drivers/crypto/pnx4008-aes.c
+new file mode 100644
+index 000000000..1a5c39140
+--- /dev/null
++++ b/drivers/crypto/pnx4008-aes.c
+@@ -0,0 +1,382 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * AES in the crypto unit (Discretix) of the Philips/NXP PNX4008
++ *
++ * The unit takes a key and one block at a time through its registers; it has no memory access of
++ * its own and is done after about a microsecond, so the processor waits for it. The modes are
++ * made here. The key is loaded again for every piece of data, as there is only one place for it.
++ */
++
++#include <asm/unaligned.h>
++#include <crypto/aes.h>
++#include <crypto/algapi.h>
++#include <crypto/ctr.h>
++#include <crypto/internal/skcipher.h>
++#include <linux/bits.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/spinlock.h>
++
++#define AES_IN(n)		(0x700 + 4 * (n))	/* the last word starts the calculation */
++#define AES_KEY(n)		(0x710 + 4 * (n))
++#define AES_OUT(n)		(0x730 + 4 * (n))
++#define AES_MODE		0x7e0
++#define AES_MODE_DECRYPT	BIT(0)
++#define AES_MODE_KEY(words)	(((words) / 2 - 2) << 1)
++#define AES_STATUS		0x7e4
++#define AES_STATUS_READY	BIT(0)
++
++#define CRYPTO_HOLD_AES		BIT(5)	/* of the unit's block control: set = held */
++#define CRYPTO_CLK_ON		BIT(0)	/* of the clock register; other bits are not ours */
++
++#define AES_TRIES		10000	/* 4 to 6 are normal */
++
++struct pnx4008_aes {
++	void __iomem *base;
++	void __iomem *hold;
++	void __iomem *clk;
++	spinlock_t lock;		/* the unit does one thing at a time */
++};
++
++struct pnx4008_aes_ctx {
++	u32 key[AES_MAX_KEY_SIZE / 4];
++	unsigned int words;
++};
++
++static struct pnx4008_aes *aes;
++
++static int pnx4008_aes_wait(void)
++{
++	int i;
++
++	for (i = 0; i < AES_TRIES; i++)
++		if (readl_relaxed(aes->base + AES_STATUS) & AES_STATUS_READY)
++			return 0;
++	return -EIO;
++}
++
++/* Called with the lock held, before each piece of data. */
++static int pnx4008_aes_load(const struct pnx4008_aes_ctx *ctx, u32 mode)
++{
++	unsigned int i;
++	int ret;
++
++	writel_relaxed(readl_relaxed(aes->clk) | CRYPTO_CLK_ON, aes->clk);
++	writel_relaxed(readl_relaxed(aes->hold) & ~CRYPTO_HOLD_AES, aes->hold);
++
++	ret = pnx4008_aes_wait();
++	if (ret)
++		return ret;
++	writel_relaxed(mode | AES_MODE_KEY(ctx->words), aes->base + AES_MODE);
++	ret = pnx4008_aes_wait();
++	if (ret)
++		return ret;
++	for (i = 0; i < ctx->words; i++)
++		writel_relaxed(ctx->key[i], aes->base + AES_KEY(i));
++	/*
++	 * For decryption the unit works out the last round's key now. Data that comes before it is
++	 * ready again gives a wrong first block.
++	 */
++	return pnx4008_aes_wait();
++}
++
++static int pnx4008_aes_encrypt(const u32 *in, u32 *out)
++{
++	int i, ret;
++
++	for (i = 0; i < 4; i++)
++		writel_relaxed(in[i], aes->base + AES_IN(i));
++	ret = pnx4008_aes_wait();
++	for (i = 0; i < 4; i++)
++		out[i] = readl_relaxed(aes->base + AES_OUT(i));
++	return ret;
++}
++
++/* The unit wants and gives the words of a block in reverse order here. */
++static int pnx4008_aes_decrypt(const u32 *in, u32 *out)
++{
++	int i, ret;
++
++	for (i = 0; i < 4; i++)
++		writel_relaxed(in[3 - i], aes->base + AES_IN(i));
++	ret = pnx4008_aes_wait();
++	for (i = 0; i < 4; i++)
++		out[3 - i] = readl_relaxed(aes->base + AES_OUT(i));
++	return ret;
++}
++
++static void load_block(u32 *w, const void *p)
++{
++	const __be32 *b = p;	/* aligned: cra_alignmask */
++
++	w[0] = be32_to_cpu(b[0]);
++	w[1] = be32_to_cpu(b[1]);
++	w[2] = be32_to_cpu(b[2]);
++	w[3] = be32_to_cpu(b[3]);
++}
++
++static void store_block(void *p, const u32 *w)
++{
++	__be32 *b = p;
++
++	b[0] = cpu_to_be32(w[0]);
++	b[1] = cpu_to_be32(w[1]);
++	b[2] = cpu_to_be32(w[2]);
++	b[3] = cpu_to_be32(w[3]);
++}
++
++static void xor_block(u32 *w, const u32 *x)
++{
++	w[0] ^= x[0];
++	w[1] ^= x[1];
++	w[2] ^= x[2];
++	w[3] ^= x[3];
++}
++
++typedef int (*pnx4008_aes_fn)(const u8 *src, u8 *dst, unsigned int blocks, u8 *iv);
++
++static int ecb_enc(const u8 *src, u8 *dst, unsigned int blocks, u8 *iv)
++{
++	u32 w[4];
++	int ret = 0;
++
++	for (; blocks && !ret; blocks--, src += AES_BLOCK_SIZE, dst += AES_BLOCK_SIZE) {
++		load_block(w, src);
++		ret = pnx4008_aes_encrypt(w, w);
++		store_block(dst, w);
++	}
++	return ret;
++}
++
++static int ecb_dec(const u8 *src, u8 *dst, unsigned int blocks, u8 *iv)
++{
++	u32 w[4];
++	int ret = 0;
++
++	for (; blocks && !ret; blocks--, src += AES_BLOCK_SIZE, dst += AES_BLOCK_SIZE) {
++		load_block(w, src);
++		ret = pnx4008_aes_decrypt(w, w);
++		store_block(dst, w);
++	}
++	return ret;
++}
++
++static int cbc_enc(const u8 *src, u8 *dst, unsigned int blocks, u8 *iv)
++{
++	u32 w[4], v[4];
++	int ret = 0;
++
++	load_block(v, iv);
++	for (; blocks && !ret; blocks--, src += AES_BLOCK_SIZE, dst += AES_BLOCK_SIZE) {
++		load_block(w, src);
++		xor_block(v, w);
++		ret = pnx4008_aes_encrypt(v, v);
++		store_block(dst, v);
++	}
++	store_block(iv, v);
++	return ret;
++}
++
++static int cbc_dec(const u8 *src, u8 *dst, unsigned int blocks, u8 *iv)
++{
++	u32 c[4], w[4], v[4];
++	int ret = 0;
++
++	load_block(v, iv);
++	for (; blocks && !ret; blocks--, src += AES_BLOCK_SIZE, dst += AES_BLOCK_SIZE) {
++		load_block(c, src);		/* dst may be the same place */
++		ret = pnx4008_aes_decrypt(c, w);
++		xor_block(w, v);
++		store_block(dst, w);
++		memcpy(v, c, sizeof(v));
++	}
++	store_block(iv, v);
++	return ret;
++}
++
++static int ctr_crypt(const u8 *src, u8 *dst, unsigned int blocks, u8 *iv)
++{
++	u32 w[4], s[4], c[4];
++	int ret = 0;
++
++	load_block(c, iv);
++	for (; blocks && !ret; blocks--, src += AES_BLOCK_SIZE, dst += AES_BLOCK_SIZE) {
++		ret = pnx4008_aes_encrypt(c, s);
++		if (!++c[3] && !++c[2] && !++c[1])
++			++c[0];
++		load_block(w, src);
++		xor_block(w, s);
++		store_block(dst, w);
++	}
++	store_block(iv, c);
++	return ret;
++}
++
++static int pnx4008_aes_crypt(struct skcipher_request *req, u32 mode, pnx4008_aes_fn fn)
++{
++	struct crypto_skcipher *tfm = crypto_skcipher_reqtfm(req);
++	const struct pnx4008_aes_ctx *ctx = crypto_skcipher_ctx(tfm);
++	struct skcipher_walk walk;
++	unsigned int blocks;
++	int ret;
++
++	ret = skcipher_walk_virt(&walk, req, false);
++	while (!ret && (blocks = walk.nbytes / AES_BLOCK_SIZE)) {
++		spin_lock_bh(&aes->lock);
++		ret = pnx4008_aes_load(ctx, mode);
++		if (!ret)
++			ret = fn(walk.src.virt.addr, walk.dst.virt.addr, blocks, walk.iv);
++		spin_unlock_bh(&aes->lock);
++
++		ret = skcipher_walk_done(&walk, ret ?: walk.nbytes % AES_BLOCK_SIZE);
++	}
++
++	if (!ret && walk.nbytes) {	/* less than a block, only with the counter mode */
++		u8 last[AES_BLOCK_SIZE] __aligned(4) = {};
++
++		spin_lock_bh(&aes->lock);
++		ret = pnx4008_aes_load(ctx, mode);
++		if (!ret)
++			ret = fn(last, last, 1, walk.iv);
++		spin_unlock_bh(&aes->lock);
++
++		crypto_xor_cpy(walk.dst.virt.addr, walk.src.virt.addr, last, walk.nbytes);
++		memzero_explicit(last, sizeof(last));
++		ret = skcipher_walk_done(&walk, ret);
++	}
++	return ret;
++}
++
++static int pnx4008_ecb_encrypt(struct skcipher_request *req)
++{
++	return pnx4008_aes_crypt(req, 0, ecb_enc);
++}
++
++static int pnx4008_ecb_decrypt(struct skcipher_request *req)
++{
++	return pnx4008_aes_crypt(req, AES_MODE_DECRYPT, ecb_dec);
++}
++
++static int pnx4008_cbc_encrypt(struct skcipher_request *req)
++{
++	return pnx4008_aes_crypt(req, 0, cbc_enc);
++}
++
++static int pnx4008_cbc_decrypt(struct skcipher_request *req)
++{
++	return pnx4008_aes_crypt(req, AES_MODE_DECRYPT, cbc_dec);
++}
++
++static int pnx4008_ctr_crypt(struct skcipher_request *req)
++{
++	return pnx4008_aes_crypt(req, 0, ctr_crypt);
++}
++
++static int pnx4008_aes_setkey(struct crypto_skcipher *tfm, const u8 *key, unsigned int len)
++{
++	struct pnx4008_aes_ctx *ctx = crypto_skcipher_ctx(tfm);
++	unsigned int i;
++	int ret;
++
++	ret = aes_check_keylen(len);
++	if (ret)
++		return ret;
++	ctx->words = len / 4;
++	for (i = 0; i < ctx->words; i++)
++		ctx->key[i] = get_unaligned_be32(key + 4 * i);
++	return 0;
++}
++
++#define PNX4008_AES_ALG(mode, block, ivlen, enc, dec) {			\
++	.base.cra_name		= #mode "(aes)",			\
++	.base.cra_driver_name	= #mode "-aes-pnx4008",			\
++	.base.cra_priority	= 300,					\
++	.base.cra_flags		= CRYPTO_ALG_KERN_DRIVER_ONLY,		\
++	.base.cra_blocksize	= block,				\
++	.base.cra_ctxsize	= sizeof(struct pnx4008_aes_ctx),	\
++	.base.cra_alignmask	= 3,					\
++	.base.cra_module	= THIS_MODULE,				\
++	.min_keysize		= AES_MIN_KEY_SIZE,			\
++	.max_keysize		= AES_MAX_KEY_SIZE,			\
++	.ivsize			= ivlen,				\
++	.chunksize		= AES_BLOCK_SIZE,			\
++	.setkey			= pnx4008_aes_setkey,			\
++	.encrypt		= enc,					\
++	.decrypt		= dec,					\
++}
++
++static struct skcipher_alg pnx4008_aes_algs[] = {
++	PNX4008_AES_ALG(ecb, AES_BLOCK_SIZE, 0, pnx4008_ecb_encrypt, pnx4008_ecb_decrypt),
++	PNX4008_AES_ALG(cbc, AES_BLOCK_SIZE, AES_BLOCK_SIZE, pnx4008_cbc_encrypt, pnx4008_cbc_decrypt),
++	PNX4008_AES_ALG(ctr, 1, AES_BLOCK_SIZE, pnx4008_ctr_crypt, pnx4008_ctr_crypt),
++};
++
++static void __iomem *pnx4008_aes_map(struct platform_device *pdev, unsigned int n)
++{
++	struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, n);
++
++	return res ? devm_ioremap(&pdev->dev, res->start, resource_size(res)) : NULL;
++}
++
++static int pnx4008_aes_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	int ret;
++
++	if (aes)
++		return -EBUSY;
++	aes = devm_kzalloc(dev, sizeof(*aes), GFP_KERNEL);
++	if (!aes)
++		return -ENOMEM;
++	spin_lock_init(&aes->lock);
++
++	aes->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(aes->base)) {
++		ret = PTR_ERR(aes->base);
++		goto err;
++	}
++	/* single registers in places that others use too, so they are not claimed */
++	aes->hold = pnx4008_aes_map(pdev, 1);
++	aes->clk = pnx4008_aes_map(pdev, 2);
++	if (!aes->hold || !aes->clk) {
++		ret = -ENOMEM;
++		goto err;
++	}
++
++	ret = crypto_register_skciphers(pnx4008_aes_algs, ARRAY_SIZE(pnx4008_aes_algs));
++	if (ret)
++		goto err;
++	dev_info(dev, "AES\n");
++	return 0;
++err:
++	aes = NULL;
++	return dev_err_probe(dev, ret, "cannot start\n");
++}
++
++static int pnx4008_aes_remove(struct platform_device *pdev)
++{
++	crypto_unregister_skciphers(pnx4008_aes_algs, ARRAY_SIZE(pnx4008_aes_algs));
++	aes = NULL;
++	return 0;
++}
++
++static const struct of_device_id pnx4008_aes_match[] = {
++	{ .compatible = "nxp,pnx4008-aes" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, pnx4008_aes_match);
++
++static struct platform_driver pnx4008_aes_driver = {
++	.probe = pnx4008_aes_probe,
++	.remove = pnx4008_aes_remove,
++	.driver = {
++		.name = "pnx4008-aes",
++		.of_match_table = pnx4008_aes_match,
++	},
++};
++module_platform_driver(pnx4008_aes_driver);
++
++MODULE_DESCRIPTION("AES of the PNX4008's crypto unit");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

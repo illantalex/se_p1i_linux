@@ -533,6 +533,12 @@
 			reg = <0x400d2000 0x1000>, <0x400040f8 0x4>;
 		};
 
+		/* AES in the same unit, with its bit in the block control register, and the clock */
+		crypto@400d5000 {
+			compatible = "nxp,pnx4008-aes";
+			reg = <0x400d5000 0x1000>, <0x400d23d0 0x4>, <0x400040f8 0x4>;
+		};
+
 		/*
 		 * PowerVR MBX Lite: registers, the queues for 3D and 2D commands, its clock enable, and
 		 * the display update module, which does not notice what this core draws
