@@ -2,7 +2,7 @@
 /*
  * Sony Ericsson P1i with the Fast-Port as USB host (e.g. for an LTE modem) from the start,
  * without the USB device (Ethernet gadget); the normal device tree switches between the two
- * at run time (p1i-usbmode). Booted with kexec from the normal kernel:
+ * at run time (p1iusb). Booted with kexec from the normal kernel:
  *   DTB=pnx4008-p1i-host ./kexec-deploy.sh
  * Fast-Port VBUS is not supplied: the device needs its own power.
  */

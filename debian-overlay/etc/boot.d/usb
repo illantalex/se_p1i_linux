@@ -1,0 +1,5 @@
+#!/bin/sh
+# Fast-Port: switch between USB device and host as needed, and keep an LTE modem's network up.
+# p1iusb comes with the kernel image (gpiod-multi); it finds out itself what the device tree allows.
+[ -e /usr/local/bin/p1iusb ] || exit 0
+setsid /usr/local/bin/p1iusb </dev/null >/dev/null 2>&1 &

@@ -24,20 +24,21 @@ here. No reflashing; `reboot` returns to Symbian.
 | Memory Stick | Memory Stick Micro slot read/write (`/dev/mspblk0p1`, FAT), 4-bit mode: reads 7.8 MB/s by DMA, writes ~2 MB/s (NOTES-memory-stick-usb.md) |
 | Debian | trixie armel (sysvinit) from the Memory Stick's Linux partition, root shells on the display and serial console; ~12 MB RAM used at idle |
 | USB | device mode on the Fast-Port connector: Ethernet gadget (CDC ECM, 12 Mbit/s), phone 192.168.7.2; `pc-usbnet.sh` on the PC shares its internet connection |
-| USB host | OHCI (full speed) on the Fast-Port, switched to and from device mode by what is plugged in (`p1i-usbmode`, below); tested: SIMCom A7672E LTE modem (RNDIS + AT ports), 6.7 Mbit/s download |
+| USB host | OHCI (full speed) on the Fast-Port, switched to and from device mode by what is plugged in (`p1iusb`, below); tested: SIMCom A7672E LTE modem (RNDIS + AT ports), 6.7 Mbit/s download |
 | Serial | 8250 console on UART6 (optional, needs soldering), UART5 |
 | Wi-Fi | Philips BGW200 (802.11b only): `wlan0`, scan, open and WPA2-PSK (CCMP) networks through `wpa_supplicant`; ~450 KB/s each way, ping ~4 ms; polling (below) |
 | Bluetooth | Philips BGB204 (Bluetooth 1.2) as `hci0`, started by hand with `p1i-bt start`: music to Bluetooth headphones (A2DP) with BlueZ and bluez-alsa, also through the DSP with its equalizer (`p1i-bt music`, 12.68); experimental; calls with sound both ways through the DSP, `call.sh -B` (NOTES-modem-audio.md 12.64 to 12.66); Wi-Fi works at the same time |
 
-Not yet: camera, the GSM
-baseband, power management, and 3D graphics (the PowerVR core's 2D part answers in tests, there is no driver). The kernel does not initialise the display controller or the
-panel itself, so it relies on starting from Symbian.
+Not yet: the camera, calls and data over the phone's own mobile network (of the GSM baseband only the battery, power
+key, LED and sound services are used), changing the processor's speed, Linux's suspend, and a standard battery driver.
+Deep sleep while the display is off works (`pnx4008-idle`, see "Hardware notes"), and so does 3D graphics (`gles/`).
+The kernel does not initialise the display controller or the panel itself, so it relies on starting from Symbian.
 
 ## Repository layout
 
 | Path | What |
 |---|---|
-| `patches/` | The kernel changes, 134 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
+| `patches/` | The kernel changes, 143 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
 | `NOTES-memory-stick-usb.md` | Card reading by DMA, the USB stalls, moving to a bigger card: findings and measurements |
 | `NOTES-powervr-mbx.md` | The PowerVR MBX Lite graphics core: the kernel driver, registers, 2D commands, 3D frames, speed, how it works with the display |
 | `NOTES-crypto-unit.md` | The crypto unit: registers, AES, the random number generator and its driver |
@@ -47,7 +48,7 @@ panel itself, so it relies on starting from Symbian.
 | `busybox.config` | BusyBox 1.37.0: static, armel glibc |
 | `rootfs/` | `inittab` (shells on `ttyS0` and `tty1`), `rcS`, `root/regdump.sh` |
 | `initramfs.list` | Initramfs entries that need root to create (`/dev/console`) |
-| `gpiod-multi.c`, `memdump.c`, `evdump.c`, `p1ikbd.c`, `dsptool.c`, `miccap.c` | One static multi-call binary: libgpiod tools, a `/dev/mem` dumper, an input-event viewer, the keypad daemon, audio DSP experiments, raw microphone capture |
+| `gpiod-multi.c`, `memdump.c`, `evdump.c`, `p1ikbd.c`, `p1iusb.c`, `dsptool.c`, `miccap.c` | One static multi-call binary: libgpiod tools, a `/dev/mem` dumper, an input-event viewer, the keypad daemon, the Fast-Port USB switch with the LTE modem's network, audio DSP experiments, raw microphone capture |
 | `btbgb.c` | Starts the Bluetooth chip (Philips BGB204 on UART7) as `hci0`: reset, baud rate, firmware patch, line discipline, restart when the chip is lost; built on its own. Experimental, see NOTES-modem-audio.md 12.57 to 12.63 |
 | `btsco.c` | Opens a call link to Bluetooth headphones and holds it, for `p1i-bt call`; built on its own, goes to `/usr/local/sbin` |
 | `bgwtool.c` | WLAN (Philips BGW200 on SPI1) from user space, the reference for the kernel driver: firmware boot, Init, scan, connect, WPA2; built on its own, used by `rootfs/root/wlanboot.sh`; not usable while the `bgw200` driver has the module |
@@ -59,7 +60,7 @@ panel itself, so it relies on starting from Symbian.
 | `initramfs-init.sh` | `/init`: switches to a Linux root on the Memory Stick (partition 2) if there is one, else runs the BusyBox system |
 | `mkdebian.sh` | Builds a minimal Debian armel root (sysvinit) as a tarball, on the PC |
 | `docker-build.sh`, `docker/` | The same builds in a container: only Docker needed on the PC |
-| `debian-overlay/` | Files `mkdebian.sh` adds to Debian: `p1i-usbmode` (Fast-Port USB device/host switch), `p1i-lte` (LTE modem network), `p1i-bt` (Bluetooth headphones), `asound.conf` (ALSA's rate converter, the device for Bluetooth headphones) |
+| `debian-overlay/` | Files `mkdebian.sh` adds to Debian: the boot hook for `p1iusb`, `p1i-bt` (Bluetooth headphones), `asound.conf` (ALSA's rate converter, the device for Bluetooth headphones) |
 | `capture.sh` | Runs a command on the phone's serial shell and saves the output on the PC |
 | `pc-usbnet.sh` | On the PC: addresses and NAT for the phone's USB network |
 | `sendfile.sh` | Copies a file from the PC to the phone over the serial shell (base64, md5-checked) |
@@ -251,8 +252,8 @@ module's states and messages.
 ## USB host: LTE modem
 
 The USB block runs either as device (the USB network to the PC) or as host; both drivers
-are in the kernel, only one is bound. The phone starts as device, and `p1i-usbmode`
-(started from `/etc/boot.d/usbmode`) watches the USB transceiver every 2 s:
+are in the kernel, only one is bound. The phone starts as device, and `p1iusb`
+(started from `/etc/boot.d/usb`) watches the USB transceiver every 2 s:
 
 - device -> host when nothing supplies VBUS (neither VBUS valid nor session valid, and the
   device controller is not charging from a VBUS session) but D+ is pulled up: a
@@ -269,8 +270,8 @@ The Fast-Port does not supply VBUS, so the device needs its own power. Tested wi
 SIMCom A7672E board on an 18650 cell, cabled with the SE USB cable and a micro-USB OTG
 adapter: the modem only enables its USB with VBUS present (3.0 V or more), so its micro-USB
 VBUS is fed from the cell through 1 kOhm, and the phone's VBUS contact is insulated. It shows
-up as `usb0` (RNDIS) and `ttyUSB0`-`ttyUSB3` (AT commands on `ttyUSB1`). `/etc/boot.d/lte`
-starts `p1i-lte`, which waits for the modem's interface and runs `udhcpc`
+up as `usb0` (RNDIS) and `ttyUSB0`-`ttyUSB3` (AT commands on `ttyUSB1`). `p1iusb`
+also waits for the modem's interface and runs `udhcpc`
 on it (the modem hands out 192.168.0.100, gateway 192.168.0.1; DNS stays as in
 `/etc/resolv.conf`), again after a replug; the clock is set by NTP over it.
 
@@ -278,7 +279,7 @@ Measured: 6.7 Mbit/s down and 4.5 up over plain HTTP (busybox's TLS manages abou
 ping 25-170 ms. The host keeps the SoC out of STOP mode (STOP kills it), so with the display
 off the phone draws about 35 mA instead of 19 mA. With VBUS from its own cell, the modem
 does not recover from a pulled cable or a host restart by itself: switch it off and on
-(`p1i-usbmode` goes back to device mode after 30 s and to host again once it attaches).
+(`p1iusb` goes back to device mode after 30 s and to host again once it attaches).
 
 ## Debian on the Memory Stick
 

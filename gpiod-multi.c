@@ -18,6 +18,7 @@ int gpiomon_main(int argc, char **argv);
 int memdump_main(int argc, char **argv);
 int evdump_main(int argc, char **argv);
 int p1ikbd_main(int argc, char **argv);
+int p1iusb_main(int argc, char **argv);
 int dsptool_main(int argc, char **argv);
 int uartspy_main(int argc, char **argv);
 int db2001modem_main(int argc, char **argv);
@@ -36,6 +37,7 @@ static const struct {
 	{ "memdump", memdump_main },
 	{ "evdump", evdump_main },
 	{ "p1ikbd", p1ikbd_main },
+	{ "p1iusb", p1iusb_main },
 	{ "dsptool", dsptool_main },
 	{ "uartspy", uartspy_main },
 	{ "db2001modem", db2001modem_main },

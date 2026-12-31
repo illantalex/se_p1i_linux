@@ -1,4 +1,0 @@
-#!/bin/sh
-# Keep an LTE modem's network up whenever the Fast-Port is a USB host (p1i-lte waits for
-# the modem's interface; in device mode usb0 is the gadget and it leaves it alone).
-setsid /usr/local/sbin/p1i-lte </dev/null >/dev/null 2>&1 &

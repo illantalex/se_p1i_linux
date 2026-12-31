@@ -61,10 +61,10 @@ for t in $GPIOD_TOOLS; do
 	OBJS="$OBJS $GPIOD/tools/$t-multi.o"
 done
 # Own small tools (memdump.c: /dev/mem dumper, evdump.c: input event viewer, p1ikbd.c:
-# keypad-to-console daemon, dsptool.c: audio DSP experiments, uartspy.c: modem link sniffer,
+# keypad-to-console daemon, p1iusb.c: Fast-Port USB switch and LTE modem network, dsptool.c: audio DSP experiments, uartspy.c: modem link sniffer,
 # p1imodem.c: raw CAIF frames to the modem, miccap.c: raw microphone capture from the audio DSP)
 # share the binary the same way.
-OWN_TOOLS="memdump evdump p1ikbd dsptool uartspy p1imodem miccap"
+OWN_TOOLS="memdump evdump p1ikbd p1iusb dsptool uartspy p1imodem miccap"
 for t in $OWN_TOOLS; do
 	arm-linux-gnueabi-gcc -O2 -Wall -c -Dmain=${t}_main -o "$GPIOD/tools/$t-multi.o" $t.c
 	OBJS="$OBJS $GPIOD/tools/$t-multi.o"

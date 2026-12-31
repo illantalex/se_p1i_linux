@@ -1,0 +1,43 @@
+From e66da3a97a55f94c7711049d7af02baccdf74194 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Thu, 31 Dec 2026 13:08:26 +0100
+Subject: [PATCH 143/143] ARM: dts: pnx4008-p1i: comments name p1iusb
+
+The program that switches the Fast-Port between device and host is p1iusb
+now, no longer the script p1i-usbmode.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ arch/arm/boot/dts/pnx4008-p1i-host.dts | 2 +-
+ arch/arm/boot/dts/pnx4008-p1i.dts      | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm/boot/dts/pnx4008-p1i-host.dts b/arch/arm/boot/dts/pnx4008-p1i-host.dts
+index dbe4d0f63..7bc7114d6 100644
+--- a/arch/arm/boot/dts/pnx4008-p1i-host.dts
++++ b/arch/arm/boot/dts/pnx4008-p1i-host.dts
+@@ -2,7 +2,7 @@
+ /*
+  * Sony Ericsson P1i with the Fast-Port as USB host (e.g. for an LTE modem) from the start,
+  * without the USB device (Ethernet gadget); the normal device tree switches between the two
+- * at run time (p1i-usbmode). Booted with kexec from the normal kernel:
++ * at run time (p1iusb). Booted with kexec from the normal kernel:
+  *   DTB=pnx4008-p1i-host ./kexec-deploy.sh
+  * Fast-Port VBUS is not supplied: the device needs its own power.
+  */
+diff --git a/arch/arm/boot/dts/pnx4008-p1i.dts b/arch/arm/boot/dts/pnx4008-p1i.dts
+index 0db1b700c..dc423c062 100755
+--- a/arch/arm/boot/dts/pnx4008-p1i.dts
++++ b/arch/arm/boot/dts/pnx4008-p1i.dts
+@@ -456,7 +456,7 @@ idle@40004044 {
+ 		 * LTE modem. It shares the block with the device controller, so only one of the
+ 		 * two drivers may be bound. The device controller is bound at boot; this node
+ 		 * matches no driver, so that ohci-nxp does not touch the transceiver at boot, and
+-		 * p1i-usbmode (Debian) binds usb-ohci to it through driver_override when a device
++		 * p1iusb (Debian) binds usb-ohci to it through driver_override when a device
+ 		 * is plugged in. pnx4008-p1i-host.dts instead boots straight into host mode.
+ 		 */
+ 		ohci: ohci@31020000 {
+-- 
+2.53.0
+

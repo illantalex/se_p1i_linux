@@ -1,5 +1,5 @@
 #!/bin/sh
-# udhcpc event script for the LTE modem (p1i-lte): address and default route. DNS stays as
+# udhcpc event script for the LTE modem (p1iusb): address and default route. DNS stays as
 # in /etc/resolv.conf (public resolvers, reachable over LTE too).
 case $1 in
 deconfig)

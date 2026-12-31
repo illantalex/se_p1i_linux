@@ -5,7 +5,7 @@
 R=$1
 if grep -q "USB host" /proc/device-tree/model 2>/dev/null; then
 	# Booted with the Fast-Port as USB host: usb0, if there, is a modem's network, set up
-	# by DHCP in Debian (p1i-lte); only the DNS and clock parts below apply.
+	# by DHCP in Debian (p1iusb); only the DNS and clock parts below apply.
 	:
 else
 	ip link set usb0 up 2>/dev/null || exit 0
