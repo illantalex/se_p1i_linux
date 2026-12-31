@@ -1,0 +1,46 @@
+From 84e13209b04c5b9181a498400f1e5cab2c9e5928 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Thu, 31 Dec 2026 18:17:00 +0100
+Subject: [PATCH 148/148] ARM: dts: pnx4008-p1i: camera interface
+
+The interface, the cameras' clock, power, reset and select lines, and the
+DMA controller, which the Memory Stick host uses too. The interrupt's
+polarity is what Symbian sets.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ arch/arm/boot/dts/pnx4008-p1i.dts | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/arch/arm/boot/dts/pnx4008-p1i.dts b/arch/arm/boot/dts/pnx4008-p1i.dts
+index dc423c062..2be78df55 100755
+--- a/arch/arm/boot/dts/pnx4008-p1i.dts
++++ b/arch/arm/boot/dts/pnx4008-p1i.dts
+@@ -564,6 +564,24 @@ memstick@20080000 {
+ 			cd-gpios = <&gpio 4 0 GPIO_ACTIVE_LOW>;
+ 		};
+ 
++		/*
++		 * Camera interface: registers and camera clocks, then, shared with the Memory
++		 * Stick, the DMA controller and its clock. CAM_POW, CAM_RST# and CAM_SEL (high =
++		 * main camera's image processor MV9319, low = video-call camera OV6680, high during
++		 * the power-up of both). Interrupt: the polarity is Symbian's.
++		 */
++		camera@400d8000 {
++			compatible = "nxp,pnx4008-camera";
++			reg = <0x400d8000 0x1000>, <0x400040a0 0x4>,
++			      <0x31000000 0x1000>, <0x400040e8 0x4>;
++			interrupts = <4 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&hclk>;
++			i2c-bus = <&i2c1>;
++			power-gpios = <&gpio 5 21 GPIO_ACTIVE_HIGH>;
++			reset-gpios = <&gpio 5 11 GPIO_ACTIVE_LOW>;
++			select-gpios = <&gpio 5 4 GPIO_ACTIVE_HIGH>;
++		};
++
+ 		/*
+ 		 * Philips BGW200 WLAN module (802.11b) on SPI1, schematic BCT1E2: WLAN_CS# =
+ 		 * GPO_02, WLAN_IRQ = GPI_04 (reads low throughout, so the driver polls and only
+-- 
+2.53.0
+
