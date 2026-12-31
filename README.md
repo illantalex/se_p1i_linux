@@ -38,7 +38,7 @@ The kernel does not initialise the display controller or the panel itself, so it
 
 | Path | What |
 |---|---|
-| `patches/` | The kernel changes, 143 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
+| `patches/` | The kernel changes, 146 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
 | `NOTES-memory-stick-usb.md` | Card reading by DMA, the USB stalls, moving to a bigger card: findings and measurements |
 | `NOTES-powervr-mbx.md` | The PowerVR MBX Lite graphics core: the kernel driver, registers, 2D commands, 3D frames, speed, how it works with the display |
 | `NOTES-crypto-unit.md` | The crypto unit: registers, AES, the random number generator and its driver |
@@ -261,6 +261,10 @@ are in the kernel, only one is bound. The phone starts as device, and `p1iusb`
 - host -> device as soon as VBUS appears (a PC), or after 30 s with nothing attached;
 - after a switch the mode is held for 10 s; the gadget's `usb0` gets its address and route
   again when device mode comes back. Switches are logged in `/run/p1i-usbmode.log`.
+
+Without a cable the USB PLL and the 13 MHz main oscillator are off, and run only for a moment
+while the transceiver is read; that saves about 1.1 mA (16.6 mA with the display and the
+modem's radio off). Any access to the USB block without its clock hangs the bus.
 
 Device is the default because the host keeps STOP mode off. It needs a kernel whose device
 tree has the host node (older kernels: the hook does nothing). For host mode from the

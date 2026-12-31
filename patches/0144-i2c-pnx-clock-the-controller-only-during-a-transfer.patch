@@ -1,0 +1,131 @@
+From 389367c8e207f098ffde43d384bb21b65c4a71af Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Thu, 31 Dec 2026 16:47:00 +0100
+Subject: [PATCH 144/146] i2c: pnx: clock the controller only during a transfer
+
+The controller of the PNX4008's USB block is clocked from the USB PLL and
+the main oscillator. As its clock was enabled all the time from the probe
+on, neither could ever be switched off.
+
+Enable the clock for each transfer only. Without it any access to the
+registers hangs the bus or ends in an abort, so the interrupt is off
+meanwhile, and the timeout timer, which stayed armed if a transfer could
+not be started, is stopped. The suspend and resume functions, which only
+switched the clock, are not needed any more.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/i2c/busses/i2c-pnx.c | 49 ++++++++++++++++--------------------
+ 1 file changed, 21 insertions(+), 28 deletions(-)
+
+diff --git a/drivers/i2c/busses/i2c-pnx.c b/drivers/i2c/busses/i2c-pnx.c
+index 80cacfd36..169681b69 100644
+--- a/drivers/i2c/busses/i2c-pnx.c
++++ b/drivers/i2c/busses/i2c-pnx.c
+@@ -518,6 +518,16 @@ i2c_pnx_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
+ 	struct i2c_pnx_algo_data *alg_data = adap->algo_data;
+ 	u32 stat;
+ 
++	/*
++	 * Clocked only while a transfer runs. The USB block's controller on the PNX4008 needs the
++	 * USB PLL and the main oscillator, and must not be touched without them, so its
++	 * interrupt is off meanwhile too.
++	 */
++	rc = clk_prepare_enable(alg_data->clk);
++	if (rc)
++		return rc;
++	enable_irq(alg_data->irq);
++
+ 	dev_dbg(&alg_data->adapter.dev,
+ 		"%s(): entering: %d messages, stat = %04x.\n",
+ 		__func__, num, ioread32(I2C_REG_STS(alg_data)));
+@@ -596,6 +606,9 @@ i2c_pnx_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
+ 		}
+ 	}
+ 
++	/* Still armed if the transfer did not start */
++	del_timer_sync(&alg_data->mif.timer);
++
+ 	bus_reset_if_active(alg_data);
+ 
+ 	/* Cleanup to be sure... */
+@@ -608,6 +621,9 @@ i2c_pnx_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
+ 
+ 	cpu_latency_qos_remove_request(&alg_data->qos);
+ 
++	disable_irq(alg_data->irq);
++	clk_disable_unprepare(alg_data->clk);
++
+ 	if (completed != num)
+ 		return ((rc < 0) ? rc : -EREMOTEIO);
+ 
+@@ -624,30 +640,6 @@ static const struct i2c_algorithm pnx_algorithm = {
+ 	.functionality = i2c_pnx_func,
+ };
+ 
+-#ifdef CONFIG_PM_SLEEP
+-static int i2c_pnx_controller_suspend(struct device *dev)
+-{
+-	struct i2c_pnx_algo_data *alg_data = dev_get_drvdata(dev);
+-
+-	clk_disable_unprepare(alg_data->clk);
+-
+-	return 0;
+-}
+-
+-static int i2c_pnx_controller_resume(struct device *dev)
+-{
+-	struct i2c_pnx_algo_data *alg_data = dev_get_drvdata(dev);
+-
+-	return clk_prepare_enable(alg_data->clk);
+-}
+-
+-static SIMPLE_DEV_PM_OPS(i2c_pnx_pm,
+-			 i2c_pnx_controller_suspend, i2c_pnx_controller_resume);
+-#define PNX_I2C_PM	(&i2c_pnx_pm)
+-#else
+-#define PNX_I2C_PM	NULL
+-#endif
+-
+ static int i2c_pnx_probe(struct platform_device *pdev)
+ {
+ 	unsigned long tmp;
+@@ -735,14 +727,17 @@ static int i2c_pnx_probe(struct platform_device *pdev)
+ 		goto out_clock;
+ 	}
+ 	ret = devm_request_irq(&pdev->dev, alg_data->irq, i2c_pnx_interrupt,
+-			       0, pdev->name, alg_data);
++			       IRQF_NO_AUTOEN, pdev->name, alg_data);
+ 	if (ret)
+ 		goto out_clock;
+ 
++	/* From here on the transfers switch it */
++	clk_disable_unprepare(alg_data->clk);
++
+ 	/* Register this adapter with the I2C subsystem */
+ 	ret = i2c_add_numbered_adapter(&alg_data->adapter);
+ 	if (ret < 0)
+-		goto out_clock;
++		return ret;
+ 
+ 	dev_dbg(&pdev->dev, "%s: Master at %pap, irq %d.\n",
+ 		alg_data->adapter.name, &res->start, alg_data->irq);
+@@ -759,7 +754,6 @@ static int i2c_pnx_remove(struct platform_device *pdev)
+ 	struct i2c_pnx_algo_data *alg_data = platform_get_drvdata(pdev);
+ 
+ 	i2c_del_adapter(&alg_data->adapter);
+-	clk_disable_unprepare(alg_data->clk);
+ 
+ 	return 0;
+ }
+@@ -776,7 +770,6 @@ static struct platform_driver i2c_pnx_driver = {
+ 	.driver = {
+ 		.name = "pnx-i2c",
+ 		.of_match_table = of_match_ptr(i2c_pnx_of_match),
+-		.pm = PNX_I2C_PM,
+ 	},
+ 	.probe = i2c_pnx_probe,
+ 	.remove = i2c_pnx_remove,
+-- 
+2.53.0
+

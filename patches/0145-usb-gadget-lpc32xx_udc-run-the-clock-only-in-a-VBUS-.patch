@@ -1,0 +1,451 @@
+From cc902c22c733437e17a36afe96241837c7b1055f Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Thu, 31 Dec 2026 16:47:01 +0100
+Subject: [PATCH 145/146] usb: gadget: lpc32xx_udc: run the clock only in a
+ VBUS session
+
+With a gadget driver bound the clock stayed on after the first session, and
+it was switched with the spinlock held, where starting an oscillator is not
+possible.
+
+Switch it on when VBUS comes and off when it is gone, outside the spinlock.
+Without the clock an access to the registers hangs the bus on the PNX4008:
+the block's interrupts are off meanwhile, and everything that can run
+without a session checks for the clock first. A mutex keeps the VBUS work,
+the probe and the gadget driver's unbinding apart.
+
+Before the clock goes off, wait until D- is low. Clearing the device status
+on a suspended bus, as it is after the cable was pulled, is a remote
+wake-up: the controller drives D- high for some milliseconds. Stopped in
+the middle of that it held D- high until the next plug-in, where the host
+saw a low-speed device that did not answer (5 of 6 plug-ins; with the wait
+5 of 5 were right, and the transceiver showed D- high for 50 ms at most).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/usb/gadget/udc/lpc32xx_udc.c | 212 +++++++++++++++++----------
+ 1 file changed, 131 insertions(+), 81 deletions(-)
+
+diff --git a/drivers/usb/gadget/udc/lpc32xx_udc.c b/drivers/usb/gadget/udc/lpc32xx_udc.c
+index c8de0e96e..d409151ac 100644
+--- a/drivers/usb/gadget/udc/lpc32xx_udc.c
++++ b/drivers/usb/gadget/udc/lpc32xx_udc.c
+@@ -165,6 +165,7 @@ struct lpc32xx_udc {
+ 	u32			realized_eps;
+ 
+ 	/* VBUS detection, pullup, and power flags */
++	struct mutex		vbus_lock;	/* VBUS sessions, and the clock switched with them */
+ 	u8			vbus;
+ 	u8			last_vbus;
+ 	/* No deep idle states while connected: they stop the AHB under the DMA */
+@@ -182,7 +183,7 @@ struct lpc32xx_udc {
+ 	/* USB device peripheral - various */
+ 	struct lpc32xx_ep	ep[NUM_ENDPOINTS];
+ 	bool			enabled;
+-	bool			clocked;
++	bool			clocked;	/* changes under lock; no register access without */
+ 	bool			suspended;
+ 	int                     ep0state;
+ 	atomic_t                enabled_ep_cnt;
+@@ -540,7 +541,7 @@ static int udc_show(struct seq_file *s, void *unused)
+ 		   udc->suspended ? ", suspended" : "",
+ 		   udc->driver ? udc->driver->driver.name : "(none)");
+ 
+-	if (udc->enabled && udc->vbus) {
++	if (udc->clocked) {
+ 		void __iomem *b = udc->udp_baseaddr;
+ 
+ 		/* Per-endpoint bits: DMA request, enable, end of transfer, new DD, error */
+@@ -978,24 +979,63 @@ static void udc_dd_free(struct lpc32xx_udc *udc, struct lpc32xx_usbd_dd_gad *dd)
+  * USB setup and shutdown functions
+  *
+  */
+-/* Enables or disables most of the USB system clocks when low power mode is
+- * needed. Clocks are typically started on a connection event, and disabled
+- * when a cable is disconnected */
+-static void udc_clk_set(struct lpc32xx_udc *udc, int enable)
++/*
++ * Clearing the device status while the bus is suspended, as it is after the cable was pulled, is
++ * a remote wake-up: the controller drives D- high for some milliseconds. Without its clock it
++ * never stops, and at the next plug-in the PC sees a low-speed device that does not answer. So
++ * wait until the transceiver has seen D- low twice in a row.
++ */
++static void udc_wait_lines_idle(struct lpc32xx_udc *udc)
+ {
+-	if (enable != 0) {
+-		if (udc->clocked)
+-			return;
++	int i, low = 0;
++	s32 v;
+ 
+-		udc->clocked = 1;
+-		clk_prepare_enable(udc->usb_slv_clk);
+-	} else {
+-		if (!udc->clocked)
+-			return;
++	flush_work(&udc->pullup_job);
++	for (i = 0; i < 10 && low < 2; i++) {
++		msleep(20);
++		v = i2c_smbus_read_byte_data(udc->isp1301_i2c_client,
++					     ISP1301_I2C_INTERRUPT_SOURCE);
++		low = v >= 0 && (v & INT_DM_HI) ? 0 : low + 1;
++	}
++	if (low < 2)
++		dev_warn(udc->dev, "D- still high, stopping the clock anyway\n");
++}
+ 
+-		udc->clocked = 0;
++/*
++ * Enables or disables the USB clocks: on while there is a VBUS session. Without them any
++ * register access hangs the bus, so everything that can run without a session checks
++ * udc->clocked under the lock, and the block's interrupts are off meanwhile.
++ * Must be called without lock: starting the clock can sleep.
++ */
++static int udc_clk_set(struct lpc32xx_udc *udc, int enable)
++{
++	unsigned long flags;
++	int i, ret;
++
++	if (enable == udc->clocked)
++		return 0;
++
++	if (enable) {
++		ret = clk_prepare_enable(udc->usb_slv_clk);
++		if (ret) {
++			dev_err(udc->dev, "failed to start USB device clock: %d\n", ret);
++			return ret;
++		}
++		spin_lock_irqsave(&udc->lock, flags);
++		udc->clocked = true;
++		spin_unlock_irqrestore(&udc->lock, flags);
++		for (i = IRQ_USB_LP; i <= IRQ_USB_DEVDMA; i++)
++			enable_irq(udc->udp_irq[i]);
++	} else {
++		udc_wait_lines_idle(udc);
++		for (i = IRQ_USB_LP; i <= IRQ_USB_DEVDMA; i++)
++			disable_irq(udc->udp_irq[i]);
++		spin_lock_irqsave(&udc->lock, flags);
++		udc->clocked = false;
++		spin_unlock_irqrestore(&udc->lock, flags);
+ 		clk_disable_unprepare(udc->usb_slv_clk);
+ 	}
++	return 0;
+ }
+ 
+ /* Set/reset USB device address */
+@@ -1474,7 +1514,7 @@ static void nuke(struct lpc32xx_ep *ep, int status)
+ 		done(ep, req, status);
+ 	}
+ 
+-	if (status == -ESHUTDOWN) {
++	if (status == -ESHUTDOWN && ep->udc->clocked) {
+ 		uda_disable_hwepint(ep->udc, ep->hwep_num);
+ 		udc_disable_hwep(ep->udc, ep->hwep_num);
+ 	}
+@@ -1618,18 +1658,22 @@ static int lpc32xx_ep_disable(struct usb_ep *_ep)
+ 	nuke(ep, -ESHUTDOWN);
+ 
+ 	/* Clear all DMA statuses for this EP */
+-	udc_ep_dma_disable(udc, ep->hwep_num);
+-	writel(1 << ep->hwep_num, USBD_EOTINTCLR(udc->udp_baseaddr));
+-	writel(1 << ep->hwep_num, USBD_NDDRTINTCLR(udc->udp_baseaddr));
+-	writel(1 << ep->hwep_num, USBD_SYSERRTINTCLR(udc->udp_baseaddr));
+-	writel(1 << ep->hwep_num, USBD_DMARCLR(udc->udp_baseaddr));
++	if (udc->clocked) {
++		udc_ep_dma_disable(udc, ep->hwep_num);
++		writel(1 << ep->hwep_num, USBD_EOTINTCLR(udc->udp_baseaddr));
++		writel(1 << ep->hwep_num, USBD_NDDRTINTCLR(udc->udp_baseaddr));
++		writel(1 << ep->hwep_num, USBD_SYSERRTINTCLR(udc->udp_baseaddr));
++		writel(1 << ep->hwep_num, USBD_DMARCLR(udc->udp_baseaddr));
++	}
+ 
+ 	/* Remove the DD pointer in the UDCA */
+ 	udc->udca_v_base[ep->hwep_num] = 0;
+ 
+ 	/* Disable and reset endpoint and interrupt */
+-	uda_clear_hwepint(udc, ep->hwep_num);
+-	udc_unrealize_hwep(udc, ep->hwep_num);
++	if (udc->clocked) {
++		uda_clear_hwepint(udc, ep->hwep_num);
++		udc_unrealize_hwep(udc, ep->hwep_num);
++	}
+ 
+ 	ep->hwep_num = 0;
+ 
+@@ -1707,6 +1751,10 @@ static int lpc32xx_ep_enable(struct usb_ep *_ep,
+ 		break;
+ 	}
+ 	spin_lock_irqsave(&udc->lock, flags);
++	if (!udc->clocked) {
++		spin_unlock_irqrestore(&udc->lock, flags);
++		return -ESHUTDOWN;
++	}
+ 
+ 	/* Initialize endpoint to match the selected descriptor */
+ 	ep->is_in = (desc->bEndpointAddress & USB_DIR_IN) != 0;
+@@ -1834,6 +1882,14 @@ static int lpc32xx_ep_queue(struct usb_ep *_ep,
+ 	       _req, _req->length, _req->buf, ep->is_in, _req->zero);
+ 
+ 	spin_lock_irqsave(&udc->lock, flags);
++	if (!udc->clocked) {
++		if (ep->lep) {
++			usb_gadget_unmap_request(&udc->gadget, _req, ep->is_in);
++			udc_dd_free(udc, req->dd_desc_ptr);
++		}
++		spin_unlock_irqrestore(&udc->lock, flags);
++		return -ESHUTDOWN;
++	}
+ 
+ 	_req->status = -EINPROGRESS;
+ 	_req->actual = 0;
+@@ -1918,6 +1974,10 @@ static int lpc32xx_ep_set_halt(struct usb_ep *_ep, int value)
+ 
+ 	udc = ep->udc;
+ 	spin_lock_irqsave(&udc->lock, flags);
++	if (!udc->clocked) {
++		spin_unlock_irqrestore(&udc->lock, flags);
++		return -ESHUTDOWN;
++	}
+ 
+ 	if (value == 1) {
+ 		/* stall */
+@@ -2255,7 +2315,9 @@ static void udc_dd_timer(struct timer_list *t)
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&udc->lock, flags);
+-	if (ep->dd_waits) {
++	if (!udc->clocked) {
++		;	/* the VBUS session is over */
++	} else if (ep->dd_waits) {
+ 		if (ep->req_pending && !list_empty(&ep->queue))
+ 			udc_handle_dma_ep(udc, ep);
+ 	} else if (!udc_lost_eot(udc, ep) && ep->req_pending && !list_empty(&ep->queue)) {
+@@ -2574,16 +2636,14 @@ static void udc_handle_ep0_out(struct lpc32xx_udc *udc)
+ /* Must be called without lock */
+ static int lpc32xx_get_frame(struct usb_gadget *gadget)
+ {
+-	int frame;
++	int frame = -EINVAL;
+ 	unsigned long flags;
+ 	struct lpc32xx_udc *udc = to_udc(gadget);
+ 
+-	if (!udc->clocked)
+-		return -EINVAL;
+-
+ 	spin_lock_irqsave(&udc->lock, flags);
+ 
+-	frame = (int) udc_get_current_frame(udc);
++	if (udc->clocked)
++		frame = (int) udc_get_current_frame(udc);
+ 
+ 	spin_unlock_irqrestore(&udc->lock, flags);
+ 
+@@ -2603,12 +2663,13 @@ static int lpc32xx_set_selfpowered(struct usb_gadget *gadget, int is_on)
+ }
+ 
+ /*
+- * vbus is here!  turn everything on that's ready
+- * Must be called without lock
++ * vbus is here!  turn everything on that's ready, or it is gone: turn everything off
++ * Must be called with vbus_lock, without lock
+  */
+ static int lpc32xx_vbus_session(struct usb_gadget *gadget, int is_active)
+ {
+ 	unsigned long flags;
++	int ret;
+ 	struct lpc32xx_udc *udc = to_udc(gadget);
+ 
+ 	if (is_active && !cpu_latency_qos_request_active(&udc->pm_qos))
+@@ -2618,43 +2679,27 @@ static int lpc32xx_vbus_session(struct usb_gadget *gadget, int is_active)
+ 
+ 	gpiod_set_value_cansleep(udc->charge_gpio, is_active);
+ 
+-	spin_lock_irqsave(&udc->lock, flags);
+-
+-	/* Doesn't need lock */
+-	if (udc->driver) {
+-		udc_clk_set(udc, 1);
+-		if (is_active) {
+-			udc_enable(udc);
+-			pullup(udc, 1);
+-		} else {
+-			/*
+-			 * The bus's suspend event ends the requests only if it comes after VBUS was
+-			 * seen to be gone. Otherwise they stayed queued, and the timer that looks
+-			 * after them kept running on battery.
+-			 */
+-			stop_activity(udc);
+-		}
+-	} else {
+-		stop_activity(udc);
+-		pullup(udc, 0);
+-
++	if (is_active) {
++		ret = udc_clk_set(udc, 1);
++		if (ret)
++			return ret;
++		spin_lock_irqsave(&udc->lock, flags);
++		udc_enable(udc);
++		pullup(udc, 1);
+ 		spin_unlock_irqrestore(&udc->lock, flags);
++	} else if (udc->clocked) {
+ 		/*
+-		 *  Wait for all the endpoints to disable,
+-		 *  before disabling clocks. Don't wait if
+-		 *  endpoints are not enabled.
++		 * The bus's suspend event ends the requests only if it comes after VBUS was seen
++		 * to be gone. Otherwise they stayed queued, and the timer that looks after them
++		 * kept running on battery. This also disables the endpoints, through the gadget
++		 * driver's disconnect.
+ 		 */
+-		if (atomic_read(&udc->enabled_ep_cnt))
+-			wait_event_interruptible(udc->ep_disable_wait_queue,
+-				 (atomic_read(&udc->enabled_ep_cnt) == 0));
+-
+ 		spin_lock_irqsave(&udc->lock, flags);
+-
++		stop_activity(udc);
++		spin_unlock_irqrestore(&udc->lock, flags);
+ 		udc_clk_set(udc, 0);
+ 	}
+ 
+-	spin_unlock_irqrestore(&udc->lock, flags);
+-
+ 	return 0;
+ }
+ 
+@@ -3020,8 +3065,13 @@ static irqreturn_t lpc32xx_usb_devdma_irq(int irq, void *_udc)
+ static void vbus_work(struct lpc32xx_udc *udc)
+ {
+ 	u8 value;
++	int osc;
+ 
++	mutex_lock(&udc->vbus_lock);
+ 	if (udc->enabled != 0) {
++		/* Keeps the clock's oscillator running between the transfers */
++		osc = clk_prepare(udc->usb_slv_clk);
++
+ 		/* Discharge VBUS real quick */
+ 		i2c_smbus_write_byte_data(udc->isp1301_i2c_client,
+ 			ISP1301_I2C_OTG_CONTROL_1, OTG1_VBUS_DISCHRG);
+@@ -3054,7 +3104,11 @@ static void vbus_work(struct lpc32xx_udc *udc)
+ 			udc->last_vbus = udc->vbus;
+ 			lpc32xx_vbus_session(&udc->gadget, udc->vbus);
+ 		}
++
++		if (!osc)
++			clk_unprepare(udc->usb_slv_clk);
+ 	}
++	mutex_unlock(&udc->vbus_lock);
+ }
+ 
+ static irqreturn_t lpc32xx_usb_vbus_irq(int irq, void *_udc)
+@@ -3103,6 +3157,9 @@ static int lpc32xx_start(struct usb_gadget *gadget,
+ static int lpc32xx_stop(struct usb_gadget *gadget)
+ {
+ 	struct lpc32xx_udc *udc = to_udc(gadget);
++	unsigned long flags;
++
++	mutex_lock(&udc->vbus_lock);
+ 
+ 	i2c_smbus_write_byte_data(udc->isp1301_i2c_client,
+ 		ISP1301_I2C_INTERRUPT_FALLING | ISP1301_I2C_REG_CLEAR_ADDR, ~0);
+@@ -3117,9 +3174,9 @@ static int lpc32xx_stop(struct usb_gadget *gadget)
+ 	udc->driver = NULL;
+ 
+ 	if (udc->clocked) {
+-		spin_lock(&udc->lock);
++		spin_lock_irqsave(&udc->lock, flags);
+ 		stop_activity(udc);
+-		spin_unlock(&udc->lock);
++		spin_unlock_irqrestore(&udc->lock, flags);
+ 
+ 		/*
+ 		 *  Wait for all the endpoints to disable,
+@@ -3130,12 +3187,11 @@ static int lpc32xx_stop(struct usb_gadget *gadget)
+ 			wait_event_interruptible(udc->ep_disable_wait_queue,
+ 				(atomic_read(&udc->enabled_ep_cnt) == 0));
+ 
+-		spin_lock(&udc->lock);
+ 		udc_clk_set(udc, 0);
+-		spin_unlock(&udc->lock);
+ 	}
+ 
+ 	udc->enabled = 0;
++	mutex_unlock(&udc->vbus_lock);
+ 
+ 	return 0;
+ }
+@@ -3240,6 +3296,7 @@ static int lpc32xx_udc_probe(struct platform_device *pdev)
+ 	 */
+ 
+ 	spin_lock_init(&udc->lock);
++	mutex_init(&udc->vbus_lock);
+ 
+ 	/* Get IRQs */
+ 	for (i = 0; i < 4; i++) {
+@@ -3365,8 +3422,10 @@ static int lpc32xx_udc_probe(struct platform_device *pdev)
+ 	 * cable in at boot): pullup() does nothing without the clock, so the gadget did not
+ 	 * disconnect at shutdown and a kexec left D+ high.
+ 	 */
++	mutex_lock(&udc->vbus_lock);
+ 	if (!udc->vbus)
+ 		udc_clk_set(udc, 0);
++	mutex_unlock(&udc->vbus_lock);
+ 
+ 	dev_info(udc->dev, "%s version %s\n", driver_name, DRIVER_VERSION);
+ 	return 0;
+@@ -3409,9 +3468,11 @@ static int lpc32xx_udc_remove(struct platform_device *pdev)
+ 	for (i = 0; i < NUM_ENDPOINTS; i++)
+ 		del_timer_sync(&udc->ep[i].dd_timer);
+ 
+-	udc_clk_set(udc, 1);
+-	udc_disable(udc);
+-	pullup(udc, 0);
++	if (udc_clk_set(udc, 1) == 0) {
++		udc_disable(udc);
++		pullup(udc, 0);
++		udc_clk_set(udc, 0);
++	}
+ 
+ 	device_init_wakeup(&pdev->dev, 0);
+ 	remove_debug_file(udc);
+@@ -3420,8 +3481,6 @@ static int lpc32xx_udc_remove(struct platform_device *pdev)
+ 	dma_free_coherent(&pdev->dev, UDCA_BUFF_SIZE,
+ 			  udc->udca_v_base, udc->udca_p_base);
+ 
+-	clk_disable_unprepare(udc->usb_slv_clk);
+-
+ 	return 0;
+ }
+ 
+@@ -3437,13 +3496,6 @@ static int lpc32xx_udc_suspend(struct platform_device *pdev, pm_message_t mesg)
+ 
+ 		/* Disable clocking */
+ 		udc_clk_set(udc, 0);
+-
+-		/* Keep clock flag on, so we know to re-enable clocks
+-		   on resume */
+-		udc->clocked = 1;
+-
+-		/* Kill global USB clock */
+-		clk_disable_unprepare(udc->usb_slv_clk);
+ 	}
+ 
+ 	return 0;
+@@ -3453,10 +3505,8 @@ static int lpc32xx_udc_resume(struct platform_device *pdev)
+ {
+ 	struct lpc32xx_udc *udc = platform_get_drvdata(pdev);
+ 
+-	if (udc->clocked) {
+-		/* Enable global USB clock */
+-		clk_prepare_enable(udc->usb_slv_clk);
+-
++	/* A VBUS session was running: its clock was on */
++	if (udc->last_vbus) {
+ 		/* Enable clocking */
+ 		udc_clk_set(udc, 1);
+ 
+-- 
+2.53.0
+
