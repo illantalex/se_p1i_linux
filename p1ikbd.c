@@ -14,6 +14,7 @@
  *   Back           Ctrl-C; Shift + Back = Ctrl-D
  *   @ (side key)   Tab (shell completion)
  *   arrows, jog    cursor keys; jog press = Enter
+ *   camera key     half pressed F11, fully F12 (fbshell's camera app); these do not repeat
  *   held keys      repeat after 500 ms, 30 per second (not Shift, Alt or the "." multi-tap)
  *
  *   p1ikbd [-f]    -f: stay in the foreground and log keys to stderr
@@ -40,6 +41,9 @@ struct key {
 	const char *normal, *shift, *alt;
 };
 
+#define F11	"\033[23~"
+#define F12	"\033[24~"
+
 /* Letters: shift = upper case; alt = what is printed on the key (red digits on both halves). */
 static const struct key keys[] = {
 	{ KEY_Q, "q", "Q", "@" }, { KEY_W, "w", "W", "/" },
@@ -62,6 +66,8 @@ static const struct key keys[] = {
 	{ KEY_UP, "\033[A", "\033[A", "\033[A" }, { KEY_DOWN, "\033[B", "\033[B", "\033[B" },
 	{ KEY_BACK, "\003", "\004", "\003" },		/* Ctrl-C, Shift: Ctrl-D */
 	{ KEY_EMAIL, "\t", "\t", "\t" },		/* side "@" key: Tab */
+	{ KEY_CAMERA_FOCUS, F11, F11, F11 },		/* the camera key half pressed */
+	{ KEY_CAMERA, F12, F12, F12 },			/* and fully */
 };
 
 /* Cycled by repeated presses of "."; the first entry is what a single press gives. */
@@ -201,7 +207,8 @@ static void press(unsigned int code)
 		fprintf(stderr, "key %u shift %d alt %d -> %s\n", code, shift, alt,
 			out[0] == '\033' ? "ESC..." : out);
 	type(out);
-	set_repeat(code, out);
+	if (code != KEY_CAMERA && code != KEY_CAMERA_FOCUS)
+		set_repeat(code, out);
 
 	if (shift == MOD_ONCE)
 		shift = MOD_OFF;

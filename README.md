@@ -93,6 +93,7 @@ Kernel patches, in short:
 | Shift, then Alt | Ctrl for the next key (e.g. Ctrl-Z) |
 | `@` side key | Tab |
 | arrows, jog dial | cursor keys; jog press = Enter |
+| camera key | half pressed F11, fully pressed F12 (used by fbshell's camera app) |
 | held key | repeats after 0.5 s, 30 per second (not Shift, Alt or the `.` multi-tap) |
 
 It grabs the input devices, so stop it (`killall p1ikbd`) before using `evdump`.
