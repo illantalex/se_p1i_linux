@@ -1,0 +1,58 @@
+From 1a8b68007ceb5ccae9f6b3c429e4205d9c739a47 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Thu, 31 Dec 2026 13:08:26 +0100
+Subject: [PATCH 142/143] usb: gadget: lpc32xx_udc: disconnect at shutdown also
+ without a replug
+
+With a gadget driver waiting and the cable in at boot, the probe starts
+the gadget and then switches the controller's clock off as "not used yet".
+pullup() does nothing without the clock, so until the next replug the
+shutdown did not take the D+ pull-up away: after a kexec the host saw only
+a short disconnect when the next kernel set the transceiver up.
+
+Leave the clock on if a VBUS session runs already. Also wait for the work
+item that writes the transceiver, or the kexec could come first.
+
+Tested with three kexecs in a row: the host now sees the disconnect
+before the next kernel starts.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/usb/gadget/udc/lpc32xx_udc.c | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/usb/gadget/udc/lpc32xx_udc.c b/drivers/usb/gadget/udc/lpc32xx_udc.c
+index 0c99dc528..c8de0e96e 100644
+--- a/drivers/usb/gadget/udc/lpc32xx_udc.c
++++ b/drivers/usb/gadget/udc/lpc32xx_udc.c
+@@ -3146,6 +3146,11 @@ static void lpc32xx_udc_shutdown(struct platform_device *dev)
+ 	struct lpc32xx_udc *udc = platform_get_drvdata(dev);
+ 
+ 	pullup(udc, 0);
++	/*
++	 * The transceiver is written from a work item. Without waiting for it a kexec could win:
++	 * D+ stayed high, and the PC saw only a short disconnect when the next kernel started.
++	 */
++	flush_work(&udc->pullup_job);
+ }
+ 
+ /*
+@@ -3355,8 +3360,13 @@ static int lpc32xx_udc_probe(struct platform_device *pdev)
+ 	device_init_wakeup(dev, 1);
+ 	create_debug_file(udc);
+ 
+-	/* Disable clocks for now */
+-	udc_clk_set(udc, 0);
++	/*
++	 * Disable clocks for now. Not with a VBUS session already running (gadget driver waiting,
++	 * cable in at boot): pullup() does nothing without the clock, so the gadget did not
++	 * disconnect at shutdown and a kexec left D+ high.
++	 */
++	if (!udc->vbus)
++		udc_clk_set(udc, 0);
+ 
+ 	dev_info(udc->dev, "%s version %s\n", driver_name, DRIVER_VERSION);
+ 	return 0;
+-- 
+2.53.0
+
