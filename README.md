@@ -19,7 +19,7 @@ here. No reflashing; `reboot` returns to Symbian.
 | Buses | I2C1/I2C2, SoC GPIO, STMPE801 GPIO expander |
 | Sound | ALSA playback, 8-48 kHz stereo, through the audio DSP on a stream Symbian started (headphones; see the handover's README) |
 | FM radio | Si4703 tuner (`/dev/radio0`, `fm.sh`), its audio through the DSP to speaker or headphones, switchable with ALSA playback (below) |
-| Camera | the small video-call camera (OV6680): `/dev/video0`, 176x144 and 128x96 at 12 frames a second (below); not yet the main camera |
+| Cameras | the main 3 megapixel camera (`/dev/video1`): viewfinder up to 320x240, autofocus, JPEG photos up to 2048x1536; the small video-call camera (`/dev/video0`): 176x144 and 128x96 at 12 frames a second (below) |
 | Touchscreen | `lpc32xx_ts` (`/dev/input/event1`) |
 | RTC | the SoC RTC Symbian keeps running (UTC), set from NTP |
 | Memory Stick | Memory Stick Micro slot read/write (`/dev/mspblk0p1`, FAT), 4-bit mode: reads 7.8 MB/s by DMA, writes ~2 MB/s (NOTES-memory-stick-usb.md) |
@@ -30,7 +30,7 @@ here. No reflashing; `reboot` returns to Symbian.
 | Wi-Fi | Philips BGW200 (802.11b only): `wlan0`, scan, open and WPA2-PSK (CCMP) networks through `wpa_supplicant`; ~450 KB/s each way, ping ~4 ms; polling (below) |
 | Bluetooth | Philips BGB204 (Bluetooth 1.2) as `hci0`, started by hand with `p1i-bt start`: music to Bluetooth headphones (A2DP) with BlueZ and bluez-alsa, also through the DSP with its equalizer (`p1i-bt music`, 12.68); experimental; calls with sound both ways through the DSP, `call.sh -B` (NOTES-modem-audio.md 12.64 to 12.66); Wi-Fi works at the same time |
 
-Not yet: the main (3 megapixel) camera, calls and data over the phone's own mobile network (of the GSM baseband only the battery, power
+Not yet: the camera light, calls and data over the phone's own mobile network (of the GSM baseband only the battery, power
 key, LED and sound services are used), changing the processor's speed, Linux's suspend, and a standard battery driver.
 Deep sleep while the display is off works (`pnx4008-idle`, see "Hardware notes"), and so does 3D graphics (`gles/`).
 The kernel does not initialise the display controller or the panel itself, so it relies on starting from Symbian.
@@ -39,7 +39,7 @@ The kernel does not initialise the display controller or the panel itself, so it
 
 | Path | What |
 |---|---|
-| `patches/` | The kernel changes, 148 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
+| `patches/` | The kernel changes, 149 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
 | `NOTES-memory-stick-usb.md` | Card reading by DMA, the USB stalls, moving to a bigger card: findings and measurements |
 | `NOTES-powervr-mbx.md` | The PowerVR MBX Lite graphics core: the kernel driver, registers, 2D commands, 3D frames, speed, how it works with the display |
 | `NOTES-crypto-unit.md` | The crypto unit: registers, AES, the random number generator and its driver |
@@ -58,7 +58,7 @@ The kernel does not initialise the display controller or the panel itself, so it
 | `mbx3d/` | The same for the 3D part: triangles and a cube with textures, also on the display; with `-DDRM` through the kernel driver, with tests of the driver |
 | `gles/` | OpenGL ES 1.1 and EGL on the kernel driver, with tests on the PC and demos |
 | `quake/` | Quake (TyrQuake) on `gles/` and the floating point unit; the game's data is not included |
-| `p1i-camera-settings.py` | Makes the small camera's settings file out of a copy of the phone's own ROM (see "Camera") |
+| `p1i-camera-settings.py` | Makes the small camera's settings file out of a copy of the phone's own ROM (see "Cameras") |
 | `initramfs-init.sh` | `/init`: switches to a Linux root on the Memory Stick (partition 2) if there is one, else runs the BusyBox system |
 | `mkdebian.sh` | Builds a minimal Debian armel root (sysvinit) as a tarball, on the PC |
 | `docker-build.sh`, `docker/` | The same builds in a container: only Docker needed on the PC |
@@ -123,7 +123,7 @@ What the build cannot provide, because it is not ours to distribute:
   phone's ROM to the card (`D:\other\firmware\`) at every handover, and Linux's init puts
   them into `/lib/firmware` (see below);
 - the settings of the small camera: `p1i-camera-settings.py` makes them from a copy of the
-  phone's own ROM (see "Camera");
+  phone's own ROM (see "Cameras");
 - the handover's Symbian app (`linuxhandover.sisx`): it needs the UIQ 3.1 SDK, the CSL ARM
   toolchain and ActivePerl from a Windows install (see the handover project's README). The
   bare-metal payload it loads, `p1i_linux.bin`, is built here (`payload` above).
@@ -162,11 +162,38 @@ When changing the kernel, commit in `linux/` and refresh the series:
 rm patches/*.patch && git -C linux format-patch -o ../patches v6.1.2..p1i
 ```
 
-## Camera
+## Cameras
 
-The small video-call camera, an OmniVision OV6680, is `/dev/video0` (driver
-`pnx4008-camera`): NV12, 176x144 or 128x96, 12 frames a second. It has power only while a
-program is streaming.
+Both cameras share one driver, `pnx4008-camera`, and one connection to the processor, so only
+one of them can stream at a time; the other then reports "Device or resource busy".
+
+### Main camera
+
+`/dev/video1`, 3 megapixels with autofocus, behind an image processor of its own (Motion
+MV9319), which also makes the JPEG files. It needs no settings file. A full-size photo:
+
+    v4l2-ctl -d /dev/video1 --set-fmt-video=width=2048,height=1536,pixelformat=JPEG \
+        --stream-mmap=1 --stream-count=1 --stream-to=photo.jpg
+
+That takes about 5 seconds from power-off: the driver waits for the automatic exposure and
+focuses before it takes the photo. Out of a running viewfinder that is already in focus it
+is 1 to 2 seconds.
+
+| Format | Sizes |
+|---|---|
+| JPEG | 2048x1536, 1600x1200, 1280x960, 1152x864, 1024x768, 800x600, 640x480 |
+| NV12, 14 to 17 frames a second (measured indoors) | 320x240, 176x144, 144x176, 160x120, 128x96, 96x128 |
+
+Controls: `brightness`, `contrast`, `white_balance_auto_preset` (1 automatic, 2 tungsten,
+3 fluorescent, 6 daylight, 8 cloudy), `zoom_absolute` (0 to 21, less for large photos, none
+at 2048x1536), `compression_quality`, `auto_focus_start` and `auto_focus_status`. The camera
+stays on for up to 5 seconds between two streams while a program keeps it open, so that a
+viewfinder can turn into a photo. The light is not supported.
+
+### Small camera
+
+The video-call camera, an OmniVision OV6680, is `/dev/video0`: NV12, 176x144 or 128x96, 12
+frames a second. It has power only while a program is streaming.
 
 Its register values are Sony Ericsson's and not in this repository. Make them once from a
 copy of your own phone's ROM (as it lies in memory from 0xf8000000 on) and put them on the
@@ -175,16 +202,13 @@ card, from where `/init` copies them to `/lib/firmware` at every start:
     ./p1i-camera-settings.py rom.bin ov6680.bin
     # to the card as other/firmware/p1i-camera/ov6680.bin; do not publish it
 
-Without that file the camera stays off and the kernel log says what is missing. A picture,
+Without that file the small camera stays off and the kernel log says what is missing. A picture,
 after 30 frames for the automatic exposure:
 
     v4l2-ctl -d /dev/video0 --set-fmt-video=width=176,height=144,pixelformat=NV12 \
         --stream-mmap --stream-skip=30 --stream-count=1 --stream-to=picture.nv12
 
 The control `test_pattern` lays colour bars over the picture; it does not replace it.
-
-The main camera has an image processor of its own (Motion MV9319). It has power and answers
-over I2C, but there is no driver for it yet.
 
 ## FM radio
 

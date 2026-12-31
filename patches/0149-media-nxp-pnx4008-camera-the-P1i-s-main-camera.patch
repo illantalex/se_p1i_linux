@@ -1,0 +1,1543 @@
+From c39bc5459dbc699fd4ff3db1ae68cc588af8ea18 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Thu, 31 Dec 2026 19:11:55 +0100
+Subject: [PATCH] media: nxp: pnx4008-camera: the P1i's main camera
+
+The 3 megapixel autofocus camera of the Sony Ericsson P1i, behind a Motion
+MV9319 image processor, as /dev/video1: a viewfinder in NV12 up to 320x240
+and photos as JPEG files up to 2048x1536, with controls for brightness,
+contrast, white balance, zoom, JPEG quality and autofocus.
+
+Both cameras are at the same interface, so only one can stream; the other
+gets EBUSY.
+
+A photo needs the viewfinder's automatic exposure and the autofocus first,
+so starting a JPEG stream does what is missing of these. The camera stays
+powered for 5 seconds between two streams while its device is open: a
+program can then go from the viewfinder to a photo without starting over.
+
+The image processor sends the photo again every 160 ms. Its length is known
+only from the DMA and the end mark: up to the last few bytes stay in the
+interface's FIFO, so start one burst by software at the end of the frame and
+look for the mark. A photo that is not whole is returned as an error.
+
+The 320x240 photo size is left out, because its files have their header
+three times. The camera light is not supported.
+
+Tested on the P1i: all sizes, the photos' restart markers and end, the
+controls, viewfinder, autofocus, photo and viewfinder in a row, a program
+killed while streaming, v4l2-compliance without streaming (49 of 49 for both
+cameras). Not tested: a kexec while streaming.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/media/platform/nxp/Kconfig          |   8 +-
+ drivers/media/platform/nxp/pnx4008-camera.c | 989 ++++++++++++++++----
+ 2 files changed, 816 insertions(+), 181 deletions(-)
+
+diff --git a/drivers/media/platform/nxp/Kconfig b/drivers/media/platform/nxp/Kconfig
+index 8730e1c3c..add23f857 100644
+--- a/drivers/media/platform/nxp/Kconfig
++++ b/drivers/media/platform/nxp/Kconfig
+@@ -23,9 +23,11 @@ config VIDEO_PNX4008_CAMERA
+ 	select VIDEOBUF2_CORE
+ 	select VIDEOBUF2_MEMOPS
+ 	help
+-	  The camera interface of the PNX4008 with the video-call camera of
+-	  the Sony Ericsson P1i (OmniVision OV6680). The camera's settings
+-	  come from the firmware file p1i-camera/ov6680.bin.
++	  The camera interface of the PNX4008 with the two cameras of the
++	  Sony Ericsson P1i: the video-call camera (OmniVision OV6680),
++	  whose settings come from the firmware file p1i-camera/ov6680.bin,
++	  and the main camera (Motion MV9319) with viewfinder, autofocus
++	  and JPEG photos up to 2048x1536.
+ 
+ # mem2mem drivers
+ 
+diff --git a/drivers/media/platform/nxp/pnx4008-camera.c b/drivers/media/platform/nxp/pnx4008-camera.c
+index dd90f16b3..ca0b899a6 100644
+--- a/drivers/media/platform/nxp/pnx4008-camera.c
++++ b/drivers/media/platform/nxp/pnx4008-camera.c
+@@ -1,16 +1,24 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+- * Camera interface of the Philips/NXP PNX4008 with the video-call camera of the Sony Ericsson
+- * P1i, an OmniVision OV6680: 176x144 or 128x96 at 12 frames a second, NV12.
++ * Camera interface of the Philips/NXP PNX4008 with the two cameras of the Sony Ericsson P1i,
++ * which share its data lines, so that only one of them can run at a time.
+  *
+- * The camera's register values are not part of this driver. They come from the firmware file
+- * p1i-camera/ov6680.bin (see struct cam_section), which p1i-camera-settings.py makes from a
+- * copy of the phone's own ROM. Without it streaming fails and the camera stays off. Power and
+- * clocks are on only while streaming.
++ * The first video device is the video-call camera, an OmniVision OV6680: 176x144 or 128x96 at
++ * 12 frames a second, NV12. Its register values are not part of this driver. They come from the
++ * firmware file p1i-camera/ov6680.bin (see struct cam_section), which p1i-camera-settings.py
++ * makes from a copy of the phone's own ROM. Without it streaming fails and the camera stays off.
++ *
++ * The second one is the main camera, 3 megapixels with autofocus, behind an image processor of
++ * its own, a Motion MV9319: pictures up to 320x240 in NV12 for a viewfinder and photos up to
++ * 2048x1536 as finished JPEG files. It runs its own software and takes commands over I2C.
++ *
++ * Power and clocks are on only while streaming; for the main camera also for some seconds
++ * between two streams, so that a photo can follow the viewfinder with its focus and exposure.
+  *
+  * The interface hands its data to the PL080 DMA controller, one request line for the
+- * brightness and one for the colours. The Memory Stick driver uses channel 6 of the same
+- * controller; the registers written here are per channel, or have an effect on set bits only.
++ * brightness (or the JPEG file) and one for the colours. The Memory Stick driver uses channel 6
++ * of the same controller; the registers written here are per channel, or have an effect on set
++ * bits only.
+  */
+ 
+ #include <linux/clk.h>
+@@ -71,6 +79,7 @@
+ /* Camera clock register; bits 1 to 3 also route the clocks to one of the two cameras */
+ #define CAMCLK_CIF		BIT(5)
+ #define CAMCLK_ALL		(BIT(1) | BIT(2) | BIT(3))
++#define CAMCLK_MAIN		(BIT(1) | BIT(2))
+ #define CAMCLK_SMALL		(BIT(2) | BIT(3))
+ 
+ #define DMA_CLK_EN		BIT(0)
+@@ -106,6 +115,43 @@
+ #define OV6680_AUTO_WHITE	BIT(1)
+ #define OV6680_AUTO_GAIN	BIT(2)
+ 
++/*
++ * The main camera's image processor; names by their effect. Register 0x5b opens the flash
++ * memory with its software and must never be written.
++ */
++#define MV9319_ADDR		0x28
++#define MV9319_READY		0x01
++#define MV9319_READY_YES	0x19		/* its software has started */
++#define MV9319_CMD		0x04
++#define MV9319_CMD_GO		BIT(0)
++#define MV9319_CMD_DONE		BIT(6)
++#define MV9319_CMD_BUSY		GENMASK(7, 6)
++#define MV9319_SIZE		0x07
++#define MV9319_SIZE_PHOTO	BIT(7)
++#define MV9319_BRIGHTNESS	0x0e
++#define MV9319_EXPOSURE_MODE	0x0f
++#define MV9319_WHITE		0x14
++#define MV9319_WHITE_AUTO	0x80
++#define MV9319_FOCUS		0x19		/* 1: focus once */
++#define MV9319_ZOOM		0x1b
++#define MV9319_CONTRAST		0x20
++#define MV9319_MODE		0x21
++#define MV9319_MODE_PREVIEW	0x80
++#define MV9319_MODE_PHOTO	0x40
++#define MV9319_FPS_MIN		0x26
++#define MV9319_FPS_MAX		0x27
++#define MV9319_QUALITY		0x2b
++#define MV9319_STARTED		0x2f
++#define MV9319_FOCUS_STATUS	0x30
++#define MV9319_OK		0xbb		/* in the two registers above */
++#define MV9319_FAILED		0xcb
++#define MV9319_LIGHT		0x96
++#define MV9319_LIGHT_OFF	1
++#define MV9319_NEGATIVE		BIT(7)		/* for brightness and contrast */
++
++#define MV9319_SETTLE_MS	1500		/* automatic exposure */
++#define MV9319_IDLE_MS		5000		/* power off after this long without a stream */
++
+ /*
+  * The firmware file: "P1iCAM1\0", then sections up to the end of the file, each with the
+  * register and value pairs to write, in this order.
+@@ -125,11 +171,27 @@ struct cam_lli {
+ 
+ struct cam_size {
+ 	u32 width, height;
++	u8 code, zoom;			/* main camera: its number, and the largest zoom step */
+ };
+ 
+-static const struct cam_size cam_sizes[] = { { 176, 144 }, { 128, 96 } };
+-#define CAM_MAX_BYTES		(176 * 144 * 3 / 2)
+-#define CAM_LLI_MAX		(CAM_MAX_BYTES / SZ_4K + 2)	/* for each half */
++static const struct cam_size cam_small_sizes[] = { { 176, 144 }, { 128, 96 } };
++
++static const struct cam_size cam_main_sizes[] = {
++	{ 320, 240, 5, 21 }, { 176, 144, 4, 21 }, { 144, 176, 3, 21 }, { 160, 120, 2, 21 },
++	{ 128, 96, 1, 21 }, { 96, 128, 0, 21 },
++};
++
++static const struct cam_size cam_photo_sizes[] = {
++	{ 2048, 1536, 0x0e, 0 }, { 1600, 1200, 0x0d, 2 }, { 1280, 960, 0x0b, 6 },
++	{ 1152, 864, 0x0a, 7 }, { 1024, 768, 0x09, 10 }, { 800, 600, 0x08, 15 },
++	{ 640, 480, 0x07, 21 },
++};
++
++#define CAM_NV12_MAX		(320 * 240 * 3 / 2)
++#define CAM_PHOTO_MIN		SZ_128K
++#define CAM_PHOTO_MAX		(1408 * SZ_1K)	/* for the largest size; Symbian allows 1399 kB */
++#define CAM_LLI_Y		(CAM_PHOTO_MAX / SZ_4K + 2)
++#define CAM_LLI_C		(CAM_NV12_MAX / SZ_4K + 2)
+ 
+ /*
+  * Waiting for the end of a frame, then for the start of one, with a buffer; the interface
+@@ -142,12 +204,30 @@ struct cam_buffer {
+ 	struct list_head list;
+ };
+ 
++struct pnx4008_cam;
++
++/* One of the two cameras, with its video device */
++struct cam_dev {
++	struct pnx4008_cam *cam;
++	struct video_device vdev;
++	struct vb2_queue queue;
++	struct v4l2_ctrl_handler ctrls;
++	bool main;
++
++	const struct cam_size *size;
++	bool jpeg;
++
++	struct list_head buffers;	/* under cam->slock */
++};
++
++/* What the main camera is doing */
++enum cam_main_mode { CAM_MAIN_IDLE, CAM_MAIN_PREVIEW, CAM_MAIN_PHOTO };
++
+ struct pnx4008_cam {
+ 	struct device *dev;
+ 	struct v4l2_device v4l2;
+-	struct video_device vdev;
+-	struct vb2_queue queue;
+-	struct mutex lock;		/* the device and its queue */
++	struct cam_dev small, main;
++	struct mutex lock;		/* both devices and their queues */
+ 	struct i2c_adapter *i2c;
+ 
+ 	void __iomem *cif, *clk, *dma, *dma_clk;
+@@ -156,7 +236,7 @@ struct pnx4008_cam {
+ 	struct pm_qos_request qos;
+ 	int irq;
+ 
+-	struct v4l2_ctrl_handler ctrls;
++	/* small camera */
+ 	struct {
+ 		struct v4l2_ctrl *autoexp, *exposure;
+ 	};
+@@ -165,15 +245,25 @@ struct pnx4008_cam {
+ 	};
+ 	struct v4l2_ctrl *autowhite, *pattern;
+ 
+-	const struct cam_size *size;
+-	bool powered;
++	/* main camera */
++	struct v4l2_ctrl *brightness, *contrast, *white, *zoom, *quality;
++	struct v4l2_ctrl *focus_start, *focus_status;
++	struct mutex cmd_lock;		/* one command to its image processor at a time */
++	struct work_struct focus_work;
++	struct delayed_work idle_work;
++	enum cam_main_mode mode;
++	unsigned long preview_since;	/* jiffies */
++	bool focused;			/* since the last photo; under cmd_lock */
++	bool abort;			/* the machine is going down */
++
++	struct cam_dev *powered;	/* the camera that is on, if any */
++	struct cam_dev *active;		/* the one that streams */
+ 
+ 	struct cam_lli *lli;
+ 	dma_addr_t lli_dma;
+ 
+ 	spinlock_t slock;		/* what follows, and the running interface */
+ 	enum cam_state state;
+-	struct list_head buffers;
+ 	struct cam_buffer *cur;
+ 	unsigned int sequence;
+ 	unsigned int stuck;		/* overflows in a row */
+@@ -182,9 +272,10 @@ struct pnx4008_cam {
+ /* ---- buffers: single pages, seen uncached by everyone ------------------------------------- */
+ 
+ /*
+- * A frame is 10 pages. videobuf2-dma-contig would want them in a row, which this machine cannot
+- * promise after some hours (no CMA, no compaction), and videobuf2-dma-sg maps them cached into
+- * the program, where the ARM926's cache by virtual address would show old data.
++ * A frame is 10 to 29 pages, a photo up to 352. videobuf2-dma-contig would want them in a row,
++ * which this machine cannot promise after some hours (no CMA, no compaction), and
++ * videobuf2-dma-sg maps them cached into the program, where the ARM926's cache by virtual
++ * address would show old data.
+  */
+ struct cam_mem {
+ 	struct vb2_vmarea_handler handler;
+@@ -294,29 +385,39 @@ static const struct vb2_mem_ops cam_memops = {
+ 	.mmap		= cam_mem_mmap,
+ };
+ 
+-/* ---- the camera chip ---------------------------------------------------------------------- */
++/* ---- the small camera's chip --------------------------------------------------------------- */
+ 
+-static int ov6680_write(struct pnx4008_cam *cam, u8 reg, u8 val)
++static int cam_i2c_write(struct pnx4008_cam *cam, u8 addr, u8 reg, u8 val)
+ {
+ 	u8 buf[] = { reg, val };
+-	struct i2c_msg msg = { .addr = OV6680_ADDR, .len = sizeof(buf), .buf = buf };
++	struct i2c_msg msg = { .addr = addr, .len = sizeof(buf), .buf = buf };
+ 	int ret = i2c_transfer(cam->i2c, &msg, 1);
+ 
+ 	return ret == 1 ? 0 : ret < 0 ? ret : -EIO;
+ }
+ 
+-static int ov6680_read(struct pnx4008_cam *cam, u8 reg)
++static int cam_i2c_read(struct pnx4008_cam *cam, u8 addr, u8 reg)
+ {
+ 	u8 val;
+ 	struct i2c_msg msg[] = {
+-		{ .addr = OV6680_ADDR, .len = 1, .buf = &reg },
+-		{ .addr = OV6680_ADDR, .flags = I2C_M_RD, .len = 1, .buf = &val },
++		{ .addr = addr, .len = 1, .buf = &reg },
++		{ .addr = addr, .flags = I2C_M_RD, .len = 1, .buf = &val },
+ 	};
+ 	int ret = i2c_transfer(cam->i2c, msg, ARRAY_SIZE(msg));
+ 
+ 	return ret == ARRAY_SIZE(msg) ? val : ret < 0 ? ret : -EIO;
+ }
+ 
++static int ov6680_write(struct pnx4008_cam *cam, u8 reg, u8 val)
++{
++	return cam_i2c_write(cam, OV6680_ADDR, reg, val);
++}
++
++static int ov6680_read(struct pnx4008_cam *cam, u8 reg)
++{
++	return cam_i2c_read(cam, OV6680_ADDR, reg);
++}
++
+ static int ov6680_update(struct pnx4008_cam *cam, u8 reg, u8 mask, u8 bits)
+ {
+ 	int val = ov6680_read(cam, reg);
+@@ -341,8 +442,8 @@ static int ov6680_write_section(struct pnx4008_cam *cam, const struct firmware *
+ 		pos += s->count * sizeof(s->regs[0]);
+ 		if (s->type != type)
+ 			continue;
+-		if (type == CAM_SEC_SIZE && (le16_to_cpu(s->width) != cam->size->width ||
+-					     le16_to_cpu(s->height) != cam->size->height))
++		if (type == CAM_SEC_SIZE && (le16_to_cpu(s->width) != cam->small.size->width ||
++					     le16_to_cpu(s->height) != cam->small.size->height))
+ 			continue;
+ 		for (i = 0; i < s->count; i++) {
+ 			ret = ov6680_write(cam, s->regs[i][0], s->regs[i][1]);
+@@ -354,13 +455,13 @@ static int ov6680_write_section(struct pnx4008_cam *cam, const struct firmware *
+ 	return -ENOENT;
+ }
+ 
+-static int cam_s_ctrl(struct v4l2_ctrl *ctrl)
++static int ov6680_s_ctrl(struct v4l2_ctrl *ctrl)
+ {
+-	struct pnx4008_cam *cam = container_of(ctrl->handler, struct pnx4008_cam, ctrls);
++	struct pnx4008_cam *cam = container_of(ctrl->handler, struct pnx4008_cam, small.ctrls);
+ 	bool on;
+ 	int ret;
+ 
+-	if (!cam->powered)
++	if (cam->powered != &cam->small)
+ 		return 0;		/* written when streaming starts */
+ 
+ 	switch (ctrl->id) {
+@@ -384,10 +485,267 @@ static int cam_s_ctrl(struct v4l2_ctrl *ctrl)
+ 	return -EINVAL;
+ }
+ 
+-static const struct v4l2_ctrl_ops cam_ctrl_ops = { .s_ctrl = cam_s_ctrl };
++static const struct v4l2_ctrl_ops ov6680_ctrl_ops = { .s_ctrl = ov6680_s_ctrl };
+ 
+ static const char * const cam_patterns[] = { "Disabled", "Color Bars over the Picture" };
+ 
++/* ---- the main camera's image processor ------------------------------------------------------ */
++
++static int mv9319_wait(struct pnx4008_cam *cam, u8 reg, u8 mask, u8 want, unsigned int ms)
++{
++	unsigned long end = jiffies + msecs_to_jiffies(ms);
++	int i, val;
++
++	for (i = 0;; i++) {
++		bool late = time_after(jiffies, end);
++
++		val = cam_i2c_read(cam, MV9319_ADDR, reg);
++		if (val < 0)
++			return val;
++		if ((val & mask) == want)
++			return 0;
++		if (READ_ONCE(cam->abort))
++			return -ESHUTDOWN;
++		if (late) {
++			dev_err(cam->dev, "main camera: register %02x stays %02x\n", reg, val);
++			return -ETIMEDOUT;
++		}
++		if (i < 30)
++			usleep_range(1000, 2000);
++		else
++			usleep_range(10000, 12000);
++	}
++}
++
++/* A value, "go", and the image processor's answer. Focusing takes one to two seconds. */
++static int mv9319_cmd(struct pnx4008_cam *cam, u8 reg, u8 val)
++{
++	int ret;
++
++	lockdep_assert_held(&cam->cmd_lock);
++	ret = cam_i2c_write(cam, MV9319_ADDR, reg, val);
++	if (!ret)
++		ret = mv9319_wait(cam, MV9319_CMD, MV9319_CMD_BUSY, 0, 2000);
++	if (!ret)
++		ret = cam_i2c_write(cam, MV9319_ADDR, MV9319_CMD, MV9319_CMD_GO);
++	if (!ret)
++		ret = mv9319_wait(cam, MV9319_CMD, MV9319_CMD_DONE, MV9319_CMD_DONE, 5000);
++	return ret;
++}
++
++static int mv9319_cmds(struct pnx4008_cam *cam, const u8 (*cmd)[2], unsigned int n)
++{
++	int ret = 0;
++
++	for (; n && !ret; n--, cmd++)
++		ret = mv9319_cmd(cam, (*cmd)[0], (*cmd)[1]);
++	return ret;
++}
++
++static u8 mv9319_level(s32 val)
++{
++	return val < 0 ? -val | MV9319_NEGATIVE : val;
++}
++
++static u8 mv9319_white(s32 preset)
++{
++	switch (preset) {
++	case V4L2_WHITE_BALANCE_DAYLIGHT:
++		return 1;
++	case V4L2_WHITE_BALANCE_FLUORESCENT:
++		return 2;
++	case V4L2_WHITE_BALANCE_INCANDESCENT:
++		return 4;
++	case V4L2_WHITE_BALANCE_CLOUDY:
++		return 6;
++	default:
++		return MV9319_WHITE_AUTO;
++	}
++}
++
++static int mv9319_levels(struct pnx4008_cam *cam)
++{
++	const u8 cmds[][2] = {
++		{ MV9319_CONTRAST, mv9319_level(cam->contrast->cur.val) },
++		{ MV9319_BRIGHTNESS, mv9319_level(cam->brightness->cur.val) },
++	};
++
++	return mv9319_cmds(cam, cmds, ARRAY_SIZE(cmds));
++}
++
++/* After power-up. Order and values of this and the next two as in Symbian */
++static int mv9319_start(struct pnx4008_cam *cam)
++{
++	static const u8 setup[][2] = {
++		{ 0xd0, 0x20 }, { 0x40, 0x61 }, { 0x42, 0x01 },
++		{ 0x49, 0x7f }, { 0x47, 0x01 }, { 0x80, 0x03 },
++	};
++	static const u8 cmds[][2] = {
++		{ 0x09, 3 }, { 0x0c, 4 }, { MV9319_WHITE, MV9319_WHITE_AUTO }, { 0x11, 4 },
++	};
++	int i, ret = 0;
++
++	mutex_lock(&cam->cmd_lock);
++	for (i = 0; i < ARRAY_SIZE(setup) && !ret; i++)
++		ret = cam_i2c_write(cam, MV9319_ADDR, setup[i][0], setup[i][1]);
++	usleep_range(1000, 2000);
++	if (!ret)
++		ret = mv9319_wait(cam, MV9319_READY, 0xff, MV9319_READY_YES, 3000);
++	if (!ret)
++		ret = cam_i2c_write(cam, MV9319_ADDR, MV9319_LIGHT, MV9319_LIGHT_OFF);
++	msleep(100);
++	if (!ret)
++		ret = mv9319_cmds(cam, cmds, ARRAY_SIZE(cmds));
++	if (!ret)
++		ret = mv9319_levels(cam);
++	mutex_unlock(&cam->cmd_lock);
++	return ret;
++}
++
++static int mv9319_preview(struct pnx4008_cam *cam, const struct cam_size *size)
++{
++	const u8 cmds[][2] = {
++		{ MV9319_MODE, MV9319_MODE_PREVIEW },
++		{ MV9319_ZOOM, cam->zoom->cur.val },
++		{ MV9319_WHITE, mv9319_white(cam->white->cur.val) },
++		{ 0x0c, 4 },
++		{ MV9319_EXPOSURE_MODE, 1 },
++		{ MV9319_STARTED, 0 },
++		{ 0xb0, 0 },
++		{ MV9319_SIZE, size->code },
++	};
++	/* Frames per second: 15 in poor light, 30 in good light */
++	static const u8 rate[][2] = {
++		{ MV9319_FPS_MIN, 5 }, { MV9319_FPS_MAX, 5 },
++		{ MV9319_FPS_MAX, 30 }, { MV9319_FPS_MIN, 15 },
++	};
++	bool stale = cam->mode == CAM_MAIN_PHOTO;
++	int ret;
++
++	mutex_lock(&cam->cmd_lock);
++	ret = mv9319_cmds(cam, cmds, ARRAY_SIZE(cmds));
++	if (!ret)
++		ret = mv9319_wait(cam, MV9319_STARTED, 0xff, MV9319_OK, 5000);
++	if (!ret)
++		ret = mv9319_cmds(cam, rate, ARRAY_SIZE(rate));
++	if (!ret && stale)		/* the controls may have changed since */
++		ret = mv9319_levels(cam);
++	mutex_unlock(&cam->cmd_lock);
++	cam->mode = CAM_MAIN_PREVIEW;
++	cam->preview_since = jiffies;
++	return ret;
++}
++
++/* The image processor then sends the photo again and again, as a JPEG file every 160 ms */
++static int mv9319_photo(struct pnx4008_cam *cam, const struct cam_size *size)
++{
++	s32 white = cam->white->cur.val;
++	const u8 cmds[][2] = {
++		{ MV9319_ZOOM, min_t(s32, cam->zoom->cur.val, size->zoom) },
++		{ MV9319_QUALITY, 255 - 235 * cam->quality->cur.val / 100 },
++		{ MV9319_MODE, MV9319_MODE_PHOTO },
++		{ MV9319_WHITE, white == V4L2_WHITE_BALANCE_AUTO ? 0 : mv9319_white(white) },
++		{ 0x0c, 0 },
++		{ MV9319_STARTED, 0 },
++		{ 0xb0, 0x39 },
++		{ MV9319_SIZE, size->code | MV9319_SIZE_PHOTO },
++	};
++	int ret;
++
++	mutex_lock(&cam->cmd_lock);
++	ret = mv9319_cmds(cam, cmds, ARRAY_SIZE(cmds));
++	if (!ret)
++		ret = mv9319_wait(cam, MV9319_STARTED, 0xff, MV9319_OK, 5000);
++	cam->focused = false;		/* the next photo is of something else */
++	mutex_unlock(&cam->cmd_lock);
++	cam->mode = CAM_MAIN_PHOTO;
++	return ret;
++}
++
++/* Focuses once. That it cannot find a sharp picture is not an error. */
++static int mv9319_focus(struct pnx4008_cam *cam)
++{
++	static const u8 cmds[][2] = { { MV9319_FOCUS_STATUS, 0 }, { MV9319_FOCUS, 1 } };
++	unsigned long end;
++	int ret, val = 0;
++
++	v4l2_ctrl_s_ctrl(cam->focus_status, V4L2_AUTO_FOCUS_STATUS_BUSY);
++	mutex_lock(&cam->cmd_lock);
++	ret = mv9319_cmds(cam, cmds, ARRAY_SIZE(cmds));
++	end = jiffies + 5 * HZ;
++	while (!ret) {
++		val = cam_i2c_read(cam, MV9319_ADDR, MV9319_FOCUS_STATUS);
++		if (val < 0)
++			ret = val;
++		else if (READ_ONCE(cam->abort))
++			ret = -ESHUTDOWN;
++		else if (val == MV9319_OK || val == MV9319_FAILED || time_after(jiffies, end))
++			break;
++		msleep(20);
++	}
++	cam->focused = !ret;
++	mutex_unlock(&cam->cmd_lock);
++	v4l2_ctrl_s_ctrl(cam->focus_status, !ret && val == MV9319_OK ?
++			 V4L2_AUTO_FOCUS_STATUS_REACHED : V4L2_AUTO_FOCUS_STATUS_FAILED);
++	return ret;
++}
++
++static void mv9319_focus_work(struct work_struct *work)
++{
++	mv9319_focus(container_of(work, struct pnx4008_cam, focus_work));
++}
++
++static int mv9319_s_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct pnx4008_cam *cam = container_of(ctrl->handler, struct pnx4008_cam, main.ctrls);
++	u8 reg, val;
++	int ret;
++
++	/* Everything is sent again when the viewfinder starts, before each photo too */
++	if (cam->powered != &cam->main || cam->mode != CAM_MAIN_PREVIEW)
++		return 0;
++
++	switch (ctrl->id) {
++	case V4L2_CID_BRIGHTNESS:
++		reg = MV9319_BRIGHTNESS;
++		val = mv9319_level(ctrl->val);
++		break;
++	case V4L2_CID_CONTRAST:
++		reg = MV9319_CONTRAST;
++		val = mv9319_level(ctrl->val);
++		break;
++	case V4L2_CID_AUTO_N_PRESET_WHITE_BALANCE:
++		reg = MV9319_WHITE;
++		val = mv9319_white(ctrl->val);
++		break;
++	case V4L2_CID_ZOOM_ABSOLUTE:
++		reg = MV9319_ZOOM;
++		val = ctrl->val;
++		break;
++	case V4L2_CID_AUTO_FOCUS_START:
++		/* Not from here: it takes a while, and the frames would wait */
++		schedule_work(&cam->focus_work);
++		return 0;
++	default:			/* the quality: for the next photo */
++		return 0;
++	}
++	mutex_lock(&cam->cmd_lock);
++	ret = mv9319_cmd(cam, reg, val);
++	mutex_unlock(&cam->cmd_lock);
++	return ret;
++}
++
++static const struct v4l2_ctrl_ops mv9319_ctrl_ops = { .s_ctrl = mv9319_s_ctrl };
++
++/* The size of a buffer */
++static unsigned int cam_bytes(const struct cam_dev *d)
++{
++	unsigned int pixels = d->size->width * d->size->height;
++
++	return d->jpeg ? clamp_t(unsigned int, PAGE_ALIGN(pixels), CAM_PHOTO_MIN, CAM_PHOTO_MAX) :
++			 pixels * 3 / 2;
++}
++
+ /* ---- the interface and its DMA; under cam->slock while streaming --------------------------- */
+ 
+ static void __iomem *cam_dma_reg(struct pnx4008_cam *cam, int ch, unsigned int reg)
+@@ -410,7 +768,7 @@ static void cam_dma_stop(struct pnx4008_cam *cam)
+ static void cam_dma_channel(struct pnx4008_cam *cam, int ch, unsigned int req, u32 src,
+ 			    struct cam_mem *m, unsigned int offset, unsigned int len)
+ {
+-	unsigned int i = ch == DMA_CH_Y ? 0 : CAM_LLI_MAX;
++	unsigned int i = ch == DMA_CH_Y ? 0 : CAM_LLI_Y;
+ 	struct cam_lli *l = &cam->lli[i];
+ 
+ 	for (;; i++) {
+@@ -440,16 +798,22 @@ static void cam_dma_channel(struct pnx4008_cam *cam, int ch, unsigned int req, u
+ /* Gives the next queued buffer to the DMA controller, if there is one */
+ static bool cam_dma_start(struct pnx4008_cam *cam)
+ {
+-	unsigned int y = cam->size->width * cam->size->height;
++	struct cam_dev *d = cam->active;
++	unsigned int y = d->size->width * d->size->height;
+ 	struct cam_mem *m;
+ 
+ 	if (!cam->cur) {
+-		cam->cur = list_first_entry_or_null(&cam->buffers, struct cam_buffer, list);
++		cam->cur = list_first_entry_or_null(&d->buffers, struct cam_buffer, list);
+ 		if (!cam->cur)
+ 			return false;
+ 		list_del(&cam->cur->list);
+ 	}
+ 	m = vb2_plane_cookie(&cam->cur->vb.vb2_buf, 0);
++	if (d->jpeg) {
++		/* The whole buffer; how long the photo is shows only at its end */
++		cam_dma_channel(cam, DMA_CH_Y, DMA_REQ_Y, CIF_DATA_Y, m, 0, m->n * PAGE_SIZE);
++		return true;
++	}
+ 	cam_dma_channel(cam, DMA_CH_Y, DMA_REQ_Y, CIF_DATA_Y, m, 0, y);
+ 	cam_dma_channel(cam, DMA_CH_C, DMA_REQ_C, CIF_DATA_C, m, y, y / 2);
+ 	return true;
+@@ -489,6 +853,47 @@ static bool cam_dma_finish(struct pnx4008_cam *cam)
+ 	return ok;
+ }
+ 
++/*
++ * At the end of a photo. Some of its last bytes, less than a burst, can still be in the FIFO;
++ * a burst started from here fetches them, with something after them that does not matter.
++ * Returns the length, or 0 if the photo is not whole.
++ */
++static unsigned int cam_photo_finish(struct pnx4008_cam *cam)
++{
++	struct cam_mem *m = vb2_plane_cookie(&cam->cur->vb.vb2_buf, 0);
++	void __iomem *config = cam_dma_reg(cam, DMA_CH_Y, PL080_CH_CONFIG);
++	u32 val, next, dst;
++	unsigned int i, n = 0;
++	const u8 *p = m->vaddr;
++
++	if (readl(cam->dma + PL080_EN_CHAN) & BIT(DMA_CH_Y)) {
++		writel(BIT(DMA_REQ_Y), cam->dma + PL080_SOFT_BREQ);
++		readl_poll_timeout_atomic(cam->dma + PL080_SOFT_BREQ, val,
++					  !(val & BIT(DMA_REQ_Y)), 1, 200);
++		/* No more requests; what the channel holds still goes to memory */
++		writel(DMA_CONFIG(DMA_REQ_Y) | PL080_CONFIG_HALT, config);
++		readl_poll_timeout_atomic(config, val, !(val & PL080_CONFIG_ACTIVE), 1, 200);
++		next = readl(cam_dma_reg(cam, DMA_CH_Y, PL080_CH_LLI));
++		dst = readl(cam_dma_reg(cam, DMA_CH_Y, PL080_CH_DST_ADDR));
++
++		/* The list entry it was working on is the one before the next */
++		i = next ? (next - cam->lli_dma) / sizeof(*cam->lli) - 1 : m->n - 1;
++		if (i < m->n && dst >= m->dma[i] && dst <= m->dma[i] + PAGE_SIZE)
++			n = i * PAGE_SIZE + (dst - m->dma[i]);
++	} else if (!(readl(cam->dma + PL080_RAW_ERR_STATUS) & BIT(DMA_CH_Y))) {
++		n = m->n * PAGE_SIZE;	/* full: the photo is too long, or just fits */
++	}
++	cam_dma_stop(cam);
++
++	/* The end mark cannot occur within the picture data */
++	if (n < 4 || p[0] != 0xff || p[1] != 0xd8)
++		return 0;
++	for (i = n; i > 3 && i + SZ_8K > n; i--)
++		if (p[i - 1] == 0xd9 && p[i - 2] == 0xff)
++			return i;
++	return 0;
++}
++
+ static void cam_fifo(struct pnx4008_cam *cam, bool on)
+ {
+ 	u16 val = readw(cam->cif + CIF_FIFO) & ~CIF_FIFO_ENABLE;
+@@ -506,17 +911,24 @@ static void cam_irq_clear(struct pnx4008_cam *cam, u8 bits)
+ 	writeb(0, cam->cif + CIF_IRQ_CLEAR);
+ }
+ 
+-static void cam_frame_done(struct pnx4008_cam *cam, u64 now)
++static void cam_frame_done(struct pnx4008_cam *cam, u64 now, enum vb2_buffer_state state)
+ {
+ 	struct vb2_v4l2_buffer *vb = &cam->cur->vb;
+ 
+ 	vb->vb2_buf.timestamp = now;
+ 	vb->sequence = cam->sequence;
+ 	vb->field = V4L2_FIELD_NONE;
+-	vb2_buffer_done(&vb->vb2_buf, VB2_BUF_STATE_DONE);
++	vb2_buffer_done(&vb->vb2_buf, state);
+ 	cam->cur = NULL;
+ }
+ 
++/* A photo that is not whole goes back as an error: it may be too long for the buffer again */
++static void cam_photo_done(struct pnx4008_cam *cam, u64 now, unsigned int len)
++{
++	vb2_set_plane_payload(&cam->cur->vb.vb2_buf, 0, len);
++	cam_frame_done(cam, now, len ? VB2_BUF_STATE_DONE : VB2_BUF_STATE_ERROR);
++}
++
+ static irqreturn_t cam_irq(int irq, void *data)
+ {
+ 	struct pnx4008_cam *cam = data;
+@@ -535,11 +947,13 @@ static irqreturn_t cam_irq(int irq, void *data)
+ 		/* The frame is lost. The status stays until the FIFO is empty. */
+ 		cam_dma_stop(cam);
+ 		cam_fifo(cam, false);
++		if (cam->state == CAM_RUN && cam->active->jpeg)
++			cam_photo_done(cam, now, 0);
+ 		cam->state = CAM_WAIT_END;
+ 		if (++cam->stuck == 100) {
+ 			dev_err(cam->dev, "FIFO overflow does not end (status %02x)\n", st);
+ 			writeb(0, cam->cif + CIF_IRQ_ENABLE);
+-			vb2_queue_error(&cam->queue);
++			vb2_queue_error(&cam->active->queue);
+ 		}
+ 	} else {
+ 		cam->stuck = 0;
+@@ -556,10 +970,17 @@ static irqreturn_t cam_irq(int irq, void *data)
+ 			cam->state = CAM_RUN;
+ 			break;
+ 		case CAM_RUN:
++			if (cam->active->jpeg) {
++				/* The next one starts at once, too early for a new buffer */
++				cam_photo_done(cam, now, cam_photo_finish(cam));
++				cam_fifo(cam, false);
++				cam->state = st & CIF_ST_START ? CAM_WAIT_END : CAM_WAIT_START;
++				break;
++			}
+ 			ok = cam_dma_finish(cam);
+ 			if (ok)
+-				cam_frame_done(cam, now);
+-			/* A pause of 40 ms before the next frame, unless this comes late */
++				cam_frame_done(cam, now, VB2_BUF_STATE_DONE);
++			/* A pause of 27 to 40 ms before the next frame, unless this comes late */
+ 			if (!ok || (st & CIF_ST_START) || !cam_dma_start(cam)) {
+ 				cam_fifo(cam, false);
+ 				cam->state = st & CIF_ST_START ? CAM_WAIT_END : CAM_WAIT_START;
+@@ -583,10 +1004,10 @@ static irqreturn_t cam_irq(int irq, void *data)
+ 	return IRQ_HANDLED;
+ }
+ 
+-/* The values Symbian uses for this camera's YUV output */
+-static void cam_interface_setup(struct pnx4008_cam *cam)
++/* The values Symbian uses, the same for both cameras; photos of all sizes have one window */
++static void cam_interface_setup(struct pnx4008_cam *cam, struct cam_dev *d)
+ {
+-	unsigned int w = cam->size->width, h = cam->size->height;
++	unsigned int w = d->size->width, h = d->size->height;
+ 	u32 val;
+ 
+ 	val = readl(cam->cif + CIF_FORMAT);
+@@ -594,17 +1015,17 @@ static void cam_interface_setup(struct pnx4008_cam *cam)
+ 	val |= 0x01086c0d;
+ 	writel(val, cam->cif + CIF_FORMAT);
+ 	writel(0x9d80b6ab, cam->cif + CIF_SYNC);
+-	writel(w << 16 | 1, cam->cif + CIF_HWIN);
+-	writel(h << 16 | 1, cam->cif + CIF_VWIN);
++	writel((d->jpeg ? 2048 : w) << 16 | 1, cam->cif + CIF_HWIN);
++	writel((d->jpeg ? 1536 : h) << 16 | 1, cam->cif + CIF_VWIN);
+ 	val = readl(cam->cif + CIF_OUTPUT);
+ 	val &= ~0x01ffdfffu;
+-	val |= 0x00e40492;
++	val |= d->jpeg ? 0x00370493 : 0x00e40492;
+ 	writel(val, cam->cif + CIF_OUTPUT);
+-	writel(w * h, cam->cif + CIF_Y_LEN);
+-	writel(w * h / 2, cam->cif + CIF_C_LEN);
++	writel(d->jpeg ? cam_bytes(d) : w * h, cam->cif + CIF_Y_LEN);
++	writel(d->jpeg ? 0 : w * h / 2, cam->cif + CIF_C_LEN);
+ 	val = readw(cam->cif + CIF_FIFO);
+ 	val &= ~(0x1d9 | CIF_FIFO_ENABLE);
+-	val |= 0x20;
++	val |= d->jpeg ? 0xf8 : 0x20;
+ 	writew(val, cam->cif + CIF_FIFO);
+ }
+ 
+@@ -615,7 +1036,7 @@ static void cam_clock(struct pnx4008_cam *cam, u32 off, u32 on)
+ 
+ static void cam_power_off(struct pnx4008_cam *cam)
+ {
+-	cam->powered = false;
++	cam->powered = NULL;
+ 	gpiod_set_value(cam->reset, 1);
+ 	cam_clock(cam, CAMCLK_CIF | CAMCLK_ALL, 0);
+ 	gpiod_set_value(cam->select, 0);
+@@ -624,16 +1045,15 @@ static void cam_power_off(struct pnx4008_cam *cam)
+ }
+ 
+ /* Order and pauses as in Symbian */
+-static int cam_power_on(struct pnx4008_cam *cam)
++static void cam_power_on(struct pnx4008_cam *cam, struct cam_dev *d)
+ {
+ 	unsigned int div = DIV_ROUND_CLOSEST(clk_get_rate(cam->hclk), 13000000);
+-	int id, ver;
+ 
+ 	/* The camera's clock comes from the bus clock, which must not go down in idle */
+ 	cpu_latency_qos_update_request(&cam->qos, 0);
+ 
+ 	gpiod_set_value(cam->power, 1);
+-	gpiod_set_value(cam->select, 1);	/* as for the other camera, up to the reset */
++	gpiod_set_value(cam->select, 1);	/* for both, up to the reset */
+ 	usleep_range(3000, 4000);
+ 	cam_clock(cam, 0, CAMCLK_CIF);
+ 	usleep_range(1000, 1500);
+@@ -645,13 +1065,22 @@ static int cam_power_on(struct pnx4008_cam *cam)
+ 	writel((readl(cam->cif + CIF_MCLK_DIV) & ~0xff) | (div - 1), cam->cif + CIF_MCLK_DIV);
+ 	writel((readl(cam->cif + CIF_MCLK) & 0xff00) | 0xff00 | (div / 2) << 16,
+ 	       cam->cif + CIF_MCLK);
+-	cam_clock(cam, 0, CAMCLK_ALL);
++	cam_clock(cam, 0, d->main ? CAMCLK_MAIN : CAMCLK_ALL);
+ 	usleep_range(11000, 12000);
+ 	gpiod_set_value(cam->reset, 0);
+ 	usleep_range(2000, 3000);
+ 	gpiod_set_value(cam->reset, 1);
+ 	usleep_range(2000, 3000);
+ 	gpiod_set_value(cam->reset, 0);
++	usleep_range(1000, 1500);
++	cam->powered = d;
++}
++
++/* The small camera: the lines switched over to it, and its answer */
++static int ov6680_select(struct pnx4008_cam *cam)
++{
++	int id, ver;
++
+ 	gpiod_set_value(cam->select, 0);
+ 	usleep_range(1000, 1500);
+ 	cam_clock(cam, CAMCLK_ALL & ~CAMCLK_SMALL, CAMCLK_SMALL);
+@@ -661,13 +1090,31 @@ static int cam_power_on(struct pnx4008_cam *cam)
+ 	ver = ov6680_read(cam, OV6680_VER);
+ 	if (id != 0x66 || ver < 0) {
+ 		dev_err(cam->dev, "no OV6680 (%d, %d)\n", id, ver);
+-		cam_power_off(cam);
+ 		return id < 0 ? id : ver < 0 ? ver : -ENODEV;
+ 	}
+-	cam->powered = true;
+ 	return 0;
+ }
+ 
++static void cam_main_off(struct pnx4008_cam *cam)
++{
++	flush_work(&cam->focus_work);
++	cam_power_off(cam);
++	cam->mode = CAM_MAIN_IDLE;
++	cam->focused = false;
++	v4l2_ctrl_s_ctrl(cam->focus_status, V4L2_AUTO_FOCUS_STATUS_IDLE);
++}
++
++static void cam_idle_work(struct work_struct *work)
++{
++	struct pnx4008_cam *cam = container_of(to_delayed_work(work), struct pnx4008_cam,
++					       idle_work);
++
++	mutex_lock(&cam->lock);
++	if (cam->powered == &cam->main && !cam->active)
++		cam_main_off(cam);
++	mutex_unlock(&cam->lock);
++}
++
+ /* Interface, DMA and interrupt off; nothing writes to memory after this */
+ static void cam_halt(struct pnx4008_cam *cam)
+ {
+@@ -685,99 +1132,158 @@ static void cam_halt(struct pnx4008_cam *cam)
+ 
+ /* ---- videobuf2 queue ---------------------------------------------------------------------- */
+ 
+-static unsigned int cam_bytes(const struct cam_size *size)
+-{
+-	return size->width * size->height * 3 / 2;
+-}
+-
+ static int cam_queue_setup(struct vb2_queue *q, unsigned int *nbuffers, unsigned int *nplanes,
+ 			   unsigned int sizes[], struct device *alloc_devs[])
+ {
+-	struct pnx4008_cam *cam = vb2_get_drv_priv(q);
++	struct cam_dev *d = vb2_get_drv_priv(q);
+ 
+ 	if (*nplanes)
+-		return sizes[0] < cam_bytes(cam->size) ? -EINVAL : 0;
++		return sizes[0] < cam_bytes(d) ? -EINVAL : 0;
+ 	*nplanes = 1;
+-	sizes[0] = cam_bytes(cam->size);
++	sizes[0] = cam_bytes(d);
+ 	return 0;
+ }
+ 
+ static int cam_buf_prepare(struct vb2_buffer *vb)
+ {
+-	struct pnx4008_cam *cam = vb2_get_drv_priv(vb->vb2_queue);
++	struct cam_dev *d = vb2_get_drv_priv(vb->vb2_queue);
+ 
+-	if (vb2_plane_size(vb, 0) < cam_bytes(cam->size))
++	/* A larger one, from CREATE_BUFS, would not fit into the DMA list */
++	if (vb2_plane_size(vb, 0) < cam_bytes(d) || vb2_plane_size(vb, 0) > CAM_PHOTO_MAX)
+ 		return -EINVAL;
+-	vb2_set_plane_payload(vb, 0, cam_bytes(cam->size));
++	vb2_set_plane_payload(vb, 0, cam_bytes(d));
+ 	return 0;
+ }
+ 
+ static void cam_buf_queue(struct vb2_buffer *vb)
+ {
+-	struct pnx4008_cam *cam = vb2_get_drv_priv(vb->vb2_queue);
++	struct cam_dev *d = vb2_get_drv_priv(vb->vb2_queue);
+ 	struct cam_buffer *buf = container_of(to_vb2_v4l2_buffer(vb), struct cam_buffer, vb);
+ 	unsigned long flags;
+ 
+-	spin_lock_irqsave(&cam->slock, flags);
+-	list_add_tail(&buf->list, &cam->buffers);
+-	spin_unlock_irqrestore(&cam->slock, flags);
++	spin_lock_irqsave(&d->cam->slock, flags);
++	list_add_tail(&buf->list, &d->buffers);
++	spin_unlock_irqrestore(&d->cam->slock, flags);
+ }
+ 
+-static void cam_return_buffers(struct pnx4008_cam *cam, enum vb2_buffer_state state)
++static void cam_return_buffers(struct cam_dev *d, enum vb2_buffer_state state)
+ {
++	struct pnx4008_cam *cam = d->cam;
+ 	struct cam_buffer *buf, *tmp;
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&cam->slock, flags);
+-	if (cam->cur)
++	if (cam->active == d && cam->cur) {
+ 		vb2_buffer_done(&cam->cur->vb.vb2_buf, state);
+-	cam->cur = NULL;
+-	list_for_each_entry_safe(buf, tmp, &cam->buffers, list) {
++		cam->cur = NULL;
++	}
++	list_for_each_entry_safe(buf, tmp, &d->buffers, list) {
+ 		list_del(&buf->list);
+ 		vb2_buffer_done(&buf->vb.vb2_buf, state);
+ 	}
+ 	spin_unlock_irqrestore(&cam->slock, flags);
+ }
+ 
+-static int cam_start_streaming(struct vb2_queue *q, unsigned int count)
++static int cam_small_start(struct pnx4008_cam *cam)
+ {
+-	struct pnx4008_cam *cam = vb2_get_drv_priv(q);
+ 	const struct firmware *fw;
+-	unsigned long flags;
+ 	int ret;
+ 
+ 	ret = firmware_request_nowarn(&fw, CAM_FW, cam->dev);
+ 	if (ret) {
+ 		dev_err(cam->dev, "no camera settings, /lib/firmware/%s (%d)\n", CAM_FW, ret);
+-		goto err;
++		return ret;
+ 	}
+-	ret = cam_power_on(cam);
++	cam_power_on(cam, &cam->small);
++	ret = ov6680_select(cam);
+ 	if (ret)
+-		goto err_fw;
++		goto out;
+ 
+ 	ret = ov6680_write(cam, OV6680_RESET, 0x80);
+ 	msleep(100);
+ 	if (!ret)
+ 		ret = ov6680_write_section(cam, fw, CAM_SEC_BASIC);
+ 	if (!ret) {
+-		cam_interface_setup(cam);
++		cam_interface_setup(cam, &cam->small);
+ 		ret = ov6680_write_section(cam, fw, CAM_SEC_SIZE);
+ 	}
+ 	if (!ret)
+ 		ret = ov6680_write_section(cam, fw, CAM_SEC_RATE);
+ 	if (!ret)
+-		ret = v4l2_ctrl_handler_setup(&cam->ctrls);
++		ret = v4l2_ctrl_handler_setup(&cam->small.ctrls);
++	if (ret)
++		dev_err(cam->dev, "cannot set up the small camera (%d)\n", ret);
++out:
++	release_firmware(fw);
++	return ret;
++}
++
++static int cam_main_start(struct pnx4008_cam *cam)
++{
++	struct cam_dev *d = &cam->main;
++	int ret = 0;
++
++	if (!cam->powered) {
++		cam_power_on(cam, d);
++		ret = mv9319_start(cam);
++	}
++	if (ret)
++		goto out;
++	cam_interface_setup(cam, d);
++	if (!d->jpeg) {
++		ret = mv9319_preview(cam, d->size);
++		goto out;
++	}
++
++	/* A photo needs the viewfinder's exposure and focus, also if nobody has looked at it */
++	if (cam->mode != CAM_MAIN_PREVIEW)
++		ret = mv9319_preview(cam, &cam_main_sizes[0]);
++	if (!ret) {
++		unsigned long since = jiffies_to_msecs(jiffies - cam->preview_since);
++
++		if (since < MV9319_SETTLE_MS)
++			msleep(MV9319_SETTLE_MS - since);
++		if (!cam->focused)
++			ret = mv9319_focus(cam);
++	}
++	if (!ret)
++		ret = mv9319_photo(cam, d->size);
++out:
++	if (ret)
++		dev_err(cam->dev, "cannot start the main camera (%d)\n", ret);
++	return ret;
++}
++
++static int cam_start_streaming(struct vb2_queue *q, unsigned int count)
++{
++	struct cam_dev *d = vb2_get_drv_priv(q);
++	struct pnx4008_cam *cam = d->cam;
++	unsigned long flags;
++	int ret;
++
++	if (cam->active || cam->abort) {
++		ret = -EBUSY;		/* the other camera has the lines */
++		goto err;
++	}
++	cancel_delayed_work(&cam->idle_work);
++	if (cam->powered && cam->powered != d)
++		cam_main_off(cam);	/* only this one stays on between streams */
++
++	ret = d->main ? cam_main_start(cam) : cam_small_start(cam);
+ 	if (ret) {
+-		dev_err(cam->dev, "cannot set up the camera (%d)\n", ret);
+-		goto err_power;
++		if (d->main)
++			cam_main_off(cam);
++		else
++			cam_power_off(cam);
++		goto err;
+ 	}
+-	release_firmware(fw);
+ 
+ 	/* The Memory Stick driver does the same before its first transfer; both stay on */
+ 	writel(readl(cam->dma_clk) | DMA_CLK_EN, cam->dma_clk);
+ 	writel(PL080_CONFIG_ENABLE, cam->dma + PL080_CONFIG);
+ 
+ 	spin_lock_irqsave(&cam->slock, flags);
++	cam->active = d;
+ 	cam->sequence = 0;
+ 	cam->stuck = 0;
+ 	cam->state = CAM_WAIT_END;
+@@ -789,25 +1295,28 @@ static int cam_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	enable_irq(cam->irq);
+ 	return 0;
+ 
+-err_power:
+-	cam_power_off(cam);
+-err_fw:
+-	release_firmware(fw);
+ err:
+-	cam_return_buffers(cam, VB2_BUF_STATE_QUEUED);
++	cam_return_buffers(d, VB2_BUF_STATE_QUEUED);
+ 	return ret;
+ }
+ 
+ static void cam_stop_streaming(struct vb2_queue *q)
+ {
+-	struct pnx4008_cam *cam = vb2_get_drv_priv(q);
++	struct cam_dev *d = vb2_get_drv_priv(q);
++	struct pnx4008_cam *cam = d->cam;
+ 
+-	if (cam->powered) {			/* unless shut down already */
++	if (cam->powered == d) {		/* unless shut down already */
+ 		disable_irq(cam->irq);
+ 		cam_halt(cam);
+-		cam_power_off(cam);
++		if (d->main) {
++			flush_work(&cam->focus_work);
++			schedule_delayed_work(&cam->idle_work, msecs_to_jiffies(MV9319_IDLE_MS));
++		} else {
++			cam_power_off(cam);
++		}
+ 	}
+-	cam_return_buffers(cam, VB2_BUF_STATE_ERROR);
++	cam_return_buffers(d, VB2_BUF_STATE_ERROR);
++	cam->active = NULL;
+ }
+ 
+ static const struct vb2_ops cam_queue_ops = {
+@@ -824,88 +1333,133 @@ static const struct vb2_ops cam_queue_ops = {
+ 
+ static int cam_querycap(struct file *file, void *priv, struct v4l2_capability *cap)
+ {
++	struct cam_dev *d = video_drvdata(file);
++
+ 	strscpy(cap->driver, "pnx4008-camera", sizeof(cap->driver));
+-	strscpy(cap->card, "PNX4008 camera interface", sizeof(cap->card));
++	strscpy(cap->card, d->main ? "P1i main camera" : "P1i video call camera",
++		sizeof(cap->card));
+ 	return 0;
+ }
+ 
+ static int cam_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *f)
+ {
+-	if (f->index)
++	struct cam_dev *d = video_drvdata(file);
++
++	if (f->index > d->main)
+ 		return -EINVAL;
+-	f->pixelformat = V4L2_PIX_FMT_NV12;
++	f->pixelformat = f->index ? V4L2_PIX_FMT_JPEG : V4L2_PIX_FMT_NV12;
+ 	return 0;
+ }
+ 
+-static void cam_fill_fmt(const struct cam_size *size, struct v4l2_pix_format *pix)
++/* The sizes in this format, or NULL */
++static const struct cam_size *cam_sizes(struct cam_dev *d, u32 pixelformat, unsigned int *n)
++{
++	if (pixelformat == V4L2_PIX_FMT_JPEG && d->main) {
++		*n = ARRAY_SIZE(cam_photo_sizes);
++		return cam_photo_sizes;
++	}
++	if (pixelformat != V4L2_PIX_FMT_NV12)
++		return NULL;
++	*n = d->main ? ARRAY_SIZE(cam_main_sizes) : ARRAY_SIZE(cam_small_sizes);
++	return d->main ? cam_main_sizes : cam_small_sizes;
++}
++
++static void cam_fill_fmt(const struct cam_dev *d, struct v4l2_pix_format *pix)
+ {
+-	pix->width = size->width;
+-	pix->height = size->height;
+-	pix->pixelformat = V4L2_PIX_FMT_NV12;
++	pix->width = d->size->width;
++	pix->height = d->size->height;
++	pix->pixelformat = d->jpeg ? V4L2_PIX_FMT_JPEG : V4L2_PIX_FMT_NV12;
+ 	pix->field = V4L2_FIELD_NONE;
+-	pix->bytesperline = size->width;
+-	pix->sizeimage = cam_bytes(size);
++	pix->bytesperline = d->jpeg ? 0 : d->size->width;
++	pix->sizeimage = cam_bytes(d);
+ 	pix->colorspace = V4L2_COLORSPACE_SRGB;
+ 	pix->ycbcr_enc = V4L2_YCBCR_ENC_601;
+ 	pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+ 	pix->xfer_func = V4L2_XFER_FUNC_DEFAULT;
+ }
+ 
+-static const struct cam_size *cam_find_size(struct v4l2_pix_format *pix)
++static int cam_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
+ {
+-	return v4l2_find_nearest_size(cam_sizes, ARRAY_SIZE(cam_sizes), width, height,
+-				      pix->width, pix->height);
++	cam_fill_fmt(video_drvdata(file), &f->fmt.pix);
++	return 0;
+ }
+ 
+-static int cam_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
++/* The nearest format there is, also for the caller to keep in *d */
++static void cam_find_fmt(struct cam_dev *d, struct v4l2_pix_format *pix)
+ {
+-	struct pnx4008_cam *cam = video_drvdata(file);
++	const struct cam_size *sizes;
++	unsigned int n;
+ 
+-	cam_fill_fmt(cam->size, &f->fmt.pix);
+-	return 0;
++	sizes = cam_sizes(d, pix->pixelformat, &n);
++	d->jpeg = sizes == cam_photo_sizes;
++	if (!sizes)
++		sizes = cam_sizes(d, V4L2_PIX_FMT_NV12, &n);
++	d->size = __v4l2_find_nearest_size(sizes, n, sizeof(*sizes),
++					   offsetof(struct cam_size, width),
++					   offsetof(struct cam_size, height),
++					   pix->width, pix->height);
++	cam_fill_fmt(d, pix);
+ }
+ 
+ static int cam_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
+ {
+-	cam_fill_fmt(cam_find_size(&f->fmt.pix), &f->fmt.pix);
++	struct cam_dev try = { .main = ((struct cam_dev *)video_drvdata(file))->main };
++
++	cam_find_fmt(&try, &f->fmt.pix);
+ 	return 0;
+ }
+ 
+ static int cam_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
+ {
+-	struct pnx4008_cam *cam = video_drvdata(file);
++	struct cam_dev *d = video_drvdata(file);
+ 
+-	if (vb2_is_busy(&cam->queue))
++	if (vb2_is_busy(&d->queue))
+ 		return -EBUSY;
+-	cam->size = cam_find_size(&f->fmt.pix);
+-	cam_fill_fmt(cam->size, &f->fmt.pix);
++	cam_find_fmt(d, &f->fmt.pix);
+ 	return 0;
+ }
+ 
+ static int cam_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsizeenum *f)
+ {
+-	if (f->index >= ARRAY_SIZE(cam_sizes) || f->pixel_format != V4L2_PIX_FMT_NV12)
++	const struct cam_size *sizes;
++	unsigned int n;
++
++	sizes = cam_sizes(video_drvdata(file), f->pixel_format, &n);
++	if (!sizes || f->index >= n)
+ 		return -EINVAL;
+ 	f->type = V4L2_FRMSIZE_TYPE_DISCRETE;
+-	f->discrete.width = cam_sizes[f->index].width;
+-	f->discrete.height = cam_sizes[f->index].height;
++	f->discrete.width = sizes[f->index].width;
++	f->discrete.height = sizes[f->index].height;
+ 	return 0;
+ }
+ 
++/*
++ * The small camera has one speed. The main one goes down to half of its own in poor light, and
++ * of the photos it sends, six a second, every third one is taken.
++ */
++static unsigned int cam_fps(const struct cam_dev *d)
++{
++	return d->jpeg ? 2 : d->main ? 30 : 12;
++}
++
+ static int cam_enum_frameintervals(struct file *file, void *priv, struct v4l2_frmivalenum *f)
+ {
+-	int i;
++	struct cam_dev try = { .main = ((struct cam_dev *)video_drvdata(file))->main };
++	const struct cam_size *sizes;
++	unsigned int i, n;
+ 
+-	if (f->index || f->pixel_format != V4L2_PIX_FMT_NV12)
++	sizes = cam_sizes(&try, f->pixel_format, &n);
++	if (!sizes || f->index)
+ 		return -EINVAL;
+-	for (i = 0; i < ARRAY_SIZE(cam_sizes); i++)
+-		if (f->width == cam_sizes[i].width && f->height == cam_sizes[i].height)
++	for (i = 0; i < n; i++)
++		if (f->width == sizes[i].width && f->height == sizes[i].height)
+ 			break;
+-	if (i == ARRAY_SIZE(cam_sizes))
++	if (i == n)
+ 		return -EINVAL;
++	try.jpeg = sizes == cam_photo_sizes;
+ 	f->type = V4L2_FRMIVAL_TYPE_DISCRETE;
+ 	f->discrete.numerator = 1;
+-	f->discrete.denominator = 12;
++	f->discrete.denominator = cam_fps(&try);
+ 	return 0;
+ }
+ 
+@@ -916,17 +1470,19 @@ static int cam_parm(struct file *file, void *priv, struct v4l2_streamparm *parm)
+ 	memset(&parm->parm.capture, 0, sizeof(parm->parm.capture));
+ 	parm->parm.capture.capability = V4L2_CAP_TIMEPERFRAME;
+ 	parm->parm.capture.timeperframe.numerator = 1;
+-	parm->parm.capture.timeperframe.denominator = 12;
++	parm->parm.capture.timeperframe.denominator = cam_fps(video_drvdata(file));
+ 	parm->parm.capture.readbuffers = 2;
+ 	return 0;
+ }
+ 
+ static int cam_enum_input(struct file *file, void *priv, struct v4l2_input *inp)
+ {
++	struct cam_dev *d = video_drvdata(file);
++
+ 	if (inp->index)
+ 		return -EINVAL;
+ 	inp->type = V4L2_INPUT_TYPE_CAMERA;
+-	strscpy(inp->name, "Video call camera", sizeof(inp->name));
++	strscpy(inp->name, d->main ? "Main camera" : "Video call camera", sizeof(inp->name));
+ 	return 0;
+ }
+ 
+@@ -966,10 +1522,29 @@ static const struct v4l2_ioctl_ops cam_ioctl_ops = {
+ 	.vidioc_unsubscribe_event	= v4l2_event_unsubscribe,
+ };
+ 
++/* With the last program gone nobody will take a photo next */
++static int cam_release(struct file *file)
++{
++	struct cam_dev *d = video_drvdata(file);
++	struct pnx4008_cam *cam = d->cam;
++	bool last;
++	int ret;
++
++	mutex_lock(&cam->lock);
++	last = v4l2_fh_is_singular_file(file);
++	ret = _vb2_fop_release(file, NULL);
++	if (last && d->main && cam->powered == d && !cam->active) {
++		cancel_delayed_work(&cam->idle_work);
++		cam_main_off(cam);
++	}
++	mutex_unlock(&cam->lock);
++	return ret;
++}
++
+ static const struct v4l2_file_operations cam_fops = {
+ 	.owner		= THIS_MODULE,
+ 	.open		= v4l2_fh_open,
+-	.release	= vb2_fop_release,
++	.release	= cam_release,
+ 	.read		= vb2_fop_read,
+ 	.poll		= vb2_fop_poll,
+ 	.mmap		= vb2_fop_mmap,
+@@ -978,19 +1553,20 @@ static const struct v4l2_file_operations cam_fops = {
+ 
+ /* ---- the device --------------------------------------------------------------------------- */
+ 
+-static int cam_init_ctrls(struct pnx4008_cam *cam)
++static int cam_small_ctrls(struct pnx4008_cam *cam)
+ {
+-	struct v4l2_ctrl_handler *h = &cam->ctrls;
++	struct v4l2_ctrl_handler *h = &cam->small.ctrls;
+ 
+ 	v4l2_ctrl_handler_init(h, 6);
+-	cam->autoexp = v4l2_ctrl_new_std_menu(h, &cam_ctrl_ops, V4L2_CID_EXPOSURE_AUTO,
++	cam->autoexp = v4l2_ctrl_new_std_menu(h, &ov6680_ctrl_ops, V4L2_CID_EXPOSURE_AUTO,
+ 					      V4L2_EXPOSURE_MANUAL, 0, V4L2_EXPOSURE_AUTO);
+-	cam->exposure = v4l2_ctrl_new_std(h, &cam_ctrl_ops, V4L2_CID_EXPOSURE, 0, 255, 1, 128);
+-	cam->autogain = v4l2_ctrl_new_std(h, &cam_ctrl_ops, V4L2_CID_AUTOGAIN, 0, 1, 1, 1);
+-	cam->gain = v4l2_ctrl_new_std(h, &cam_ctrl_ops, V4L2_CID_GAIN, 0, 255, 1, 0);
+-	cam->autowhite = v4l2_ctrl_new_std(h, &cam_ctrl_ops, V4L2_CID_AUTO_WHITE_BALANCE,
++	cam->exposure = v4l2_ctrl_new_std(h, &ov6680_ctrl_ops, V4L2_CID_EXPOSURE,
++					  0, 255, 1, 128);
++	cam->autogain = v4l2_ctrl_new_std(h, &ov6680_ctrl_ops, V4L2_CID_AUTOGAIN, 0, 1, 1, 1);
++	cam->gain = v4l2_ctrl_new_std(h, &ov6680_ctrl_ops, V4L2_CID_GAIN, 0, 255, 1, 0);
++	cam->autowhite = v4l2_ctrl_new_std(h, &ov6680_ctrl_ops, V4L2_CID_AUTO_WHITE_BALANCE,
+ 					   0, 1, 1, 1);
+-	cam->pattern = v4l2_ctrl_new_std_menu_items(h, &cam_ctrl_ops, V4L2_CID_TEST_PATTERN,
++	cam->pattern = v4l2_ctrl_new_std_menu_items(h, &ov6680_ctrl_ops, V4L2_CID_TEST_PATTERN,
+ 						    ARRAY_SIZE(cam_patterns) - 1, 0, 0,
+ 						    cam_patterns);
+ 	if (h->error)
+@@ -1000,6 +1576,73 @@ static int cam_init_ctrls(struct pnx4008_cam *cam)
+ 	return 0;
+ }
+ 
++static int cam_main_ctrls(struct pnx4008_cam *cam)
++{
++	struct v4l2_ctrl_handler *h = &cam->main.ctrls;
++	const u64 presets = BIT(V4L2_WHITE_BALANCE_AUTO) | BIT(V4L2_WHITE_BALANCE_INCANDESCENT) |
++			    BIT(V4L2_WHITE_BALANCE_FLUORESCENT) |
++			    BIT(V4L2_WHITE_BALANCE_DAYLIGHT) | BIT(V4L2_WHITE_BALANCE_CLOUDY);
++
++	v4l2_ctrl_handler_init(h, 7);
++	cam->brightness = v4l2_ctrl_new_std(h, &mv9319_ctrl_ops, V4L2_CID_BRIGHTNESS,
++					    -5, 5, 1, 0);
++	cam->contrast = v4l2_ctrl_new_std(h, &mv9319_ctrl_ops, V4L2_CID_CONTRAST, -6, 6, 1, 0);
++	cam->white = v4l2_ctrl_new_std_menu(h, &mv9319_ctrl_ops,
++					    V4L2_CID_AUTO_N_PRESET_WHITE_BALANCE,
++					    V4L2_WHITE_BALANCE_CLOUDY, ~presets,
++					    V4L2_WHITE_BALANCE_AUTO);
++	cam->zoom = v4l2_ctrl_new_std(h, &mv9319_ctrl_ops, V4L2_CID_ZOOM_ABSOLUTE,
++				      0, 21, 1, 0);
++	cam->quality = v4l2_ctrl_new_std(h, &mv9319_ctrl_ops, V4L2_CID_JPEG_COMPRESSION_QUALITY,
++					 1, 100, 1, 90);
++	cam->focus_start = v4l2_ctrl_new_std(h, &mv9319_ctrl_ops, V4L2_CID_AUTO_FOCUS_START,
++					     0, 0, 0, 0);
++	cam->focus_status = v4l2_ctrl_new_std(h, &mv9319_ctrl_ops, V4L2_CID_AUTO_FOCUS_STATUS, 0,
++					      V4L2_AUTO_FOCUS_STATUS_BUSY |
++					      V4L2_AUTO_FOCUS_STATUS_REACHED |
++					      V4L2_AUTO_FOCUS_STATUS_FAILED, 0, 0);
++	return h->error;
++}
++
++/* Its queue, controls and video device */
++static int cam_register(struct cam_dev *d)
++{
++	struct pnx4008_cam *cam = d->cam;
++	struct vb2_queue *q = &d->queue;
++	int ret;
++
++	ret = d->main ? cam_main_ctrls(cam) : cam_small_ctrls(cam);
++	if (ret)
++		return ret;
++
++	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++	q->io_modes = VB2_MMAP | VB2_READ;
++	q->dev = cam->dev;
++	q->drv_priv = d;
++	q->buf_struct_size = sizeof(struct cam_buffer);
++	q->ops = &cam_queue_ops;
++	q->mem_ops = &cam_memops;
++	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
++	q->min_buffers_needed = d->main ? 1 : 2;	/* 1: a photo takes up to 1.4 MB */
++	q->lock = &cam->lock;
++	ret = vb2_queue_init(q);
++	if (ret)
++		return ret;
++
++	strscpy(d->vdev.name, d->main ? "p1i-main-camera" : "p1i-small-camera",
++		sizeof(d->vdev.name));
++	d->vdev.fops = &cam_fops;
++	d->vdev.ioctl_ops = &cam_ioctl_ops;
++	d->vdev.release = video_device_release_empty;
++	d->vdev.lock = &cam->lock;
++	d->vdev.v4l2_dev = &cam->v4l2;
++	d->vdev.queue = q;
++	d->vdev.ctrl_handler = &d->ctrls;
++	d->vdev.device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_READWRITE | V4L2_CAP_STREAMING;
++	video_set_drvdata(&d->vdev, d);
++	return video_register_device(&d->vdev, VFL_TYPE_VIDEO, -1);
++}
++
+ /* A register that other drivers use as well, so it is not claimed */
+ static void __iomem *cam_shared_reg(struct platform_device *pdev, unsigned int index)
+ {
+@@ -1023,17 +1666,24 @@ static int cam_probe(struct platform_device *pdev)
+ 	struct device *dev = &pdev->dev;
+ 	struct device_node *np;
+ 	struct pnx4008_cam *cam;
+-	struct vb2_queue *q;
+ 	int ret;
+ 
+ 	cam = devm_kzalloc(dev, sizeof(*cam), GFP_KERNEL);
+ 	if (!cam)
+ 		return -ENOMEM;
+ 	cam->dev = dev;
+-	cam->size = &cam_sizes[0];
++	cam->small.cam = cam;
++	cam->small.size = &cam_small_sizes[0];
++	INIT_LIST_HEAD(&cam->small.buffers);
++	cam->main.cam = cam;
++	cam->main.main = true;
++	cam->main.size = &cam_main_sizes[0];
++	INIT_LIST_HEAD(&cam->main.buffers);
+ 	mutex_init(&cam->lock);
++	mutex_init(&cam->cmd_lock);
+ 	spin_lock_init(&cam->slock);
+-	INIT_LIST_HEAD(&cam->buffers);
++	INIT_WORK(&cam->focus_work, mv9319_focus_work);
++	INIT_DELAYED_WORK(&cam->idle_work, cam_idle_work);
+ 	platform_set_drvdata(pdev, cam);
+ 
+ 	cam->cif = devm_platform_ioremap_resource(pdev, 0);
+@@ -1074,8 +1724,8 @@ static int cam_probe(struct platform_device *pdev)
+ 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+ 	if (ret)
+ 		return ret;
+-	cam->lli = dmam_alloc_coherent(dev, 2 * CAM_LLI_MAX * sizeof(*cam->lli), &cam->lli_dma,
+-				       GFP_KERNEL);
++	cam->lli = dmam_alloc_coherent(dev, (CAM_LLI_Y + CAM_LLI_C) * sizeof(*cam->lli),
++				       &cam->lli_dma, GFP_KERNEL);
+ 	if (!cam->lli)
+ 		return -ENOMEM;
+ 
+@@ -1095,42 +1745,22 @@ static int cam_probe(struct platform_device *pdev)
+ 	ret = v4l2_device_register(dev, &cam->v4l2);
+ 	if (ret)
+ 		return ret;
+-	ret = cam_init_ctrls(cam);
+-	if (ret)
+-		goto err;
+-	cam->v4l2.ctrl_handler = &cam->ctrls;
+-
+-	q = &cam->queue;
+-	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+-	q->io_modes = VB2_MMAP | VB2_READ;
+-	q->dev = dev;
+-	q->drv_priv = cam;
+-	q->buf_struct_size = sizeof(struct cam_buffer);
+-	q->ops = &cam_queue_ops;
+-	q->mem_ops = &cam_memops;
+-	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+-	q->min_buffers_needed = 2;
+-	q->lock = &cam->lock;
+-	ret = vb2_queue_init(q);
++	/* The small one first: it has been /dev/video0 from the beginning */
++	ret = cam_register(&cam->small);
+ 	if (ret)
+-		goto err;
+-
+-	strscpy(cam->vdev.name, "pnx4008-camera", sizeof(cam->vdev.name));
+-	cam->vdev.fops = &cam_fops;
+-	cam->vdev.ioctl_ops = &cam_ioctl_ops;
+-	cam->vdev.release = video_device_release_empty;
+-	cam->vdev.lock = &cam->lock;
+-	cam->vdev.v4l2_dev = &cam->v4l2;
+-	cam->vdev.queue = q;
+-	cam->vdev.device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_READWRITE | V4L2_CAP_STREAMING;
+-	video_set_drvdata(&cam->vdev, cam);
+-	ret = video_register_device(&cam->vdev, VFL_TYPE_VIDEO, -1);
++		goto err_small;
++	ret = cam_register(&cam->main);
+ 	if (ret)
+-		goto err;
+-	dev_info(dev, "camera interface, %s\n", video_device_node_name(&cam->vdev));
++		goto err_main;
++	dev_info(dev, "small camera %s, main camera %s\n", video_device_node_name(&cam->small.vdev),
++		 video_device_node_name(&cam->main.vdev));
+ 	return 0;
+-err:
+-	v4l2_ctrl_handler_free(&cam->ctrls);
++
++err_main:
++	v4l2_ctrl_handler_free(&cam->main.ctrls);
++	vb2_video_unregister_device(&cam->small.vdev);
++err_small:
++	v4l2_ctrl_handler_free(&cam->small.ctrls);
+ 	v4l2_device_unregister(&cam->v4l2);
+ 	return ret;
+ }
+@@ -1140,12 +1770,15 @@ static void cam_shutdown(struct platform_device *pdev)
+ {
+ 	struct pnx4008_cam *cam = platform_get_drvdata(pdev);
+ 
++	WRITE_ONCE(cam->abort, true);		/* a command in progress need not be waited for */
+ 	mutex_lock(&cam->lock);
+-	if (cam->powered) {
++	if (cam->active) {
+ 		disable_irq(cam->irq);
+ 		cam_halt(cam);
+-		cam_power_off(cam);
+ 	}
++	flush_work(&cam->focus_work);
++	if (cam->powered)
++		cam_power_off(cam);
+ 	mutex_unlock(&cam->lock);
+ }
+ 
+@@ -1167,5 +1800,5 @@ static struct platform_driver cam_driver = {
+ builtin_platform_driver(cam_driver);
+ 
+ MODULE_FIRMWARE(CAM_FW);
+-MODULE_DESCRIPTION("PNX4008 camera interface with the OV6680 of the Sony Ericsson P1i");
++MODULE_DESCRIPTION("PNX4008 camera interface with the two cameras of the Sony Ericsson P1i");
+ MODULE_LICENSE("GPL");
+-- 
+2.53.0
+
