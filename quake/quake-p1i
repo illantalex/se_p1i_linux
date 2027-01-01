@@ -2,7 +2,8 @@
 # quake-p1i [standing] [QUAKE OPTIONS] -- Quake on the P1i, from fbshell's list or a shell.
 #
 # fbshell shares the display, so it is stopped while the game runs and goes on afterwards, whatever way
-# the game ends. p1ikbd holds the keypad for itself, so it ends for that time and is started again. Everything the game says goes to $LOG, not to a terminal
+# the game ends. A shell that started fbshell is stopped first: it would see that fbshell has stopped and
+# take the keyboard for itself, and fbshell could not read it any more. p1ikbd holds the keypad for itself, so it ends for that time and is started again. Everything the game says goes to $LOG, not to a terminal
 # that nobody reads meanwhile.
 DIR=${QUAKE_DIR:-/media/card/games/quake}
 BIN=${QUAKE_BIN:-/usr/local/bin/quake}
@@ -23,6 +24,10 @@ fi
 BLINK=/sys/class/graphics/fbcon/cursor_blink
 SHELLPID=$(cat /run/fbshell.pid 2>/dev/null)
 [ "$(cat "/proc/$SHELLPID/comm" 2>/dev/null)" = fbshell ] || SHELLPID=
+state() { sed 's/.*) //; s/ .*//' "/proc/$1/stat" 2>/dev/null; }
+PARENT=
+[ -n "$SHELLPID" ] && PARENT=$(sed 's/.*) [A-Za-z] //; s/ .*//' "/proc/$SHELLPID/stat")
+[ "${PARENT:-0}" -gt 1 ] || PARENT=
 GAME=
 back() {
 	trap - EXIT
@@ -35,10 +40,17 @@ back() {
 	[ -n "$KBD" ] && setsid "$KBD" </dev/null >/dev/null 2>&1
 	KBD=
 	[ -n "$SHELLPID" ] && kill -CONT "$SHELLPID"
+	[ -n "$PARENT" ] && kill -CONT "$PARENT"
 }
 trap back EXIT
 trap 'exit 1' HUP INT TERM
 
+if [ -n "$PARENT" ] && kill -STOP "$PARENT"; then
+	for i in 1 2 3 4 5 6 7 8 9 10; do
+		[ "$(state "$PARENT")" = T ] && break
+		sleep 0.1
+	done
+fi
 [ -n "$SHELLPID" ] && kill -STOP "$SHELLPID"
 KBD=$(command -v p1ikbd) && killall p1ikbd 2>/dev/null || KBD=
 echo 0 > "$BLINK" 2>/dev/null
