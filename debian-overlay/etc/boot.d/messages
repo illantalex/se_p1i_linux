@@ -1,0 +1,5 @@
+#!/bin/sh
+# SMS through the LTE modem, while the Messages app of fbshell is closed too. It waits for the
+# modem by itself.
+[ -x /usr/local/bin/fbshell-messages ] || exit 0
+setsid sh -c 'while :; do /usr/local/bin/fbshell-messages service; sleep 10; done' </dev/null >/dev/null 2>/var/log/messages-service.log &

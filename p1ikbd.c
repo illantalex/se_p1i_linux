@@ -17,6 +17,13 @@
  *   camera key     half pressed F11, fully F12 (fbshell's camera app); these do not repeat
  *   held keys      repeat after 500 ms, 30 per second (not Shift, Alt or the "." multi-tap)
  *
+ * While fbshell runs (it has a file /run/fbshell-keys then), it gets these as well:
+ *
+ *   Alt + jog      louder and quieter, as Alt + Up / Down: with Alt held, or pressed once
+ *                  before, and then for as long as the dial keeps turning
+ *   Shift + Space  the next language
+ *   held letters   in languages with more letters than keys: F13, for another letter
+ *
  *   p1ikbd [-f]    -f: stay in the foreground and log keys to stderr
  */
 
@@ -35,6 +42,14 @@
 #define MULTITAP_MS	1000
 #define REPEAT_DELAY_MS	500
 #define REPEAT_RATE_MS	33
+#define HELD_RATE_MS	700
+#define JOG_MS		1500
+
+#define FBSHELL_KEYS	"/run/fbshell-keys"
+#define LOUDER		"\033[1;3A"
+#define QUIETER		"\033[1;3B"
+#define NEXT_LANGUAGE	"\033[32;2u"
+#define HELD		"\033[25~"
 
 struct key {
 	unsigned short code;
@@ -84,6 +99,11 @@ static int tty = -1, tty_num;	/* that console */
 static int rep_code = -1;
 static char rep_out[8];
 static long rep_next_ms;
+static int rep_rate_ms;
+
+static int alt_down;		/* held right now */
+static int alt_used;		/* with the jog dial, since it was pressed */
+static long jog_until_ms;	/* the jog dial is the volume until then */
 
 /*
  * An open /dev/tty0 stays with the console that was in front when it was opened, so follow
@@ -134,9 +154,31 @@ static enum mod next_mod(enum mod m)
 	return m == MOD_OFF ? MOD_ONCE : m == MOD_ONCE ? MOD_LOCK : MOD_OFF;
 }
 
+/* Whether fbshell is there; what: a word to look for in its file, or NULL. */
+static int fbshell(const char *what)
+{
+	char buf[64] = "";
+	int fd = open(FBSHELL_KEYS, O_RDONLY | O_CLOEXEC);
+	ssize_t n;
+
+	if (fd < 0)
+		return 0;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	return n >= 0 && (!what || strstr(buf, what));
+}
+
 static void set_repeat(unsigned int code, const char *out)
 {
+	int letter = !out[1] && ((out[0] | 0x20) >= 'a' && (out[0] | 0x20) <= 'z');
+
 	rep_code = code;
+	rep_rate_ms = REPEAT_RATE_MS;
+	/* the comma's key has a letter too in some languages */
+	if ((letter || code == KEY_COMMA) && fbshell("hold")) {
+		out = HELD;
+		rep_rate_ms = HELD_RATE_MS;
+	}
 	snprintf(rep_out, sizeof(rep_out), "%s", out);
 	rep_next_ms = now_ms() + REPEAT_DELAY_MS;
 }
@@ -152,11 +194,36 @@ static void press(unsigned int code)
 	size_t i;
 
 	rep_code = -1;
+	/* the jog dial is the only thing that types Up and Down */
+	if (code == KEY_UP || code == KEY_DOWN) {
+		long t = now_ms();
+
+		if ((alt_down || alt == MOD_ONCE || t < jog_until_ms) && fbshell(NULL)) {
+			if (alt_down) {
+				alt_used = 1;
+			} else {
+				if (alt == MOD_ONCE)
+					alt = MOD_OFF;
+				jog_until_ms = t + JOG_MS;
+			}
+			type(code == KEY_UP ? LOUDER : QUIETER);
+			return;
+		}
+	}
+	jog_until_ms = 0;
 	if (code == KEY_LEFTSHIFT) {
 		shift = next_mod(shift);
 		return;
 	}
+	if (code == KEY_SPACE && shift == MOD_ONCE && alt == MOD_OFF && !ctrl_once && fbshell(NULL)) {
+		shift = MOD_OFF;
+		dot_series = 0;
+		type(NEXT_LANGUAGE);
+		return;
+	}
 	if (code == KEY_LEFTALT) {
+		alt_down = 1;
+		alt_used = 0;
 		if (shift == MOD_ONCE) {	/* Shift then Alt: Ctrl for the next key */
 			shift = MOD_OFF;
 			ctrl_once = 1;
@@ -214,6 +281,18 @@ static void press(unsigned int code)
 		shift = MOD_OFF;
 	if (alt == MOD_ONCE)
 		alt = MOD_OFF;
+}
+
+static void release(unsigned int code)
+{
+	if (code == KEY_LEFTALT) {
+		/* was it for the volume, it is not for the next key */
+		if (alt_used)
+			alt = MOD_OFF;
+		alt_down = alt_used = 0;
+	}
+	if ((int)code == rep_code)
+		rep_code = -1;
 }
 
 /* Open and grab every input device whose name is one of ours. */
@@ -284,7 +363,7 @@ int main(int argc, char **argv)
 
 			if (left <= 0) {
 				type(rep_out);
-				rep_next_ms += REPEAT_RATE_MS;
+				rep_next_ms += rep_rate_ms;
 				continue;
 			}
 			timeout = left;
@@ -302,8 +381,8 @@ int main(int argc, char **argv)
 				continue;
 			if (ev.value == 1)
 				press(ev.code);
-			else if (ev.value == 0 && (int)ev.code == rep_code)
-				rep_code = -1;
+			else if (ev.value == 0)
+				release(ev.code);
 		}
 	}
 }

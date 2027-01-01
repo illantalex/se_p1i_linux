@@ -97,6 +97,15 @@ Kernel patches, in short:
 | camera key | half pressed F11, fully pressed F12 (used by fbshell's camera app) |
 | held key | repeats after 0.5 s, 30 per second (not Shift, Alt or the `.` multi-tap) |
 
+While [fbshell](https://github.com/illantalex/fbshell) runs, which it sees by the file `/run/fbshell-keys`,
+also these:
+
+| Key | Gives |
+|---|---|
+| Alt + jog dial | louder, quieter (Alt + Up / Down): with Alt held, or pressed once before and then as long as the dial keeps turning |
+| Shift, then Space | the next language |
+| held letter | in languages with more letters than keys: F13 every 0.7 s, for another letter |
+
 It grabs the input devices, so stop it (`killall p1ikbd`) before using `evdump`.
 
 ## Building
