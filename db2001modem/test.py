@@ -260,26 +260,69 @@ def test_kernel_battery():
     p.modem.record[40] = 57
     p.start("-r", "off")
 
+    def state(s, kind, mv, current=-120):
+        p.modem.record[0:4] = struct.pack("<I", s)
+        p.modem.record[8:12] = struct.pack("<I", kind)
+        p.modem.record[16:20] = struct.pack("<I", mv)
+        p.modem.record[24:28] = struct.pack("<i", current)
+
+    def asked():
+        return methods(p.sent(n)).count(7)
+
     def told():
         return p.read("dev/user-battery")[len(before):]
 
-    def tell(*n):
-        nonlocal before
+    def tell(*x):
+        nonlocal before, n
         before = p.read("dev/user-battery")
-        p.modem.to_send += [notification(4, *x) for x in n]
-        time.sleep(0.4 + 0.4 * len(n))
+        n = len(p.sent())
+        p.modem.to_send += [notification(4, *i) for i in x]
+        time.sleep(0.4 + 0.4 * len(x))
+
+    def last(status, charger):
+        return told().split("status=")[-1].startswith(status + "\n") and \
+            "\ncharger=%s\n" % charger in p.read("run/p1i-battery")
     before = ""
+    n = 0
     time.sleep(0.3)
     check("nothing known at first", told().startswith("\n"), told())
     check("record", told().endswith("status=Discharging\ncapacity=57\nvoltage_now=3812000\ncharge_now=640000\ncurrent_now=-12000\n"), told())
-    tell((8, 0, 0))
-    check("plugged in, the record is older", told().startswith("status=Charging\ncapacity=57\n")
-          and "voltage" in told() and "current" not in told(), told())
-    tell((3, 58), (8, 0, 0))
-    check("level, and the same again", told().count("status=Charging\ncapacity=58\n") == 2, told())
+    # as the modem sends it: USB in
+    state(2, 2, 5000)
+    tell((6, 2, 0))
+    check("plugged in, does not charge yet", last("Not charging", "usb"), told())
+    tell((8, 0, 0), (3, 58))
+    check("charging, the record is older", asked() == 0 and last("Charging", "usb") and "capacity=58" in told()
+          and "voltage" in told() and told().endswith("charge_now=640000\n"), told())
+    time.sleep(3)
+    check("asked again soon, once", asked() == 1 and last("Charging", "usb"), asked())
+    check("the average is still the old one", told().endswith("charge_now=640000\n"), told())
+    state(7, 2, 5000)
     tell((8, 1, 0))
-    check("unplugged", told().startswith("status=Discharging\ncapacity=58\n")
+    check("the modem pauses", last("Not charging", "usb"), told())
+    time.sleep(3)
+    check("still after the record", asked() == 1 and last("Not charging", "usb")
           and told().endswith("current_now=-12000\n"), told())
+    state(2, 2, 5000, 2000)
+    tell((8, 0, 0))
+    # out soon after the start of charging: no type 8, and the voltage falls slowly
+    state(7, 2, 1000, 2000)
+    tell((7, 2, 0), (3, 58))
+    check("unplugged, type 7 only", last("Discharging", "none"), told())
+    time.sleep(3)
+    check("still after the record", asked() == 1 and last("Discharging", "none")
+          and told().endswith("charge_now=640000\n"), told())
+    # a wall charger; out with both
+    state(2, 1, 4375, 2000)
+    tell((6, 1, 0), (8, 0, 0))
+    check("wall charger", last("Charging", "wall"), told())
+    time.sleep(3)
+    check("still after the record", asked() == 1 and last("Charging", "wall") and told().endswith("current_now=200000\n"), told())
+    state(7, 1, 4025)
+    tell((8, 1, 0), (7, 1, 0))
+    check("unplugged", last("Discharging", "none"), told())
+    time.sleep(3)
+    check("the voltage falls slowly", asked() == 1 and last("Discharging", "none"), told())
     check("status file as before", "level=58\n" in p.read("run/p1i-battery"))
     check("stop", p.stop())
     # an older kernel

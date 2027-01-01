@@ -6,6 +6,9 @@
  * asked for the whole record (IBatteryDevice method 7) once a minute. Both go to
  * /run/p1i-battery, and through /dev/user-battery to the kernel, which shows them as
  * /sys/class/power_supply/battery. 20% and 10%: a warning in the kernel log; <= 1% for 60 s: poweroff.
+ * The modem says at once when a charger comes (type 6) or goes (7) and when it starts and stops
+ * charging (8); it also pauses by itself near 80%. If the charger goes soon after the start of
+ * charging, only type 7 comes. 3 s after any of them the record is asked for, which has the same.
  *
  * Power key: a notification with method 3, 0 = pressed, 3 = released, then the key code 0x65
  * (its object number varies). Passed on as KEY_POWER of the input device "P1i power key". Held
@@ -45,7 +48,11 @@
 #define OBJ_SIGNAL	0x20	/* and 0x08 repeats this one */
 #define OBJ_SIGNAL2	0x08
 #define TYPE_LEVEL	3
-#define TYPE_NO_CHARGER	8	/* 0: USB or a charger is plugged in */
+#define TYPE_PLUGGED	6	/* the kind of charger: CHARGER_... */
+#define TYPE_UNPLUGGED	7	/* the same */
+#define TYPE_NOT_CHARGING 8	/* 0: charging */
+#define CHARGER_WALL	1
+#define CHARGER_USB	2
 #define KEY_METHOD	3
 #define ACCESSORY_METHOD 3
 #define ACCESSORY_ARGS	5	/* u8 reading, u32 0 */
@@ -64,6 +71,13 @@
 #define IID_VIBRATOR	"06007ab5"
 #define BATTERY_RECORD	7
 #define RECORD_LEN	63
+#define RECORD_STATE	0	/* u32 2: charging; 7, 8: not */
+#define RECORD_KIND	8	/* u32 CHARGER_..., the last one when there is none */
+#define RECORD_CHARGER	16	/* u32 mV */
+#define CHARGER_MV	3000
+#define CHARGER_FALL_S	30	/* it takes some seconds to fall when the charger goes */
+#define RECORD_CURRENT	24
+#define STATE_CHARGING	2
 #define LED_OFF		4	/* u8 LED */
 #define LED_BLINK	5	/* u8 LED, u32 period ms, u16 on ms (on = period: steady) */
 #define VIB_STOP	5
@@ -72,6 +86,7 @@
 #define VIB_MS		1000
 
 #define RECORD_S	60
+#define RECORD_SOON_S	3	/* after a charger came or went */
 #define STATUS_S	60
 #define BATTERY_OLD_S	600	/* nothing heard of it for so long: not known any more */
 #define EMPTY_LEVEL	1
@@ -112,7 +127,9 @@ static unsigned int warned;
 static int uinput_fd = -1;
 static int battery_fd = -1;
 static double heard_at;			/* of the battery's level */
-static double plugged_at, recorded_at;	/* the charger, the last record */
+static int charger = -1, charging = -1;	/* 0: none, or its kind; 0 or 1 */
+static double notified_at, recorded_at;	/* of the charger, the last record */
+static double record_soon;		/* 0, or when to ask in between */
 static int accessory = -1;	/* the identification pin's reading */
 
 static const char *accessory_name(void)
@@ -125,6 +142,22 @@ static const char *accessory_name(void)
 	    (accessory >= ID_PHF_2 && accessory <= ID_PHF_2 + ID_SPAN))
 		return "headset";
 	return "other";
+}
+
+static const char *charger_name(void)
+{
+	switch (charger) {
+	case -1:
+		return "unknown";
+	case 0:
+		return "none";
+	case CHARGER_WALL:
+		return "wall";
+	case CHARGER_USB:
+		return "usb";
+	default:
+		return "other";
+	}
 }
 
 static void print_status(FILE *f)
@@ -157,6 +190,7 @@ static void print_status(FILE *f)
 	if (accessory >= 0)
 		fprintf(f, "accessory_id=0x%02x\n", accessory);
 	fprintf(f, "overruns=%lu\n", overruns);
+	fprintf(f, "charger=%s\n", charger_name());
 	fprintf(f, "modem=%s\n", opa_trouble() ? opa_trouble() : "ok");
 }
 
@@ -168,19 +202,13 @@ static int32_t record_field(int offset)
 /* As the kernel's names for it */
 static const char *battery_status(void)
 {
-	int current = record_valid ? record_field(24) : 0;
-
-	if (seen[0][TYPE_NO_CHARGER]) {
-		if (values[0][TYPE_NO_CHARGER])
-			return "Discharging";
-		/* the record's current is still the one from before */
-		if (recorded_at <= plugged_at || current > 0)
-			return "Charging";
-		return level >= 100 ? "Full" : "Not charging";
-	}
-	if (!record_valid)
+	if (charging > 0)
+		return "Charging";
+	if (charger < 0)
 		return "Unknown";
-	return current > 0 ? "Charging" : "Discharging";
+	if (!charger)
+		return "Discharging";
+	return level >= 100 ? "Full" : "Not charging";
 }
 
 static void battery_to_kernel(void)
@@ -197,8 +225,8 @@ static void battery_to_kernel(void)
 		if (record_valid && now() - recorded_at < BATTERY_OLD_S) {
 			n += snprintf(buf + n, sizeof(buf) - n, "voltage_now=%d\ncharge_now=%d\n",
 				      record_field(12) * 1000, record_field(36) * 1000);
-			/* not the one from before the charger came or went */
-			current = record_field(24);
+			/* an average: not the one from before the charger came or went */
+			current = record_field(RECORD_CURRENT);
 			if (strcmp(status, current > 0 ? "Discharging" : "Charging"))
 				n += snprintf(buf + n, sizeof(buf) - n, "current_now=%d\n", current * 100);
 		}
@@ -325,7 +353,6 @@ static void power_key(int down)
 void phone_notification(uint32_t object, uint32_t method, const uint8_t *args, int n)
 {
 	uint32_t value = n >= 4 ? le32(args) : 0;
-	int had_charger = seen[0][TYPE_NO_CHARGER] && !values[0][TYPE_NO_CHARGER];
 	int m;
 
 	if (object == OBJ_BATTERY || object == OBJ_BATTERY2) {
@@ -347,10 +374,19 @@ void phone_notification(uint32_t object, uint32_t method, const uint8_t *args, i
 		values[m][method] = (int32_t)value;
 		seen[m][method] = 1;
 	}
-	if (m == 0 && method == TYPE_NO_CHARGER && !value) {
-		accessory = -1;
-		if (!had_charger)
-			plugged_at = now();
+	if (m == 0 && (method == TYPE_PLUGGED || method == TYPE_UNPLUGGED || method == TYPE_NOT_CHARGING)) {
+		if (method == TYPE_NOT_CHARGING) {
+			charging = !value;
+			if (charging)
+				accessory = -1;
+			if (charging && charger <= 0)
+				charger = CHARGER_USB;	/* the record corrects it */
+		} else {
+			charger = method == TYPE_PLUGGED ? (int)value : 0;
+			charging = 0;
+		}
+		notified_at = now();
+		record_soon = now() + RECORD_SOON_S;
 	}
 	if (m == 0 && method == TYPE_LEVEL && value <= 100) {
 		level = value;
@@ -379,6 +415,14 @@ static void record_done(void *ctx, const char *error, const uint8_t *r, int n)
 	memcpy(record, r + 4, RECORD_LEN);
 	record_valid = 1;
 	recorded_at = now();
+	/* right after a notification it may not know of it yet */
+	if (!notified_at || recorded_at >= notified_at + 1) {
+		charging = record_field(RECORD_STATE) == STATE_CHARGING;
+		if (!charging && record_field(RECORD_CHARGER) < CHARGER_MV)
+			charger = 0;
+		else if (charging || charger || recorded_at >= notified_at + CHARGER_FALL_S)
+			charger = record_field(RECORD_KIND);
+	}
 	/* until the modem's own notification comes, its percentage is the level */
 	if (!seen[0][TYPE_LEVEL] && record[40] <= 100)
 		level = record[40];
@@ -536,6 +580,11 @@ int phone_poll(struct pollfd *pfd)
 	return PHONE_FDS;
 }
 
+static int record_due(void)
+{
+	return !record_at || now() - record_at >= RECORD_S || (record_soon && now() >= record_soon);
+}
+
 void phone_run(void)
 {
 	int i, v;
@@ -551,8 +600,9 @@ void phone_run(void)
 				break;
 			}
 		if (i == PHONE_FDS && opa_ready() && !record_refused && !opa_trouble() &&
-		    opa_object(IID_BATTERY) && (!record_at || now() - record_at >= RECORD_S)) {
+		    opa_object(IID_BATTERY) && record_due()) {
 			record_at = now();
+			record_soon = 0;
 			opa_call(opa_object(IID_BATTERY), BATTERY_RECORD, NULL, record_done, NULL);
 		}
 	}
@@ -581,8 +631,12 @@ int phone_timeout(void)
 		for (i = 0; i < PHONE_FDS; i++)
 			if (led_due(i) && leds[i].sent_at + leds[i].min_gap < at)
 				at = leds[i].sent_at + leds[i].min_gap;
-		if (opa_ready() && !record_refused && !opa_trouble() && record_at + RECORD_S < at)
-			at = record_at + RECORD_S;
+		if (opa_ready() && !record_refused && !opa_trouble()) {
+			if (record_at + RECORD_S < at)
+				at = record_at + RECORD_S;
+			if (record_soon && record_soon < at)
+				at = record_soon;
+		}
 	}
 	t = at - now();
 	return t > 0 ? (int)(t * 1000) + 1 : 0;
