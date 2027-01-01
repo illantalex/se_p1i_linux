@@ -1,0 +1,251 @@
+From 8c2317c8e6b589a7c33d9c080c4888994809bc97 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Fri, 1 Jan 2027 19:59:09 +0100
+Subject: [PATCH] power: supply: user_battery: a battery that a program
+ supplies
+
+On phones where only the modem can measure the battery, a program in user
+space knows its state and the kernel does not. /dev/user-battery lets that
+program pass it on, like /dev/uleds for LEDs: while it holds the file open
+there is a /sys/class/power_supply/battery with status, capacity, voltage,
+current and charge. What the program leaves out reads as ENODATA; a wrong
+line changes nothing.
+
+Used on the Sony Ericsson P1i by its modem service.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/power/supply/Kconfig        |   8 ++
+ drivers/power/supply/Makefile       |   1 +
+ drivers/power/supply/user_battery.c | 188 ++++++++++++++++++++++++++++
+ 3 files changed, 197 insertions(+)
+ create mode 100644 drivers/power/supply/user_battery.c
+
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index 0bbfe6a7c..3d0e625e5 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -37,6 +37,14 @@ config PDA_POWER
+ 	  one or two external power supplies (AC/USB) connected to main and
+ 	  backup batteries, and optional builtin charger.
+ 
++config BATTERY_USER
++	tristate "Battery whose state a program in user space supplies"
++	help
++	  Say Y here for a device /dev/user-battery, through which a program
++	  tells the kernel the state of a battery that only the program can
++	  read, for example because a phone's modem measures it. The battery
++	  then is /sys/class/power_supply/battery.
++
+ config APM_POWER
+ 	tristate "APM emulation for class batteries"
+ 	depends on APM_EMULATION
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index 0ee8653e8..63ee52236 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -10,6 +10,7 @@ obj-$(CONFIG_POWER_SUPPLY_HWMON) += power_supply_hwmon.o
+ obj-$(CONFIG_GENERIC_ADC_BATTERY)	+= generic-adc-battery.o
+ 
+ obj-$(CONFIG_PDA_POWER)		+= pda_power.o
++obj-$(CONFIG_BATTERY_USER)	+= user_battery.o
+ obj-$(CONFIG_APM_POWER)		+= apm_power.o
+ obj-$(CONFIG_AXP20X_POWER)	+= axp20x_usb_power.o
+ obj-$(CONFIG_IP5XXX_POWER)	+= ip5xxx_power.o
+diff --git a/drivers/power/supply/user_battery.c b/drivers/power/supply/user_battery.c
+new file mode 100644
+index 000000000..afa23386a
+--- /dev/null
++++ b/drivers/power/supply/user_battery.c
+@@ -0,0 +1,188 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * A battery that a program knows about, as a power supply of the kernel.
++ *
++ * In some phones only the modem can read the battery, and a program in user space talks to the
++ * modem (Sony Ericsson P1i: db2001modem). It opens /dev/user-battery and writes what it knows;
++ * everything else finds /sys/class/power_supply/battery as with any other battery. Like
++ * /dev/uleds for LEDs.
++ *
++ *   open      one program at a time; the battery is there until it closes the file
++ *   write     lines NAME=VALUE in one write, with the names, units and words of the sysfs files:
++ *             status, capacity, voltage_now, current_now, charge_now. They replace everything
++ *             written before: what is left out is not known any more (ENODATA). -EINVAL for
++ *             anything else, and nothing changes then
++ */
++
++#include <linux/fs.h>
++#include <linux/kstrtox.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/power_supply.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++
++#define UBAT_WRITE_MAX	256
++
++static const enum power_supply_property ubat_properties[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_CHARGE_NOW,
++};
++
++/* In the order of ubat_properties */
++static const char *const ubat_names[] = {
++	"status", "capacity", "voltage_now", "current_now", "charge_now",
++};
++
++#define UBAT_COUNT	ARRAY_SIZE(ubat_properties)
++
++static const char *const ubat_status[] = {
++	[POWER_SUPPLY_STATUS_UNKNOWN] = "Unknown",
++	[POWER_SUPPLY_STATUS_CHARGING] = "Charging",
++	[POWER_SUPPLY_STATUS_DISCHARGING] = "Discharging",
++	[POWER_SUPPLY_STATUS_NOT_CHARGING] = "Not charging",
++	[POWER_SUPPLY_STATUS_FULL] = "Full",
++};
++
++struct ubat_values {
++	int value[UBAT_COUNT];
++	bool known[UBAT_COUNT];
++};
++
++static struct miscdevice ubat_misc;
++static unsigned long ubat_open_bit;
++static struct power_supply *ubat_supply;	/* while the file is open */
++static DEFINE_MUTEX(ubat_lock);			/* ubat_now */
++static struct ubat_values ubat_now;
++
++static int ubat_get_property(struct power_supply *psy, enum power_supply_property psp,
++			     union power_supply_propval *val)
++{
++	int ret = -EINVAL;
++	unsigned int i;
++
++	mutex_lock(&ubat_lock);
++	for (i = 0; i < UBAT_COUNT; i++) {
++		if (ubat_properties[i] != psp)
++			continue;
++		val->intval = ubat_now.value[i];
++		ret = ubat_now.known[i] ? 0 : -ENODATA;
++	}
++	mutex_unlock(&ubat_lock);
++	return ret;
++}
++
++static const struct power_supply_desc ubat_desc = {
++	.name		= "battery",
++	.type		= POWER_SUPPLY_TYPE_BATTERY,
++	.properties	= ubat_properties,
++	.num_properties	= UBAT_COUNT,
++	.get_property	= ubat_get_property,
++};
++
++static int ubat_parse(char *text, struct ubat_values *v)
++{
++	char *line, *value;
++	int i, ret;
++
++	while ((line = strsep(&text, "\n"))) {
++		if (!*line)
++			continue;
++		value = strchr(line, '=');
++		if (!value)
++			return -EINVAL;
++		*value++ = 0;
++		i = match_string(ubat_names, UBAT_COUNT, line);
++		if (i < 0 || v->known[i])
++			return -EINVAL;
++		if (ubat_properties[i] == POWER_SUPPLY_PROP_STATUS) {
++			ret = match_string(ubat_status, ARRAY_SIZE(ubat_status), value);
++			if (ret < 0)
++				return -EINVAL;
++			v->value[i] = ret;
++		} else {
++			ret = kstrtoint(value, 10, &v->value[i]);
++			if (ret)
++				return ret;
++		}
++		if (ubat_properties[i] == POWER_SUPPLY_PROP_CAPACITY &&
++		    (v->value[i] < 0 || v->value[i] > 100))
++			return -EINVAL;
++		v->known[i] = true;
++	}
++	return 0;
++}
++
++static ssize_t ubat_write(struct file *file, const char __user *buf, size_t count, loff_t *ppos)
++{
++	struct ubat_values v;
++	bool changed;
++	char *text;
++	int ret;
++
++	if (count > UBAT_WRITE_MAX)
++		return -EINVAL;
++	text = memdup_user_nul(buf, count);
++	if (IS_ERR(text))
++		return PTR_ERR(text);
++	memset(&v, 0, sizeof(v));
++	/* a zero byte would hide the rest */
++	ret = strlen(text) == count ? ubat_parse(text, &v) : -EINVAL;
++	kfree(text);
++	if (ret)
++		return ret;
++
++	mutex_lock(&ubat_lock);
++	changed = memcmp(&v, &ubat_now, sizeof(v));
++	ubat_now = v;
++	mutex_unlock(&ubat_lock);
++	if (changed)
++		power_supply_changed(ubat_supply);
++	return count;
++}
++
++static int ubat_open(struct inode *inode, struct file *file)
++{
++	struct power_supply *psy;
++
++	if (test_and_set_bit_lock(0, &ubat_open_bit))
++		return -EBUSY;
++	memset(&ubat_now, 0, sizeof(ubat_now));
++	/* no system sleep to wake up from */
++	psy = power_supply_register_no_ws(ubat_misc.this_device, &ubat_desc, NULL);
++	if (IS_ERR(psy)) {
++		clear_bit_unlock(0, &ubat_open_bit);
++		return PTR_ERR(psy);
++	}
++	ubat_supply = psy;
++	return stream_open(inode, file);
++}
++
++static int ubat_release(struct inode *inode, struct file *file)
++{
++	power_supply_unregister(ubat_supply);
++	clear_bit_unlock(0, &ubat_open_bit);
++	return 0;
++}
++
++static const struct file_operations ubat_fops = {
++	.owner		= THIS_MODULE,
++	.open		= ubat_open,
++	.release	= ubat_release,
++	.write		= ubat_write,
++	.llseek		= no_llseek,
++};
++
++static struct miscdevice ubat_misc = {
++	.minor		= MISC_DYNAMIC_MINOR,
++	.name		= "user-battery",
++	.fops		= &ubat_fops,
++};
++module_misc_device(ubat_misc);
++
++MODULE_DESCRIPTION("Battery whose state a program in user space supplies");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

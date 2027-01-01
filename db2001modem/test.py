@@ -137,7 +137,7 @@ class Phone:
         self.root = tempfile.mkdtemp(prefix="p1i")
         for d in "dev run sbin media/card/other sys/class/backlight/backlight sys/class/misc/db2001-modem".split():
             os.makedirs(self.root + "/" + d)
-        for f in ("dev/kmsg", "dev/uinput"):
+        for f in ("dev/kmsg", "dev/uinput", "dev/user-battery"):
             open(self.root + "/" + f, "w").close()
         for n in ("red:indicator", "green:indicator", "vibrator"):
             os.mkfifo(self.root + "/led-" + n)
@@ -249,6 +249,44 @@ def test_start_and_status():
     check("a second service refuses", p.start(settle=False) == 1 and "already" in p.read("err"), p.read("err"))
     check("radio on", p.ask("radio", "on") == (0, "radio on\n"))
     check("nothing broken", not p.modem.broken, p.modem.broken)
+    check("stop", p.stop())
+
+
+def test_kernel_battery():
+    p = Phone()
+    p.modem.record[12:16] = struct.pack("<I", 3812)
+    p.modem.record[24:28] = struct.pack("<i", -120)
+    p.modem.record[36:40] = struct.pack("<I", 640)
+    p.modem.record[40] = 57
+    p.start("-r", "off")
+
+    def told():
+        return p.read("dev/user-battery")[len(before):]
+
+    def tell(*n):
+        nonlocal before
+        before = p.read("dev/user-battery")
+        p.modem.to_send += [notification(4, *x) for x in n]
+        time.sleep(0.4 + 0.4 * len(n))
+    before = ""
+    time.sleep(0.3)
+    check("nothing known at first", told().startswith("\n"), told())
+    check("record", told().endswith("status=Discharging\ncapacity=57\nvoltage_now=3812000\ncharge_now=640000\ncurrent_now=-12000\n"), told())
+    tell((8, 0, 0))
+    check("plugged in, the record is older", told().startswith("status=Charging\ncapacity=57\n")
+          and "voltage" in told() and "current" not in told(), told())
+    tell((3, 58), (8, 0, 0))
+    check("level, and the same again", told().count("status=Charging\ncapacity=58\n") == 2, told())
+    tell((8, 1, 0))
+    check("unplugged", told().startswith("status=Discharging\ncapacity=58\n")
+          and told().endswith("current_now=-12000\n"), told())
+    check("status file as before", "level=58\n" in p.read("run/p1i-battery"))
+    check("stop", p.stop())
+    # an older kernel
+    p = Phone()
+    os.unlink(p.root + "/dev/user-battery")
+    p.start("-r", "off")
+    check("without the kernel's battery", p.ask("status")[0] == 0 and not os.path.exists(p.root + "/dev/user-battery"))
     check("stop", p.stop())
 
 

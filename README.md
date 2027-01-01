@@ -26,12 +26,13 @@ here. No reflashing; `reboot` returns to Symbian.
 | Debian | trixie armel (sysvinit) from the Memory Stick's Linux partition, root shells on the display and serial console; ~12 MB RAM used at idle |
 | USB | device mode on the Fast-Port connector: Ethernet gadget (CDC ECM, 12 Mbit/s), phone 192.168.7.2; `pc-usbnet.sh` on the PC shares its internet connection |
 | USB host | OHCI (full speed) on the Fast-Port, switched to and from device mode by what is plugged in (`p1iusb`, below); tested: SIMCom A7672E LTE modem (RNDIS + AT ports), 6.7 Mbit/s download |
+| Battery | `/sys/class/power_supply/battery`: level, state, voltage, current, charge. Only the modem can measure it, so `db2001modem` passes its values to the kernel (driver `user_battery`, `/dev/user-battery`). Near 80% the modem pauses charging by itself for a while: then the state is "Discharging" with the cable in |
 | Serial | 8250 console on UART6 (optional, needs soldering), UART5 |
 | Wi-Fi | Philips BGW200 (802.11b only): `wlan0`, scan, open and WPA2-PSK (CCMP) networks through `wpa_supplicant`; ~450 KB/s each way, ping ~4 ms; polling (below) |
 | Bluetooth | Philips BGB204 (Bluetooth 1.2) as `hci0`, started by hand with `p1i-bt start`: music to Bluetooth headphones (A2DP) with BlueZ and bluez-alsa, also through the DSP with its equalizer (`p1i-bt music`, 12.68); experimental; calls with sound both ways through the DSP, `call.sh -B` (NOTES-modem-audio.md 12.64 to 12.66); Wi-Fi works at the same time |
 
 Not yet: calls and data over the phone's own mobile network (of the GSM baseband only the battery, power
-key, LED and sound services are used), changing the processor's speed, Linux's suspend, and a standard battery driver.
+key, LED and sound services are used), changing the processor's speed, and Linux's suspend.
 Deep sleep while the display is off works (`pnx4008-idle`, see "Hardware notes"), and so does 3D graphics (`gles/`).
 The kernel does not initialise the display controller or the panel itself, so it relies on starting from Symbian.
 
@@ -39,7 +40,7 @@ The kernel does not initialise the display controller or the panel itself, so it
 
 | Path | What |
 |---|---|
-| `patches/` | The kernel changes, 152 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
+| `patches/` | The kernel changes, 153 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
 | `NOTES-memory-stick-usb.md` | Card reading by DMA, the USB stalls, moving to a bigger card: findings and measurements |
 | `NOTES-powervr-mbx.md` | The PowerVR MBX Lite graphics core: the kernel driver, registers, 2D commands, 3D frames, speed, how it works with the display |
 | `NOTES-crypto-unit.md` | The crypto unit: registers, AES, the random number generator and its driver |

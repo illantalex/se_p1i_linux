@@ -4,7 +4,8 @@
  *
  * Battery: the modem sends the level (the percentage Symbian shows) when it changes, and is
  * asked for the whole record (IBatteryDevice method 7) once a minute. Both go to
- * /run/p1i-battery. 20% and 10%: a warning in the kernel log; <= 1% for 60 s: poweroff.
+ * /run/p1i-battery, and through /dev/user-battery to the kernel, which shows them as
+ * /sys/class/power_supply/battery. 20% and 10%: a warning in the kernel log; <= 1% for 60 s: poweroff.
  *
  * Power key: a notification with method 3, 0 = pressed, 3 = released, then the key code 0x65
  * (its object number varies). Passed on as KEY_POWER of the input device "P1i power key". Held
@@ -36,6 +37,7 @@
 
 #define STATUS_FILE	"/run/p1i-battery"
 #define MODEM_OVERRUNS	"/sys/class/misc/db2001-modem/overruns"
+#define USER_BATTERY	"/dev/user-battery"
 #define BL_POWER	"/sys/class/backlight/backlight/bl_power"
 
 #define OBJ_BATTERY	0x04	/* notifications: object numbers; 0x21 repeats 0x04 */
@@ -71,6 +73,7 @@
 
 #define RECORD_S	60
 #define STATUS_S	60
+#define BATTERY_OLD_S	600	/* nothing heard of it for so long: not known any more */
 #define EMPTY_LEVEL	1
 #define EMPTY_S		60
 
@@ -79,7 +82,7 @@ static const struct {
 	int offset, size;
 } fields[] = {
 	{ "battery_mv", 12, 4 },
-	{ "battery_current", 24, 4 },	/* < 0: discharging */
+	{ "battery_current", 24, 4 },	/* 0.1 mA, a slow average; < 0: discharging */
 	{ "battery_43", 28, 4 },
 	{ "battery_29", 32, 4 },
 	{ "battery_mah", 36, 4 },
@@ -107,6 +110,9 @@ static int record_valid, record_refused;
 static double record_at, status_at, empty_since, power_down_at;
 static unsigned int warned;
 static int uinput_fd = -1;
+static int battery_fd = -1;
+static double heard_at;			/* of the battery's level */
+static double plugged_at, recorded_at;	/* the charger, the last record */
 static int accessory = -1;	/* the identification pin's reading */
 
 static const char *accessory_name(void)
@@ -154,11 +160,59 @@ static void print_status(FILE *f)
 	fprintf(f, "modem=%s\n", opa_trouble() ? opa_trouble() : "ok");
 }
 
+static int32_t record_field(int offset)
+{
+	return (int32_t)le32(record + offset);
+}
+
+/* As the kernel's names for it */
+static const char *battery_status(void)
+{
+	int current = record_valid ? record_field(24) : 0;
+
+	if (seen[0][TYPE_NO_CHARGER]) {
+		if (values[0][TYPE_NO_CHARGER])
+			return "Discharging";
+		/* the record's current is still the one from before */
+		if (recorded_at <= plugged_at || current > 0)
+			return "Charging";
+		return level >= 100 ? "Full" : "Not charging";
+	}
+	if (!record_valid)
+		return "Unknown";
+	return current > 0 ? "Charging" : "Discharging";
+}
+
+static void battery_to_kernel(void)
+{
+	char buf[200] = "\n";	/* nothing is known */
+	const char *status;
+	int current, n = 1;
+
+	if (battery_fd < 0)
+		return;
+	if (level >= 0 && heard_at && now() - heard_at < BATTERY_OLD_S) {
+		status = battery_status();
+		n = snprintf(buf, sizeof(buf), "status=%s\ncapacity=%d\n", status, level);
+		if (record_valid && now() - recorded_at < BATTERY_OLD_S) {
+			n += snprintf(buf + n, sizeof(buf) - n, "voltage_now=%d\ncharge_now=%d\n",
+				      record_field(12) * 1000, record_field(36) * 1000);
+			/* not the one from before the charger came or went */
+			current = record_field(24);
+			if (strcmp(status, current > 0 ? "Discharging" : "Charging"))
+				n += snprintf(buf + n, sizeof(buf) - n, "current_now=%d\n", current * 100);
+		}
+	}
+	/* if it fails, the battery is only missing for whoever asks the kernel */
+	(void)!write(battery_fd, buf, n);
+}
+
 static void write_status(void)
 {
 	char tmp[200];
 	FILE *f;
 
+	battery_to_kernel();
 	snprintf(tmp, sizeof(tmp), "%s.tmp", path(STATUS_FILE));
 	f = fopen(tmp, "w");
 	if (!f)
@@ -271,6 +325,7 @@ static void power_key(int down)
 void phone_notification(uint32_t object, uint32_t method, const uint8_t *args, int n)
 {
 	uint32_t value = n >= 4 ? le32(args) : 0;
+	int had_charger = seen[0][TYPE_NO_CHARGER] && !values[0][TYPE_NO_CHARGER];
 	int m;
 
 	if (object == OBJ_BATTERY || object == OBJ_BATTERY2) {
@@ -292,10 +347,15 @@ void phone_notification(uint32_t object, uint32_t method, const uint8_t *args, i
 		values[m][method] = (int32_t)value;
 		seen[m][method] = 1;
 	}
-	if (m == 0 && method == TYPE_NO_CHARGER && !value)
+	if (m == 0 && method == TYPE_NO_CHARGER && !value) {
 		accessory = -1;
-	if (m == 0 && method == TYPE_LEVEL && value <= 100)
+		if (!had_charger)
+			plugged_at = now();
+	}
+	if (m == 0 && method == TYPE_LEVEL && value <= 100) {
 		level = value;
+		heard_at = now();
+	}
 	write_status();
 }
 
@@ -318,9 +378,12 @@ static void record_done(void *ctx, const char *error, const uint8_t *r, int n)
 	}
 	memcpy(record, r + 4, RECORD_LEN);
 	record_valid = 1;
+	recorded_at = now();
 	/* until the modem's own notification comes, its percentage is the level */
 	if (!seen[0][TYPE_LEVEL] && record[40] <= 100)
 		level = record[40];
+	if (record[40] <= 100)
+		heard_at = recorded_at;
 	write_status();
 }
 
@@ -460,6 +523,7 @@ void phone_open(void)
 {
 	power_key_open();
 	leds_open();
+	battery_fd = open(path(USER_BATTERY), O_WRONLY | O_CLOEXEC);	/* not in older kernels */
 	write_status();
 }
 

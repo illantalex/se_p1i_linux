@@ -13,9 +13,10 @@ mkdir -p "$W/build" "$W/mod"; W=$(readlink -f "$W")
 
 cp "$HERE/vm.config" "$W/"
 cp "$HERE/simmodem.c" "$W/mod/"
+cp "$TOP/linux/drivers/power/supply/user_battery.c" "$W/mod/"
 cp "${DRIVER:-$TOP/linux/drivers/misc/db2001-modem.c}" "$W/mod/driver.c"
 cat > "$W/mod/Kbuild" <<'K'
-obj-m := simmodem.o
+obj-m := simmodem.o user_battery.o
 ccflags-y := -DDRIVER=\"driver.c\"
 K
 cat > "$W/build.sh" <<'B'
@@ -36,7 +37,7 @@ run() {
 	mkdir -p "$R/bin" "$R/proc" "$R/sys" "$R/dev" "$R/run" "$R/tmp" "$R/media/card/other"
 	cp "$(command -v busybox)" "$W/drivertest" "$W/db2001modem" "$R/bin/"
 	cp "$HERE/init.sh" "$R/init"; chmod 755 "$R/init"
-	cp "$W/mod/simmodem.ko" "$R/"
+	cp "$W/mod/simmodem.ko" "$W/mod/user_battery.ko" "$R/"
 	cp "$OPA" "$R/media/card/other/opa.txt"; cp "$APF" "$R/media/card/other/opa_apf.txt"
 	(cd "$R" && find . | cpio -o -H newc -R 0:0 2>/dev/null | gzip -1) > "$W/$1.cpio.gz"
 	# one processor, as the phone
@@ -44,10 +45,10 @@ run() {
 		-net none -kernel "$W/build/arch/x86/boot/bzImage" -initrd "$W/$1.cpio.gz" \
 		-append "console=ttyS0 loglevel=4 panic=-1 test=$1" 2>&1 < /dev/null | tr -d '\r' > "$W/$1.log"
 }
-for t in driver random service; do run $t & done
+for t in driver random service battery; do run $t & done
 wait
-for t in driver random service; do
+for t in driver random service battery; do
 	sed -n '/^\[.*simmodem\|^  \|^[a-z]*$\|^[0-9]* FAILED\|^all ok/p' "$W/$t.log"
 	grep "^$t: " "$W/$t.log" || echo "$t: DID NOT FINISH, see $W/$t.log"
 done
-[ "$(cat "$W/driver.log" "$W/random.log" "$W/service.log" | grep -c ": PASSED$")" = 3 ]
+[ "$(cat "$W/driver.log" "$W/random.log" "$W/service.log" "$W/battery.log" | grep -c ": PASSED$")" = 4 ]
