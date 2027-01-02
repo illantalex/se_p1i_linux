@@ -1,0 +1,263 @@
+From 2b80cd3a8107ef4e8e1728c888f73e2f39e20d24 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sat, 2 Jan 2027 14:43:00 +0100
+Subject: [PATCH] wifi: bgw200: start the module again when it hangs
+
+Now and then the module does not wake up from power save. It stays
+associated, so nobody notices, and nothing gets through until wlan0 goes
+down and up: 249 failed wake-ups in two stretches of 18 and 23 minutes on one
+day. The driver sent its messages to the sleeping module all the same. A join
+that gets stuck ends in a similar way: no command is answered any more.
+
+After three wake-ups or two commands that failed in a row, or when SPI is out
+of step, the thread takes the module's power away, loads the firmware again
+and reports the connection as lost, so that cfg80211's user joins again.
+Nothing is sent to a module that does not wake up, and scans and joins are
+refused while it has no power.
+
+One second without power is enough for a module that is awake. One that dozes
+does not answer after 4 s, and after 8 to 10 s it answers but hangs at the
+next join; 30 s are enough, so that is the second try.
+
+Waiting for the module to wake up sleeps after the first reads instead of
+keeping the processor for half a second.
+
+Tested on the P1i with the new parameter fail_wakes, which reports wake-ups as
+failed: 6 of 6 times back after about 8 s; wlan0 down during a restart, power
+save, idle load, 2 MB in each direction. What makes the module hang is not
+known, and a real hang has not been seen with this yet.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/net/wireless/bgw200.c | 103 ++++++++++++++++++++++++++++++++--
+ 1 file changed, 97 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/net/wireless/bgw200.c b/drivers/net/wireless/bgw200.c
+index 78074aae9..9436e0936 100644
+--- a/drivers/net/wireless/bgw200.c
++++ b/drivers/net/wireless/bgw200.c
+@@ -147,6 +147,11 @@
+ #define BGW_TXQ_STOP		16
+ #define BGW_TXQ_WAKE		4
+ #define BGW_PS_REFUSED_MAX	5
++#define BGW_WAKE_TIMEOUT	msecs_to_jiffies(500)
++#define BGW_WAKE_FAILED_MAX	3
++#define BGW_RESTART_OFF_MIN	1000		/* ms */
++#define BGW_RESTART_OFF_MAX	30000
++#define BGW_CMD_FAILED_MAX	2
+ #define BGW_TXDONE_TIMEOUT	msecs_to_jiffies(500)
+ #define BGW_CMD_TIMEOUT		msecs_to_jiffies(2000)
+ #define BGW_SCAN_TIMEOUT	msecs_to_jiffies(20000)
+@@ -167,6 +172,10 @@ static unsigned int ps_timeout_ms = 200;
+ module_param(ps_timeout_ms, uint, 0644);
+ MODULE_PARM_DESC(ps_timeout_ms, "Time without traffic before the module dozes, with power save on (ms)");
+ 
++static unsigned int fail_wakes;
++module_param(fail_wakes, uint, 0600);
++MODULE_PARM_DESC(fail_wakes, "Take this many wake-ups as failed, to test the restart (3 in a row)");
++
+ static bool debug;
+ module_param(debug, bool, 0644);
+ MODULE_PARM_DESC(debug, "Log module events, states and messages");
+@@ -208,16 +217,19 @@ struct bgw200 {
+ 	struct task_struct *thread;
+ 	wait_queue_head_t wait;
+ 	bool kick;
+-	bool dead;				/* SPI out of step: needs a power cycle */
++	bool dead;				/* hangs or SPI out of step: needs a power cycle */
+ 	unsigned long off_since;
+ 	struct sk_buff_head txq;		/* commands and frames, in order */
+ 	bool tx_busy;				/* sent, transmit done not seen yet */
+ 	unsigned long tx_since;
+ 	u8 cmd_kind;				/* answer awaited for this kind, or 0 */
+ 	unsigned long cmd_deadline;
++	unsigned int cmd_failed;		/* commands in a row without an answer */
+ 	bool ps;				/* the module is in power save */
+ 	bool ps_enabled;			/* power save wanted (cfg80211) */
+ 	unsigned int ps_refused;		/* times in a row it stayed at full power */
++	unsigned int wake_failed;		/* times in a row it did not wake up */
++	unsigned int restart_off;		/* time without power for a restart (ms) */
+ 	unsigned long last_traffic;
+ 	u8 *rx;
+ 
+@@ -786,6 +798,7 @@ static void bgw_message(struct bgw200 *bgw, const u8 *m, unsigned int n)
+ 		if (bgw->cmd_kind == BGW_KIND_SCAN)
+ 			bgw_scan_results(bgw, m, n);
+ 		bgw->cmd_kind = 0;
++		bgw->cmd_failed = 0;
+ 	}
+ }
+ 
+@@ -839,27 +852,39 @@ static bool bgw_service(struct bgw200 *bgw)
+  */
+ static int bgw_wake(struct bgw200 *bgw)
+ {
+-	unsigned long end = jiffies + msecs_to_jiffies(500);
++	unsigned long end = jiffies + BGW_WAKE_TIMEOUT;
+ 	unsigned int i;
+ 
+ 	bgw_wreg(bgw, BGW_REG_WAKE_MASK, 0xff);
+ 	bgw_wreg(bgw, BGW_REG_WAKE, 1);
+ 	bgw_wreg(bgw, BGW_REG_BOOT, 0);
+ 	for (i = 1; bgw_rreg(bgw, BGW_REG_POWER) != 2; i++) {
++		if (bgw->dead)
++			return -EIO;
+ 		if (time_after(jiffies, end))
+ 			return -ETIMEDOUT;
+ 		if (i % 500 == 0) {
+ 			bgw_wreg(bgw, BGW_REG_WAKE_MASK, 0xff);
+ 			bgw_wreg(bgw, BGW_REG_WAKE, 1);
+ 		}
+-		udelay(20);
++		/* awake soon or not at all: no reason to keep everything else waiting */
++		if (i < 1000)
++			udelay(20);
++		else
++			usleep_range(500, 1000);
+ 	}
+ 	while (bgw_rreg(bgw, BGW_REG_BLOCKS)) {
++		if (bgw->dead)
++			return -EIO;
+ 		if (time_after(jiffies, end))
+ 			return -ETIMEDOUT;
+ 		udelay(20);
+ 	}
+ 	bgw_dbg(bgw, "awake after %u reads\n", i);
++	if (fail_wakes) {
++		fail_wakes--;
++		return -ETIMEDOUT;
++	}
+ 	return 0;
+ }
+ 
+@@ -868,6 +893,9 @@ static int bgw_wake(struct bgw200 *bgw)
+  * header (20, 0, 5), [13] 1 = power save, [14] WakeUp, [18] ReceiveDTIMs (32-bit); taken
+  * with a transmit done and a state change (register 18 = 4 after entering). Symbian enters
+  * with (1, 0, 1) and leaves with (0, 1, 0), after waking the module.
++ *
++ * A module that does not wake up gets nothing sent: it stays that way, still associated, until
++ * it loses its power. The thread does that after a few tries.
+  */
+ static bool bgw_send_ps(struct bgw200 *bgw, bool on)
+ {
+@@ -877,8 +905,15 @@ static bool bgw_send_ps(struct bgw200 *bgw, bool on)
+ 	b[13] = on;
+ 	put_unaligned_le32(!on, b + 14);
+ 	put_unaligned_le32(on, b + 18);
+-	if (!on && bgw_wake(bgw))
+-		dev_warn(bgw->dev, "module does not wake up\n");
++	if (!on && bgw_wake(bgw)) {
++		if (++bgw->wake_failed >= BGW_WAKE_FAILED_MAX) {
++			dev_warn(bgw->dev, "module does not wake up (power 0x%04x, state 0x%04x)\n",
++				 bgw_rreg(bgw, BGW_REG_POWER), bgw_rreg(bgw, BGW_REG_STATE));
++			bgw->dead = true;
++		}
++		return false;
++	}
++	bgw->wake_failed = 0;
+ 	if (bgw_send(bgw, b, sizeof(b)))
+ 		return false;
+ 	bgw_dbg(bgw, "power save %s\n", on ? "on" : "off");
+@@ -958,6 +993,9 @@ static void bgw_timeouts(struct bgw200 *bgw)
+ 		if (bgw->cmd_kind == BGW_KIND_SCAN)
+ 			bgw_scan_abort(bgw);
+ 		bgw->cmd_kind = 0;
++		/* it goes on like that until it loses its power */
++		if (++bgw->cmd_failed >= BGW_CMD_FAILED_MAX)
++			bgw->dead = true;
+ 	}
+ 	mutex_lock(&bgw->lock);
+ 	if (bgw->conn == BGW_CONNECTING && time_after(jiffies, bgw->connect_deadline)) {
+@@ -967,6 +1005,50 @@ static void bgw_timeouts(struct bgw200 *bgw)
+ 	mutex_unlock(&bgw->lock);
+ }
+ 
++/*
++ * A module that hangs: what was asked of it has failed, the connection is lost, and it starts
++ * anew. cfg80211's user then joins again. Runs in the thread, as everything that talks to it.
++ *
++ * A second without power is enough for a module that is awake. One that dozes draws so little
++ * that it does not answer after 4 seconds without power, and after 8 to 10 seconds it answers
++ * but hangs at the next join: the second try gives it 30 seconds.
++ */
++static void bgw_restart(struct bgw200 *bgw)
++{
++	dev_warn(bgw->dev, "starting the module again\n");
++	bgw_scan_abort(bgw);
++	mutex_lock(&bgw->lock);
++	skb_queue_purge(&bgw->txq);
++	if (bgw->conn == BGW_CONNECTING)
++		bgw_connect_done(bgw, WLAN_STATUS_UNSPECIFIED_FAILURE);
++	else if (bgw->conn == BGW_CONNECTED)
++		bgw_lost(bgw);
++	mutex_unlock(&bgw->lock);
++	bgw->tx_busy = false;
++	bgw->cmd_kind = 0;
++	bgw->ps = false;
++	bgw->wake_failed = 0;
++	bgw->cmd_failed = 0;
++	if (netif_queue_stopped(bgw->ndev))
++		netif_wake_queue(bgw->ndev);
++
++	bgw->dead = true;
++	bgw_power_off(bgw);
++	wait_event_interruptible_timeout(bgw->wait, kthread_should_stop(),
++					 msecs_to_jiffies(bgw->restart_off));
++	if (kthread_should_stop())
++		return;
++	if (!bgw_boot(bgw)) {
++		dev_info(bgw->dev, "firmware running again, after %u ms without power\n",
++			 bgw->restart_off);
++		bgw->restart_off = BGW_RESTART_OFF_MIN;
++		bgw->last_traffic = jiffies;
++		return;
++	}
++	bgw->restart_off = BGW_RESTART_OFF_MAX;
++	bgw->dead = true;
++}
++
+ static int bgw_thread(void *data)
+ {
+ 	struct bgw200 *bgw = data;
+@@ -975,6 +1057,10 @@ static int bgw_thread(void *data)
+ 	bool did;
+ 
+ 	while (!kthread_should_stop()) {
++		if (bgw->dead) {
++			bgw_restart(bgw);
++			continue;
++		}
+ 		did = bgw_service(bgw);
+ 		did |= bgw_send_next(bgw);
+ 		bgw_timeouts(bgw);
+@@ -1051,6 +1137,9 @@ static int bgw_open(struct net_device *ndev)
+ 	bgw->cmd_kind = 0;
+ 	bgw->conn = BGW_IDLE;
+ 	bgw->ps = false;
++	bgw->wake_failed = 0;
++	bgw->cmd_failed = 0;
++	bgw->restart_off = BGW_RESTART_OFF_MIN;
+ 	bgw->last_traffic = jiffies;
+ 	bgw->thread = kthread_run(bgw_thread, bgw, "bgw200");
+ 	if (IS_ERR(bgw->thread)) {
+@@ -1115,7 +1204,7 @@ static int bgw_scan(struct wiphy *wiphy, struct cfg80211_scan_request *req)
+ 	u8 *b;
+ 
+ 	mutex_lock(&bgw->lock);
+-	if (bgw->scan_req || bgw->conn == BGW_CONNECTING) {
++	if (bgw->scan_req || bgw->conn == BGW_CONNECTING || READ_ONCE(bgw->dead)) {
+ 		ret = -EBUSY;
+ 		goto out;
+ 	}
+@@ -1173,6 +1262,8 @@ static int bgw_connect(struct wiphy *wiphy, struct net_device *ndev,
+ 	} else if (sme->privacy || sme->key_len) {
+ 		return -EOPNOTSUPP;			/* WEP: not yet */
+ 	}
++	if (READ_ONCE(bgw->dead))
++		return -EBUSY;
+ 
+ 	bss = cfg80211_get_bss(wiphy, sme->channel, sme->bssid, sme->ssid, sme->ssid_len,
+ 			       IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_ANY);
+-- 
+2.53.0
+

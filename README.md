@@ -40,7 +40,7 @@ The kernel does not initialise the display controller or the panel itself, so it
 
 | Path | What |
 |---|---|
-| `patches/` | The kernel changes, 153 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
+| `patches/` | The kernel changes, 154 patches on Linux 6.1.2 (drivers, Kconfig, device tree) |
 | `NOTES-memory-stick-usb.md` | Card reading by DMA, the USB stalls, moving to a bigger card: findings and measurements |
 | `NOTES-powervr-mbx.md` | The PowerVR MBX Lite graphics core: the kernel driver, registers, 2D commands, 3D frames, speed, how it works with the display |
 | `NOTES-crypto-unit.md` | The crypto unit: registers, AES, the random number generator and its driver |
@@ -318,6 +318,15 @@ When the access point goes away without a word, the module reports state `0x07` 
 and `wpa_supplicant` looks for it again (since kernel #247; before, the phone stayed "connected"
 and the module at full power, about 200 mA). Five refused power save requests in a row count as
 a lost connection too.
+
+Now and then the module hangs: it does not wake up from power save any more (and the access point
+still shows the phone as connected), or it answers no commands after a join that got stuck. Since
+kernel #305 the driver notices that after three wake-ups or two commands, takes the module's power
+away and loads its firmware again; `wpa_supplicant` joins again and the phone is back after about
+8 s ("starting the module again" in the kernel log). Before, it took `wlan0` down and up by hand.
+If one second without power is not enough, the next try gives it 30 s: a module that loses its
+power while it dozes keeps part of its state for about 10 s. To test it:
+`echo 3 > /sys/module/bgw200/parameters/fail_wakes`, with some traffic.
 
 The module is 802.11b only, so access points that offer only g/n rates stay invisible. Only
 CCMP is supported (no TKIP, WEP or WPA3). The driver polls the module from a kernel thread
